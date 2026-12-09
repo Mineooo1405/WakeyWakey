@@ -6,8 +6,8 @@ import sys
 import time
 from pathlib import Path
 
-from wakey import (__version__, digest as digest_mod, mcp_server, reap, remote as remote_mod,
-                   state, stream as stream_mod, supervisor)
+from wakey import (__version__, digest as digest_mod, installer, mcp_server, reap,
+                   remote as remote_mod, state, stream as stream_mod, supervisor)
 from wakey.util import pid_state, terminate_pid
 
 
@@ -167,6 +167,40 @@ def cmd_kill(argv: list[str]) -> int:
     return 0
 
 
+def _profile_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--profile", default=None,
+                        help="dsh profile directory (default: $DSH_PROFILE_DIR or the desktop profile)")
+
+
+def _profile_path(raw: str | None) -> Path:
+    return Path(raw) if raw else installer.default_profile()
+
+
+def cmd_install(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="wakey install")
+    _profile_arg(parser)
+    parser.add_argument("--dry-run", action="store_true",
+                        help="print the diff; touch nothing")
+    args = parser.parse_args(argv)
+    return installer.install(_profile_path(args.profile), dry_run=args.dry_run)
+
+
+def cmd_uninstall(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="wakey uninstall")
+    _profile_arg(parser)
+    parser.add_argument("--dry-run", action="store_true",
+                        help="print the diff; touch nothing")
+    args = parser.parse_args(argv)
+    return installer.uninstall(_profile_path(args.profile), dry_run=args.dry_run)
+
+
+def cmd_doctor(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="wakey doctor")
+    _profile_arg(parser)
+    args = parser.parse_args(argv)
+    return installer.doctor(_profile_path(args.profile))
+
+
 def cmd_remote(argv: list[str]) -> int:
     if not argv or argv[0] in ("-h", "--help", "help"):
         print("usage: wakey remote run|watch|stream|list <name> [options]")
@@ -226,6 +260,9 @@ HELP = """usage: wakey <command> [options]
   stream --after N [--once] [--keepalive S]               follow the event stream
   remote run|watch|stream|list <name> [options]           act on a configured remote
   mcp                                                     MCP stdio server
+  install [--dry-run] [--profile DIR]                     add the MCP row + plugin bundle
+  uninstall [--dry-run] [--profile DIR]                   remove the MCP row + plugin bundle
+  doctor [--profile DIR]                                  check env, profile rows and paths
 """
 
 
@@ -249,6 +286,9 @@ def main(argv: list[str] | None = None) -> int:
         "reap": cmd_reap,
         "kill": cmd_kill,
         "remote": cmd_remote,
+        "install": cmd_install,
+        "uninstall": cmd_uninstall,
+        "doctor": cmd_doctor,
     }
     handler = table.get(command)
     if handler is None:
