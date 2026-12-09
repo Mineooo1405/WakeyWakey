@@ -6,7 +6,8 @@ import sys
 import time
 from pathlib import Path
 
-from wakey import __version__, digest as digest_mod, mcp_server, reap, state, supervisor
+from wakey import (__version__, digest as digest_mod, mcp_server, reap, remote as remote_mod,
+                   state, stream as stream_mod, supervisor)
 from wakey.util import pid_state, terminate_pid
 
 
@@ -23,32 +24,61 @@ def cmd_run(argv: list[str]) -> int:
     parser.add_argument("--name", default="")
     parser.add_argument("--stall-min", type=float, default=10.0)
     parser.add_argument("--timeout", type=float, default=0.0, help="seconds; 0 disables")
+    parser.add_argument("--session", default=None,
+                        help="harness session id (default: $DSH_SESSION_ID)")
+    parser.add_argument("--cwd", default=None)
     args = parser.parse_args(options)
     if not command:
         parser.error("missing command after --")
     reap.reap_all()
     info = supervisor.start_job(command, name=args.name, stall_min=args.stall_min,
-                                timeout_s=args.timeout)
-    print(f"started {info['job_id']}" + (f" ({args.name})" if args.name else ""))
+                                timeout_s=args.timeout, session=args.session, cwd=args.cwd)
+    print(f"job: {info['job_id']}")
+    if args.name:
+        print(f"  name: {args.name}")
     print(f"  log: {info['log']}")
-    print(f"  supervisor pid: {info['supervisor_pid']}")
     print("  events: wakey mcp -> wait_for_event")
     return 0
 
 
 def cmd_watch(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="wakey watch")
-    parser.add_argument("--pid", type=int, required=True)
-    parser.add_argument("--log", required=True)
+    parser.add_argument("--pid", type=int, default=None)
+    parser.add_argument("--log", default=None)
+    parser.add_argument("--container", default=None)
     parser.add_argument("--name", default="")
     parser.add_argument("--stall-min", type=float, default=10.0)
     parser.add_argument("--timeout", type=float, default=0.0)
+    parser.add_argument("--session", default=None)
     args = parser.parse_args(argv)
+    if args.container:
+        directory = supervisor.make_container_job(args.container, name=args.name,
+                                                  stall_min=args.stall_min,
+                                                  timeout_s=args.timeout,
+                                                  session=args.session)
+        code = supervisor.supervise_container(directory)
+        print(digest_mod.render_digest(digest_mod.build_digest(directory)))
+        return code
+    if args.pid is None or not args.log:
+        parser.error("watch needs --pid and --log, or --container NAME")
     directory = supervisor.start_watch(args.pid, args.log, name=args.name,
-                                       stall_min=args.stall_min, timeout_s=args.timeout)
+                                       stall_min=args.stall_min, timeout_s=args.timeout,
+                                       session=args.session)
     code = supervisor.supervise(directory)
     print(digest_mod.render_digest(digest_mod.build_digest(directory)))
     return code
+
+
+def cmd_stream(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="wakey stream")
+    parser.add_argument("--after", type=int, default=0)
+    parser.add_argument("--once", action="store_true")
+    parser.add_argument("--poll", type=float, default=1.0)
+    parser.add_argument("--keepalive", type=float, default=15.0)
+    parser.add_argument("--path", default=None)
+    args = parser.parse_args(argv)
+    return 0 if stream_mod.follow(args.after, once=args.once, poll=args.poll,
+                                  keepalive=args.keepalive, path=args.path) >= 0 else 1
 
 
 def cmd_mcp(argv: list[str]) -> int:
@@ -70,11 +100,8 @@ def cmd_digest(argv: list[str]) -> int:
     parser.add_argument("job_id")
     args = parser.parse_args(argv)
     directory = Path(args.job_id)
-    if not directory.is_absolute():
-        from wakey import state
-
-        if directory.name == args.job_id and not directory.is_dir():
-            directory = state.job_dir(args.job_id)
+    if not directory.is_absolute() and not directory.is_dir():
+        directory = state.job_dir(args.job_id)
     if not directory.is_dir():
         print(f"unknown job: {args.job_id}", file=sys.stderr)
         return 2
@@ -97,7 +124,11 @@ def cmd_reap(argv: list[str]) -> int:
         print("no stale jobs")
         return 0
     for meta in reaped:
-        print(f"lost {meta.get('id')} (no result from supervisor)")
+        status = meta.get("status")
+        if status == "lost":
+            print(f"lost {meta.get('id')} (no result from supervisor)")
+        else:
+            print(f"finished {meta.get('id')} ({status}, result recovered from the container)")
     return 0
 
 
@@ -111,10 +142,16 @@ def cmd_kill(argv: list[str]) -> int:
         return 2
     meta = state.load_meta(directory)
     status = str(meta.get("status") or "")
-    pid = meta.get("pid")
     if status not in ("starting", "running", "stalled"):
         print(f"job {args.job_id} is already {status or 'unknown'}; nothing to kill")
         return 0
+    if meta.get("container"):
+        from wakey import docker
+
+        stopped = docker.stop(str(meta["container"]))
+        print(f"{'stopped' if stopped else 'could not stop'} container {meta['container']}")
+        return 0 if stopped else 1
+    pid = meta.get("pid")
     if not pid:
         print("job has no worker pid yet; try again in a moment", file=sys.stderr)
         return 1
@@ -122,8 +159,7 @@ def cmd_kill(argv: list[str]) -> int:
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline and pid_state(int(pid))[0]:
         time.sleep(0.1)
-    alive = pid_state(int(pid))[0]
-    if alive:
+    if pid_state(int(pid))[0]:
         print(f"worker pid {pid} of {args.job_id} is still alive", file=sys.stderr)
         return 1
     print(f"killed worker pid {pid} of {args.job_id}")
@@ -131,14 +167,64 @@ def cmd_kill(argv: list[str]) -> int:
     return 0
 
 
+def cmd_remote(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print("usage: wakey remote run|watch|stream|list <name> [options]")
+        return 0
+    action, rest = argv[0], argv[1:]
+    if action == "list":
+        remotes = remote_mod.load_remotes()
+        if not remotes:
+            print("no remotes in remotes.json")
+            return 0
+        for name, item in remotes.items():
+            print(f"{name}: ssh {item.get('ssh')} home {item.get('home')} "
+                  f"pyz {item.get('pyz')}")
+        return 0
+    if action == "run":
+        options, command = _split_dash(rest)
+        parser = argparse.ArgumentParser(prog="wakey remote run")
+        parser.add_argument("remote")
+        parser.add_argument("--name", default="")
+        parser.add_argument("--cwd", default=None)
+        args = parser.parse_args(options)
+        if not command:
+            parser.error("missing command after --")
+        info = remote_mod.run(args.remote, command, job_name=args.name, cwd=args.cwd)
+        print(f"job: {info['job_id']}")
+        print(f"  remote: {info['remote']}")
+        return 0
+    if action == "watch":
+        parser = argparse.ArgumentParser(prog="wakey remote watch")
+        parser.add_argument("remote")
+        parser.add_argument("--container", required=True)
+        parser.add_argument("--name", default="")
+        args = parser.parse_args(rest)
+        info = remote_mod.watch(args.remote, args.container, job_name=args.name)
+        print(info["stdout"].rstrip())
+        return 0 if info["job_id"] else 1
+    if action == "stream":
+        parser = argparse.ArgumentParser(prog="wakey remote stream")
+        parser.add_argument("remote")
+        parser.add_argument("--after", type=int, default=0)
+        parser.add_argument("--keepalive", type=float, default=15.0)
+        args = parser.parse_args(rest)
+        return remote_mod.stream(args.remote, args.after, args.keepalive)
+    print(f"unknown remote action: {action}", file=sys.stderr)
+    return 2
+
+
 HELP = """usage: wakey <command> [options]
 
   run   [--name N] [--stall-min M] [--timeout S] -- CMD   detached supervisor
   watch --pid P --log FILE [--stall-min M] [--timeout S]  watch an existing process
+  watch --container NAME [--name N] [--timeout S]         watch a docker container
   digest JOB_ID                                           print one digest
   jobs                                                    list jobs
   kill JOB_ID                                             stop a running job's worker
-  reap                                                    mark jobs whose supervisor died as lost
+  reap                                                    recover lost/missed jobs
+  stream --after N [--once] [--keepalive S]               follow the event stream
+  remote run|watch|stream|list <name> [options]           act on a configured remote
   mcp                                                     MCP stdio server
 """
 
@@ -152,21 +238,20 @@ def main(argv: list[str] | None = None) -> int:
         print(__version__)
         return 0
     command, rest = argv[0], argv[1:]
-    if command == "run":
-        return cmd_run(rest)
-    if command == "watch":
-        return cmd_watch(rest)
-    if command == "mcp":
-        return cmd_mcp(rest)
-    if command == "_supervise":
-        return cmd_supervise(rest)
-    if command == "digest":
-        return cmd_digest(rest)
-    if command == "jobs":
-        return cmd_jobs(rest)
-    if command == "reap":
-        return cmd_reap(rest)
-    if command == "kill":
-        return cmd_kill(rest)
-    print(f"unknown command: {command}\n{HELP}", file=sys.stderr)
-    return 2
+    table = {
+        "run": cmd_run,
+        "watch": cmd_watch,
+        "stream": cmd_stream,
+        "mcp": cmd_mcp,
+        "_supervise": cmd_supervise,
+        "digest": cmd_digest,
+        "jobs": cmd_jobs,
+        "reap": cmd_reap,
+        "kill": cmd_kill,
+        "remote": cmd_remote,
+    }
+    handler = table.get(command)
+    if handler is None:
+        print(f"unknown command: {command}\n{HELP}", file=sys.stderr)
+        return 2
+    return handler(rest)

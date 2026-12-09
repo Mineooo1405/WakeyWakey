@@ -179,7 +179,41 @@ def pid_state(pid: int) -> tuple[bool, int | None]:
         return False, None
     except PermissionError:
         return True, None
+    try:  # a zombie has a pid entry but can never make progress again
+        tail = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8", errors="replace")
+        if tail.rsplit(")", 1)[1].split()[0] == "Z":
+            return False, None
+    except (OSError, IndexError):
+        pass
     return True, None
+
+
+def proc_start(pid: int) -> int | None:
+    """Kernel start time (jiffies) of a pid on Linux, None elsewhere/unknown.
+
+    Stored next to a pid at spawn so the reaper can tell the job's process from
+    a recycled pid that merely reused the number.
+    """
+    if IS_WINDOWS or pid <= 0:
+        return None
+    try:
+        stat = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8", errors="replace")
+        fields = stat.rsplit(")", 1)[1].split()
+        return int(fields[19])  # field 22 of /proc/pid/stat, after state/ppid/...
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def pid_alive(pid: int | None, start: int | None = None) -> bool:
+    """Alive now, and (when recorded) the same process that was spawned."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if not pid_state(pid)[0]:
+        return False
+    if start is not None:
+        actual = proc_start(pid)
+        return actual is None or actual == int(start)
+    return True
 
 
 def pid_exit_code(pid: int) -> int | None:
