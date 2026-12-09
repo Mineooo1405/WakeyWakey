@@ -3,6 +3,8 @@
 .wakey/
 .tmp/
 .backups/
+build/
+dist/
 __pycache__/
 *.pyc
 .pytest_cache/

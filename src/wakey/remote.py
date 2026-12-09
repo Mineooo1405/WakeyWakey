@@ -1,16 +1,27 @@
 """Laptop side of a remote (lab) wakey installation, over plain ssh.
 
-The remote runs the same zipapp the laptop ships; this module only builds the
-ssh command lines and reads the ``job:`` line back. Configuration lives in
-``<WAKEY_HOME>/remotes.json``::
+This module is only imported lazily by the CLI (``wakey remote ...`` and
+``wakey install --remote ...``); the core never imports it.
 
-    {"remotes": [{"name": "lab", "ssh": "lab",
-                  "home": "/data/michael/wakeywakey/.wakey",
-                  "python": "python3",
-                  "pyz": "/data/michael/wakeywakey/wakey.pyz"}]}
+Transport model:
 
-The dsh plugin carries the same list in its own config and spawns the stream
-itself; this module is what the user (and the tests) use.
+* every remote is one ssh target (an ssh alias, or ``user@host[:port]``);
+* the remote runs the *same* zipapp this repository builds, under
+  ``<dir>/wakey.pyz`` with state in ``<dir>/state`` (``WAKEY_HOME``);
+* nothing is ever deleted on the remote: a replaced pyz is moved into
+  ``<dir>/.trash/``.
+
+Configuration lives in ``<WAKEY_HOME>/remotes.json`` (path overridable with
+``WAKEY_REMOTES_FILE``)::
+
+    {"remotes": {"lab": {"name": "lab", "ssh": "lab", "port": null,
+                         "dir": "/data/michael/wakeywakey",
+                         "python": "python3",
+                         "pyz": "/data/michael/wakeywakey/wakey.pyz",
+                         "home": "/data/michael/wakeywakey/state"}}}
+
+Tests replace :func:`ssh_shell` and :func:`ssh_exec` with a fake transport
+that executes the wakey command locally against a temporary state directory.
 """
 from __future__ import annotations
 
@@ -19,69 +30,131 @@ import os
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 from wakey import state
-from wakey.util import read_json
+from wakey.util import read_json, write_json
 
-DEFAULT_OPTIONS = ["-o", "BatchMode=yes", "-o", "ControlPath=none"]
+DEFAULT_SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "ControlPath=none",
+                       "-o", "ConnectTimeout=10"]
+ENV_REMOTES_FILE = "WAKEY_REMOTES_FILE"
+MIN_PYTHON = (3, 10)
+TRASH = ".trash"
+PYZ_NAME = "wakey.pyz"
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _normalise(items: Any) -> list[dict[str, Any]]:
-    if not isinstance(items, list):
-        raise ValueError("remotes must be a list of objects")
-    result = []
-    for item in items:
-        if not isinstance(item, dict) or not item.get("name"):
-            raise ValueError("every remote needs a name")
-        result.append(item)
-    return result
+class RemoteError(RuntimeError):
+    """A remote operation failed; the message says which step and why."""
+
+
+# ---------------------------------------------------------------------------
+# host specs and the remotes store
+# ---------------------------------------------------------------------------
+
+def parse_host(spec: str) -> dict[str, Any]:
+    """``lab`` -> alias; ``user@host``; ``user@host:2222``; ``host:2222``."""
+    spec = spec.strip()
+    if not spec:
+        raise RemoteError("empty remote host")
+    user = ""
+    hostspec = spec
+    if "@" in spec:
+        user, hostspec = spec.split("@", 1)
+        user += "@"
+    if hostspec.startswith("["):  # [IPv6]:port
+        raise RemoteError(f"IPv6 host specs are not supported: {spec!r}")
+    port = None
+    if ":" in hostspec:
+        host, maybe_port = hostspec.rsplit(":", 1)
+        if not maybe_port.isdigit():
+            raise RemoteError(f"bad port in host spec {spec!r}")
+        port = int(maybe_port)
+        hostspec = host
+    if not hostspec:
+        raise RemoteError(f"bad host spec {spec!r}")
+    return {"ssh": user + hostspec, "port": port}
+
+
+def remotes_file(home: Path | None = None) -> Path:
+    raw = os.environ.get(ENV_REMOTES_FILE)
+    if raw:
+        return Path(raw)
+    return Path(home if home else state.home()) / "remotes.json"
 
 
 def load_remotes(home: Path | None = None) -> dict[str, dict[str, Any]]:
-    """Named remotes from ``remotes.json`` (or ``WAKEY_REMOTES`` JSON)."""
-    raw = os.environ.get("WAKEY_REMOTES")
-    if raw:
-        data = json.loads(raw)
+    path = remotes_file(home)
+    data = read_json(path, {}) or {}
+    if isinstance(data, dict) and isinstance(data.get("remotes"), dict):
+        items = data["remotes"]
+    elif isinstance(data, dict) and isinstance(data.get("remotes"), list):
+        items = {str(item["name"]): item for item in data["remotes"] if isinstance(item, dict)}
     else:
-        data = read_json((Path(home) if home else state.home()) / "remotes.json", {}) or {}
-    items = data.get("remotes") if isinstance(data, dict) else data
-    return {str(item["name"]): item for item in _normalise(items)}
+        items = data if isinstance(data, dict) else {}
+    result: dict[str, dict[str, Any]] = {}
+    for name, item in items.items():
+        if isinstance(item, dict) and item.get("name"):
+            result[str(name)] = item
+    return result
+
+
+def save_remotes(home: Path | None, remotes: dict[str, dict[str, Any]]) -> None:
+    write_json(remotes_file(home), {"remotes": remotes})
 
 
 def get(name: str, home: Path | None = None) -> dict[str, Any]:
     remotes = load_remotes(home)
     if name not in remotes:
         known = ", ".join(sorted(remotes)) or "none"
-        raise KeyError(f"unknown remote {name!r} (configured: {known})")
+        raise RemoteError(f"unknown remote {name!r} (configured: {known})")
     return remotes[name]
 
 
+def add_remote(home: Path | None, record: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    remotes = load_remotes(home)
+    remotes[str(record["name"])] = record
+    save_remotes(home, remotes)
+    return remotes
+
+
+def remove_remote(home: Path | None, name: str) -> dict[str, dict[str, Any]]:
+    remotes = load_remotes(home)
+    if name not in remotes:
+        raise RemoteError(f"unknown remote {name!r}")
+    del remotes[name]
+    save_remotes(home, remotes)
+    return remotes
+
+
+# ---------------------------------------------------------------------------
+# command construction
+# ---------------------------------------------------------------------------
+
 def ssh_argv(remote: dict[str, Any]) -> list[str]:
-    options = [str(item) for item in (remote.get("options") or DEFAULT_OPTIONS)]
-    return ["ssh", *options, str(remote["ssh"])]
+    port = remote.get("port")
+    argv = ["ssh", *[str(item) for item in DEFAULT_SSH_OPTIONS]]
+    if port:
+        argv += ["-p", str(int(port))]
+    argv.append(str(remote["ssh"]))
+    return argv
 
 
 def remote_command(remote: dict[str, Any], args: list[str]) -> str:
-    """One shell-safe command string for the remote login shell."""
-    parts = [f"WAKEY_HOME={shlex.quote(str(remote['home']))}"]
-    parts.append(shlex.quote(str(remote.get("python") or "python3")))
-    parts.append(shlex.quote(str(remote["pyz"])))
+    """Shell-safe ``WAKEY_HOME=... python pyz args...`` for the remote shell."""
+    parts = [f"WAKEY_HOME={shlex.quote(str(remote['home']))}",
+             shlex.quote(str(remote.get("python") or "python3")),
+             shlex.quote(str(remote["pyz"]))]
     parts.extend(shlex.quote(str(item)) for item in args)
     return " ".join(parts)
 
 
 def stream_argv(remote: dict[str, Any], after: int, keepalive: float = 15.0) -> list[str]:
-    command = remote_command(remote, ["stream", "--after", str(int(after)),
-                                      "--keepalive", str(int(keepalive))])
-    return [*ssh_argv(remote), command]
-
-
-def run_ssh(remote: dict[str, Any], args: list[str], timeout: float = 120.0
-            ) -> subprocess.CompletedProcess:
-    return subprocess.run([*ssh_argv(remote), remote_command(remote, args)],
-                          capture_output=True, text=True, timeout=timeout)
+    return [*ssh_argv(remote),
+            remote_command(remote, ["stream", "--after", str(int(after)),
+                                    "--keepalive", str(int(keepalive))])]
 
 
 def job_id_from(stdout: str) -> str | None:
@@ -92,53 +165,227 @@ def job_id_from(stdout: str) -> str | None:
     return None
 
 
-def _launch_args(name: str, session: str, cwd: str | None, extra: list[str],
-                 command: list[str] | None = None) -> list[str]:
-    args = list(extra)
-    if name:
-        args += ["--name", name]
+# ---------------------------------------------------------------------------
+# transport seams (tests replace these two functions)
+# ---------------------------------------------------------------------------
+
+def ssh_shell(remote: dict[str, Any], script: str, *, data: bytes | None = None,
+              timeout: float = 120.0) -> subprocess.CompletedProcess:
+    """Run *script* on the remote login shell; stdin is *data* when given."""
+    return subprocess.run([*ssh_argv(remote), script],
+                          input=data if data is not None else None,
+                          capture_output=True, text=data is None, timeout=timeout)
+
+
+def ssh_exec(remote: dict[str, Any], args: list[str], *,
+             timeout: float = 120.0) -> subprocess.CompletedProcess:
+    """Run ``wakey <args>`` on the remote."""
+    return subprocess.run([*ssh_argv(remote), remote_command(remote, args)],
+                          capture_output=True, text=True, timeout=timeout)
+
+
+# ---------------------------------------------------------------------------
+# remote probes
+# ---------------------------------------------------------------------------
+
+def ping(remote: dict[str, Any], timeout: float = 20.0) -> None:
+    proc = ssh_shell(remote, "true", timeout=timeout)
+    if proc.returncode != 0:
+        detail = (proc.stderr or b"").decode(errors="replace") if isinstance(proc.stderr, bytes) else (proc.stderr or "")
+        raise RemoteError(f"ssh to {remote['ssh']!r} failed (exit {proc.returncode}): "
+                          f"{detail.strip()[-400:]}")
+
+
+def python_version(remote: dict[str, Any]) -> tuple[int, ...]:
+    script = ("python3 -c 'import sys; print(\"%d.%d\" % sys.version_info[:2])'")
+    proc = ssh_shell(remote, script, timeout=30.0)
+    out = proc.stdout if isinstance(proc.stdout, str) else proc.stdout.decode(errors="replace")
+    err = proc.stderr if isinstance(proc.stderr, str) else proc.stderr.decode(errors="replace")
+    if proc.returncode != 0:
+        raise RemoteError(f"python3 on {remote['ssh']!r} failed: {(err or out).strip()[-400:]}")
+    try:
+        major, minor = out.strip().split(".")[:2]
+        return (int(major), int(minor))
+    except ValueError as exc:
+        raise RemoteError(f"could not parse remote python version {out!r}") from exc
+
+
+def resolve_dir(remote: dict[str, Any]) -> str:
+    """Pick ``/data/$USER/wakeywakey`` when writable, else ``$HOME/.wakeywakey``."""
+    script = (
+        'if [ -w "/data/$(id -un)" ]; then echo "/data/$(id -un)/wakeywakey"; '
+        'else echo "$HOME/.wakeywakey"; fi'
+    )
+    proc = ssh_shell(remote, script, timeout=30.0)
+    out = proc.stdout if isinstance(proc.stdout, str) else proc.stdout.decode(errors="replace")
+    path = out.strip().splitlines()[-1] if out.strip() else ""
+    if proc.returncode != 0 or not path:
+        raise RemoteError(f"could not resolve the remote wakey directory (exit {proc.returncode})")
+    if not (path.startswith("/") or Path(path).is_absolute()):
+        raise RemoteError(f"unexpected remote directory {path!r}")
+    return path
+
+
+def make_dir(remote: dict[str, Any], directory: str) -> None:
+    script = f"mkdir -p {shlex.quote(directory)} {shlex.quote(directory + '/' + TRASH)}"
+    proc = ssh_shell(remote, script, timeout=30.0)
+    if proc.returncode != 0:
+        raise RemoteError(f"mkdir {directory} on {remote['ssh']!r} failed")
+
+
+def build_pyz() -> Path:
+    """Build the local zipapp, then return its path."""
+    proc = subprocess.run([sys.executable, str(REPO_ROOT / "scripts" / "build_pyz.py")],
+                          capture_output=True, text=True, cwd=REPO_ROOT)
+    if proc.returncode != 0:
+        raise RemoteError(f"building the zipapp failed: {(proc.stderr or proc.stdout).strip()[-600:]}")
+    path = REPO_ROOT / "dist" / PYZ_NAME
+    if not path.is_file():
+        raise RemoteError(f"zipapp was not produced at {path}")
+    return path
+
+
+def _join(directory: str, *parts: str) -> str:
+    return directory.rstrip("/\\").replace("\\", "/") + "/" + "/".join(parts)
+
+
+def _upload_script(directory: str) -> str:
+    target = _join(directory, PYZ_NAME)
+    tmp = _join(directory, PYZ_NAME + ".tmp")
+    # double quotes so the remote shell expands $(date +%s); never single-quote it
+    trash = '"' + _join(directory, TRASH, PYZ_NAME + ".$(date +%s)") + '"'
+    return (f"mkdir -p {shlex.quote(_join(directory, TRASH))}; "
+            f"if [ -f {shlex.quote(target)} ]; then "
+            f"mv {shlex.quote(target)} {trash}; "
+            f"fi; "
+            f"cat > {shlex.quote(tmp)} && mv {shlex.quote(tmp)} {shlex.quote(target)}")
+
+
+def upload_command(remote: dict[str, Any], directory: str) -> str:
+    """Display form of the upload (``local | ssh ... cat > ...``)."""
+    script = _upload_script(directory)
+    return f"cat <local>/{PYZ_NAME} | " + " ".join(shlex.quote(part) for part in [*ssh_argv(remote), script])
+
+
+def upload_pyz(remote: dict[str, Any], directory: str, data: bytes) -> None:
+    target = _join(directory, PYZ_NAME)
+    proc = ssh_shell(remote, _upload_script(directory), data=data, timeout=180.0)
+    if proc.returncode != 0:
+        err = proc.stderr if isinstance(proc.stderr, str) else proc.stderr.decode(errors="replace")
+        raise RemoteError(f"upload to {target} failed: {err.strip()[-400:]}")
+
+
+# ---------------------------------------------------------------------------
+# operations
+# ---------------------------------------------------------------------------
+
+def run_command(name: str, command: list[str], job_name: str = "",
+                cwd: str | None = None) -> dict[str, Any]:
+    remote = get(name)
+    session = os.environ.get(state.ENV_SESSION) or ""
+    args = ["run"]
+    if job_name:
+        args += ["--name", job_name]
     if session:
         args += ["--session", session]
     if cwd:
         args += ["--cwd", cwd]
-    if command is not None:
-        args += ["--", *command]
-    return args
-
-
-def run(name: str, command: list[str], job_name: str = "", cwd: str | None = None,
-        remote_name: str | None = None) -> dict[str, Any]:
-    """Launch a detached job on the remote; returns its id when printed."""
-    remote = get(remote_name or name)
-    session = os.environ.get(state.ENV_SESSION) or ""
-    args = _launch_args(job_name, session, cwd, ["run"], command)
-    proc = run_ssh(remote, args)
+    args += ["--", *command]
+    proc = ssh_exec(remote, args)
     job_id = job_id_from(proc.stdout)
     if proc.returncode != 0 or job_id is None:
-        raise RuntimeError(
+        raise RemoteError(
             f"remote run failed on {remote['name']} (exit {proc.returncode}): "
             f"{(proc.stderr or proc.stdout or '').strip()[-800:]}")
     return {"remote": remote["name"], "job_id": job_id,
             "stdout": proc.stdout, "stderr": proc.stderr}
 
 
-def watch(name: str, container: str, job_name: str = "", remote_name: str | None = None
-          ) -> dict[str, Any]:
-    remote = get(remote_name or name)
-    session = os.environ.get(state.ENV_SESSION) or ""
-    args = ["watch", "--container", container]
+def watch_command(name: str, container: str, job_name: str = "",
+                  interval: float = 10.0) -> dict[str, Any]:
+    remote = get(name)
+    args = ["watch", "--container", container, "--interval", str(interval)]
     if job_name:
         args += ["--name", job_name]
+    proc = ssh_exec(remote, args)
+    return {"remote": remote["name"], "job_id": job_id_from(proc.stdout),
+            "returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+
+
+def poll_event(remote: dict[str, Any], *, after: int, job_id: str,
+               timeout: float = 40.0) -> dict[str, Any] | None:
+    """Poll the remote stream until *job_id*'s event shows up (or timeout)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        proc = ssh_exec(remote, ["stream", "--once", "--after", str(int(after))],
+                        timeout=30.0)
+        for line in (proc.stdout or "").splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("type") == "cursor-reset":
+                after = int(event.get("max_seq") or 0)
+                continue
+            if event.get("job") == job_id:
+                return event
+            if isinstance(event.get("seq"), int) and event["seq"] > after:
+                after = event["seq"]
+        time.sleep(0.5)
+    return None
+
+
+def smoke_args(remote: dict[str, Any], session: str, name: str) -> list[str]:
+    """``wakey run ... -- python -c 'burn five CPU seconds'``."""
+    burn = ("import time; t=time.process_time(); "
+            "exec(\"while time.process_time()-t < 5: pass\")")
+    args = ["run"]
+    if name:
+        args += ["--name", name]
     if session:
         args += ["--session", session]
-    proc = run_ssh(remote, args)
-    job_id = job_id_from(proc.stdout)
-    return {"remote": remote["name"], "job_id": job_id,
-            "stdout": proc.stdout, "stderr": proc.stderr, "returncode": proc.returncode}
+    args += ["--", remote.get("python") or "python3", "-c", burn]
+    return args
 
 
-def stream(name: str, after: int, keepalive: float = 15.0) -> int:
-    """Passthrough of the remote stream to this process's stdout (debugging)."""
+def smoke_command(remote: dict[str, Any], session: str, name: str) -> str:
+    return remote_command(remote, smoke_args(remote, session, name))
+
+
+def smoke(remote: dict[str, Any], *, session: str = "", timeout: float = 90.0,
+          log=print) -> dict[str, Any]:
+    """Launch a CPU smoke job and wait until its event is readable locally."""
+    name = "smoke-" + time.strftime("%H%M%S")
+    proc = ssh_exec(remote, ["stream", "--once", "--after", "999999999"], timeout=30.0)
+    cursor = 0
+    for line in (proc.stdout or "").splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") == "cursor-reset":
+            cursor = int(event.get("max_seq") or 0)
+
+    log(f"  smoke command: {smoke_command(remote, session, name)}")
+    started = ssh_exec(remote, smoke_args(remote, session, name), timeout=60.0)
+    job_id = job_id_from(started.stdout)
+    if started.returncode != 0 or not job_id:
+        raise RemoteError(f"smoke job did not start: {(started.stderr or started.stdout).strip()[-400:]}")
+    log(f"  smoke job: {job_id} (waiting for its event on this machine)")
+    event = poll_event(remote, after=cursor, job_id=job_id, timeout=timeout)
+    if event is None:
+        raise RemoteError(f"smoke job {job_id} ran but its event never reached this machine")
+    log(f"  smoke event reached this machine: {job_id} {event.get('type')} exit={event.get('exit_code')}")
+    return {"job_id": job_id, "event": event}
+
+
+def describe(name: str) -> str:
+    remote = get(name)
+    return (f"remote {remote['name']}: ssh {remote['ssh']} dir {remote['dir']} "
+            f"python {remote.get('python', 'python3')} home {remote['home']}")
+
+
+def stream_foreground(name: str, after: int, keepalive: float = 15.0) -> int:
     remote = get(name)
     proc = subprocess.Popen(stream_argv(remote, after, keepalive))
     try:
@@ -148,11 +395,7 @@ def stream(name: str, after: int, keepalive: float = 15.0) -> int:
         return 130
 
 
-def describe(name: str) -> str:
-    remote = get(name)
-    return (f"remote {remote['name']}: ssh {remote['ssh']} home {remote['home']} "
-            f"python {remote.get('python', 'python3')} pyz {remote['pyz']}")
-
-
 if __name__ == "__main__":  # pragma: no cover - manual helper
-    sys.exit(stream(sys.argv[1], int(sys.argv[2])) if len(sys.argv) > 2 else 2)
+    if len(sys.argv) > 2:
+        sys.exit(stream_foreground(sys.argv[1], int(sys.argv[2])))
+    sys.exit(2)

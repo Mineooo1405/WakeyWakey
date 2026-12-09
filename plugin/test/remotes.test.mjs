@@ -1,0 +1,239 @@
+/**
+ * Remote stream plumbing, against a fake ssh spawn and a fake clock.
+ * No dsh imports: this is the dsh-free half, like wakey-bridge.
+ */
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { EventEmitter } from 'node:events'
+
+import {
+  RemoteStreams, streamArgv, streamCommand, CONNECT_TIMEOUT_S,
+} from '../remotes.js'
+import { WakeyBridge } from '../wakey-bridge.js'
+
+const tmpRoot = path.join(process.cwd(), '.tmp')
+
+function workdir() {
+  fs.mkdirSync(tmpRoot, { recursive: true })
+  return fs.mkdtempSync(path.join(tmpRoot, 'remotes-test-'))
+}
+
+class FakeChild extends EventEmitter {
+  constructor() {
+    super()
+    this.stdout = new EventEmitter()
+    this.stderr = new EventEmitter()
+    this.killed = false
+  }
+  kill() {
+    this.killed = true
+  }
+}
+
+function fakeSpawn() {
+  const children = []
+  const spawn = (cmd, args, opts) => {
+    const child = new FakeChild()
+    child.cmd = cmd
+    child.args = args
+    child.opts = opts
+    children.push(child)
+    return child
+  }
+  return { spawn, children }
+}
+
+function fakeClock() {
+  const timers = []
+  let now = 0
+  return {
+    timers,
+    now: () => now,
+    setTimer: (fn, ms) => {
+      const timer = { fn, ms, at: now + ms, fired: false, cleared: false }
+      timers.push(timer)
+      return timer
+    },
+    clearTimer: (timer) => {
+      if (timer) timer.cleared = true
+    },
+    advance(ms) {
+      now += ms
+      for (const timer of timers) {
+        if (!timer.fired && !timer.cleared && timer.at <= now) {
+          timer.fired = true
+          timer.fn()
+        }
+      }
+    },
+  }
+}
+
+function remoteRecord(overrides = {}) {
+  return {
+    name: 'lab', ssh: 'lab', port: null,
+    dir: '/data/michael/wakeywakey',
+    pyz: '/data/michael/wakeywakey/wakey.pyz',
+    home: '/data/michael/wakeywakey/state',
+    python: 'python3',
+    ...overrides,
+  }
+}
+
+function makeStreams(remotes, overrides = {}) {
+  const dir = workdir()
+  const clock = fakeClock()
+  const { spawn, children } = fakeSpawn()
+  const events = []
+  const delivered = []
+  const logs = []
+  const streams = new RemoteStreams({
+    home: dir,
+    remotes,
+    onEvent: (event) => events.push(event),
+    onDelivered: (batch) => delivered.push(batch),
+    spawn,
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    log: (message) => logs.push(message),
+    random: () => 0.5,
+    ...overrides,
+  })
+  return { streams, dir, clock, children, events, delivered, logs }
+}
+
+test('streamArgv carries ssh options, port and the remote command', () => {
+  const argv = streamArgv(remoteRecord({ port: 2222 }), 12)
+  assert.equal(argv[0], 'ssh')
+  assert.ok(argv.includes(`ConnectTimeout=${CONNECT_TIMEOUT_S}`))
+  const portAt = argv.indexOf('-p')
+  assert.ok(portAt > 0)
+  assert.equal(argv[portAt + 1], '2222')
+  assert.equal(argv.at(-2), 'lab')
+  const command = argv.at(-1)
+  assert.match(command, /WAKEY_HOME='\/data\/michael\/wakeywakey\/state'/)
+  assert.match(command, /stream --after 12 --keepalive 15/)
+  assert.match(streamCommand(remoteRecord(), 0), /--after 0/)
+})
+
+test('start opens one ssh stream per remote at its persisted cursor', () => {
+  const dir = workdir()
+  fs.writeFileSync(path.join(dir, 'remote-cursors.json'), JSON.stringify({ lab: 41 }))
+  const clock = fakeClock()
+  const { spawn, children } = fakeSpawn()
+  const streams = new RemoteStreams({
+    home: dir,
+    remotes: { lab: remoteRecord(), gpu: remoteRecord({ name: 'gpu', ssh: 'gpu' }) },
+    spawn,
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    random: () => 0.5,
+  })
+  streams.start()
+  assert.equal(children.length, 2)
+  assert.match(children[0].args.at(-1), /--after 41/)
+  assert.match(children[1].args.at(-1), /--after 0/)
+  assert.equal(children[0].args.at(-2), 'lab')
+  assert.equal(children[1].args.at(-2), 'gpu')
+})
+
+test('events are forwarded with their remote name; keepalive is ignored', () => {
+  const { streams, children, events } = makeStreams({ lab: remoteRecord() })
+  streams.start()
+  const child = children[0]
+  child.stdout.emit('data', Buffer.from('{"type":"keepalive","ts":1}\n'))
+  child.stdout.emit('data', Buffer.from('{"seq":7,"type":"finished","job":"j1","session":"s1"}\n'))
+  assert.equal(events.length, 1)
+  assert.equal(events[0].remote, 'lab')
+  assert.equal(events[0].seq, 7)
+})
+
+test('replayed seq at or below the cursor is dropped', () => {
+  const { streams, dir, children, events } = makeStreams({ lab: remoteRecord() })
+  fs.writeFileSync(path.join(dir, 'remote-cursors.json'), JSON.stringify({ lab: 5 }))
+  streams.cursors = streams._readCursors()
+  streams.start()
+  children[0].stdout.emit('data', Buffer.from('{"seq":5,"type":"finished","session":"s"}\n'))
+  children[0].stdout.emit('data', Buffer.from('{"seq":6,"type":"finished","session":"s"}\n'))
+  assert.deepEqual(events.map((event) => event.seq), [6])
+})
+
+test('cursor advances only after acknowledge', () => {
+  const { streams, dir, children, events } = makeStreams({ lab: remoteRecord() })
+  streams.start()
+  children[0].stdout.emit('data', Buffer.from('{"seq":9,"type":"finished","session":"s"}\n'))
+  const cursorFile = path.join(dir, 'remote-cursors.json')
+  assert.equal(fs.existsSync(cursorFile) ? JSON.parse(fs.readFileSync(cursorFile, 'utf8')).lab : 0, 0)
+  streams.acknowledge(events)
+  assert.equal(JSON.parse(fs.readFileSync(cursorFile, 'utf8')).lab, 9)
+})
+
+test('cursor-reset rewinds the cursor and replays are deduped by seq', () => {
+  const { streams, dir, children, events } = makeStreams({ lab: remoteRecord() })
+  fs.writeFileSync(path.join(dir, 'remote-cursors.json'), JSON.stringify({ lab: 20 }))
+  streams.cursors = streams._readCursors()
+  streams.start()
+  children[0].stdout.emit('data', Buffer.from('{"type":"cursor-reset","after":20,"max_seq":3}\n'))
+  assert.equal(streams.cursorOf('lab'), 0)
+  children[0].stdout.emit('data', Buffer.from('{"seq":1,"type":"finished","session":"s"}\n'))
+  assert.equal(events.length, 1)
+})
+
+test('a dropped stream reconnects with exponential backoff', () => {
+  const { streams, clock, children } = makeStreams({ lab: remoteRecord() })
+  streams.start()
+  assert.equal(children.length, 1)
+  children[0].emit('exit', 1, null)
+  const first = clock.timers.find((timer) => !timer.cleared && !timer.fired && timer.ms >= 800 && timer.ms <= 1200)
+  assert.ok(first && first.ms >= 800 && first.ms <= 1200, `first delay ${first?.ms}`)
+  clock.advance(first.ms)
+  assert.equal(children.length, 2)
+  children[1].emit('exit', 1, null)
+  const second = clock.timers.filter((timer) => !timer.fired && !timer.cleared)
+    .find((timer) => timer.ms >= 1600 && timer.ms <= 2400)
+  assert.ok(second, 'second reconnect delay doubles')
+})
+
+test('a silent stream is killed by the half-open watchdog', () => {
+  const { streams, clock, children } = makeStreams({ lab: remoteRecord() })
+  streams.start()
+  clock.advance(30_001) // watchdog at 30 s: last line 0, limit 60 s -> re-arm
+  assert.equal(children[0].killed, false)
+  clock.advance(30_001) // now past 60 s without lines -> kill
+  assert.equal(children[0].killed, true)
+})
+
+test('stop kills children and prevents reconnects', () => {
+  const { streams, clock, children } = makeStreams({ lab: remoteRecord() })
+  streams.start()
+  streams.stop()
+  assert.equal(children[0].killed, true)
+  const before = clock.timers.filter((timer) => !timer.fired && !timer.cleared).length
+  children[0].emit('exit', 0, null)
+  assert.equal(clock.timers.filter((timer) => !timer.fired && !timer.cleared).length, before)
+})
+
+test('bridge ingest dedupes by (remote, seq) and ack advances the cursor hook', () => {
+  const dir = workdir()
+  const clock = fakeClock()
+  const bridge = new WakeyBridge({
+    home: dir,
+    getAgent: () => undefined,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    now: clock.now,
+  })
+  const acked = []
+  bridge.onDelivered = (batch) => acked.push(...batch)
+  const event = { remote: 'lab', seq: 3, type: 'finished', job: 'j', session: 's' }
+  bridge.ingest(event)
+  bridge.ingest({ ...event })
+  bridge.pump()
+  assert.equal(bridge.state.pending.s.length, 1)
+  bridge._ack('s', bridge.state.pending.s, { jobs: new Set(), notes: [], delivered: 1 })
+  assert.deepEqual(acked.map((item) => item.id), ['r:lab:3'])
+})

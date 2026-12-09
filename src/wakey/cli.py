@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 from wakey import (__version__, digest as digest_mod, installer, mcp_server, reap,
-                   remote as remote_mod, state, stream as stream_mod, supervisor)
+                   state, stream as stream_mod, supervisor)
 from wakey.util import pid_state, terminate_pid
 
 
@@ -181,7 +181,14 @@ def cmd_install(argv: list[str]) -> int:
     _profile_arg(parser)
     parser.add_argument("--dry-run", action="store_true",
                         help="print the diff; touch nothing")
+    parser.add_argument("--remote", metavar="HOST", default=None,
+                        help="ssh alias or user@host[:port]: install wakey on that server")
     args = parser.parse_args(argv)
+    if args.remote:
+        if args.profile:
+            parser.error("--profile does not apply to --remote (the remote is the target)")
+        from wakey import remote_install  # lazy: the core never imports the transport
+        return remote_install.install(args.remote, dry_run=args.dry_run)
     return installer.install(_profile_path(args.profile), dry_run=args.dry_run)
 
 
@@ -190,7 +197,14 @@ def cmd_uninstall(argv: list[str]) -> int:
     _profile_arg(parser)
     parser.add_argument("--dry-run", action="store_true",
                         help="print the diff; touch nothing")
+    parser.add_argument("--remote", metavar="HOST", default=None,
+                        help="ssh alias or user@host[:port]: remove that server's install")
     args = parser.parse_args(argv)
+    if args.remote:
+        if args.profile:
+            parser.error("--profile does not apply to --remote (the remote is the target)")
+        from wakey import remote_install  # lazy
+        return remote_install.uninstall(args.remote, dry_run=args.dry_run)
     return installer.uninstall(_profile_path(args.profile), dry_run=args.dry_run)
 
 
@@ -198,22 +212,27 @@ def cmd_doctor(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="wakey doctor")
     _profile_arg(parser)
     args = parser.parse_args(argv)
-    return installer.doctor(_profile_path(args.profile))
+    code = installer.doctor(_profile_path(args.profile))
+    from wakey import remote_install  # lazy
+    failures = remote_install.doctor_remotes()
+    return code or (1 if failures else 0)
 
 
 def cmd_remote(argv: list[str]) -> int:
+    from wakey import remote as remote_mod  # lazy: the core never imports the transport
+
     if not argv or argv[0] in ("-h", "--help", "help"):
         print("usage: wakey remote run|watch|stream|list <name> [options]")
         return 0
     action, rest = argv[0], argv[1:]
-    if action == "list":
+    if action in ("list", "ls"):
         remotes = remote_mod.load_remotes()
         if not remotes:
             print("no remotes in remotes.json")
             return 0
         for name, item in remotes.items():
-            print(f"{name}: ssh {item.get('ssh')} home {item.get('home')} "
-                  f"pyz {item.get('pyz')}")
+            print(f"{name}: ssh {item.get('ssh')} dir {item.get('dir')} "
+                  f"home {item.get('home')} pyz {item.get('pyz')}")
         return 0
     if action == "run":
         options, command = _split_dash(rest)
@@ -224,7 +243,8 @@ def cmd_remote(argv: list[str]) -> int:
         args = parser.parse_args(options)
         if not command:
             parser.error("missing command after --")
-        info = remote_mod.run(args.remote, command, job_name=args.name, cwd=args.cwd)
+        info = remote_mod.run_command(args.remote, command, job_name=args.name,
+                                      cwd=args.cwd)
         print(f"job: {info['job_id']}")
         print(f"  remote: {info['remote']}")
         return 0
@@ -234,7 +254,7 @@ def cmd_remote(argv: list[str]) -> int:
         parser.add_argument("--container", required=True)
         parser.add_argument("--name", default="")
         args = parser.parse_args(rest)
-        info = remote_mod.watch(args.remote, args.container, job_name=args.name)
+        info = remote_mod.watch_command(args.remote, args.container, job_name=args.name)
         print(info["stdout"].rstrip())
         return 0 if info["job_id"] else 1
     if action == "stream":
@@ -243,7 +263,7 @@ def cmd_remote(argv: list[str]) -> int:
         parser.add_argument("--after", type=int, default=0)
         parser.add_argument("--keepalive", type=float, default=15.0)
         args = parser.parse_args(rest)
-        return remote_mod.stream(args.remote, args.after, args.keepalive)
+        return remote_mod.stream_foreground(args.remote, args.after, args.keepalive)
     print(f"unknown remote action: {action}", file=sys.stderr)
     return 2
 
@@ -258,11 +278,16 @@ HELP = """usage: wakey <command> [options]
   kill JOB_ID                                             stop a running job's worker
   reap                                                    recover lost/missed jobs
   stream --after N [--once] [--keepalive S]               follow the event stream
-  remote run|watch|stream|list <name> [options]           act on a configured remote
+  remote run <HOST> [--name N] -- CMD                    launch on the server
+  remote watch <HOST> --container NAME                   watch a server container
+  remote stream <HOST> --after N                         follow a server's stream
+  remote list                                            configured remotes
   mcp                                                     MCP stdio server
   install [--dry-run] [--profile DIR]                     add the MCP row + plugin bundle
+  install --remote HOST [--dry-run]                       install on an ssh server
   uninstall [--dry-run] [--profile DIR]                   remove the MCP row + plugin bundle
-  doctor [--profile DIR]                                  check env, profile rows and paths
+  uninstall --remote HOST [--dry-run]                     remove a server install
+  doctor [--profile DIR]                                  check env, profile rows, paths, remotes
 """
 
 

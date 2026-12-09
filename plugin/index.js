@@ -10,11 +10,13 @@
  * plugin refuses to start: there is no fallback message shape.
  */
 import path from 'node:path'
+import fs from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
 
 import { WakeyBridge, logLine } from './wakey-bridge.js'
+import { RemoteStreams } from './remotes.js'
 
 export const name = 'wakey-dsh'
 export const inject = ['agents', 'sessions']
@@ -79,6 +81,17 @@ export function apply(ctx, config = {}) {
     afterFollowup: (agent) => ctx.sessions.flush(agent.session),
   })
 
+  let streams = null
+  const loadRemotes = () => {
+    try {
+      const data = JSON.parse(fs.readFileSync(path.join(home, 'remotes.json'), 'utf8'))
+      const list = data && typeof data === 'object' ? data.remotes : null
+      return list && typeof list === 'object' ? list : {}
+    } catch {
+      return {}
+    }
+  }
+
   ctx.effect(() => {
     let stopped = false
     const boot = async () => {
@@ -90,9 +103,21 @@ export function apply(ctx, config = {}) {
           source: { kind: 'wakey-event', session },
         }))
         bridge.start()
+        const remotes = loadRemotes()
+        if (Object.keys(remotes).length > 0) {
+          streams = new RemoteStreams({
+            home,
+            remotes,
+            onEvent: (event) => bridge.ingest(event),
+            onDelivered: (batch) => streams?.acknowledge(batch),
+            log: (message) => logLine(logFile, message),
+          })
+          bridge.onDelivered = (batch) => streams?.acknowledge(batch)
+          streams.start()
+        }
         const line = `wakey-dsh: started instance=${INSTANCE} pid=${process.pid} `
           + `dryRun=${bridge.dryRun} stream=${bridge.streamPath} capPerHour=${bridge.capPerHour} sessionCapPerHour=${bridge.sessionCapPerHour} `
-          + `coalesceMs=${bridge.coalesceMs} wakeOnSuccess=${bridge.wakeOnSuccess} dsh-llm=${entry}`
+          + `coalesceMs=${bridge.coalesceMs} wakeOnSuccess=${bridge.wakeOnSuccess} dsh-llm=${entry} remotes=${Object.keys(remotes).length}`
         logLine(logFile, line)
         log(line)
       } catch (err) {
@@ -109,6 +134,7 @@ export function apply(ctx, config = {}) {
     boot()
     return () => {
       stopped = true
+      streams?.stop()
       bridge.stop()
     }
   }, 'wakey-dsh.start()')

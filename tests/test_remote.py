@@ -1,0 +1,290 @@
+"""S3 remote transport and install, against a fake ssh that runs locally.
+
+The fake replaces :func:`wakey.remote.ssh_shell` / ``ssh_exec``: shell scripts
+are recognised by markers (the remote dir is a real local directory, so the
+upload and trash moves touch the filesystem), while ``wakey <args>`` runs the
+real CLI against the fake remote's state directory.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from wakey import remote, remote_install
+
+
+def cp(returncode: int = 0, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(args=[], returncode=returncode,
+                                       stdout=stdout, stderr=stderr)
+
+
+class FakeSsh:
+    def __init__(self, root: Path, *, reachable: bool = True, python: str = "3.12",
+                 writable: bool = True):
+        self.dir = root / "remote"
+        self.home = self.dir / "state"
+        self.reachable = reachable
+        self.python = python
+        self.writable = writable
+        self.shell_calls: list[str] = []
+        self.exec_calls: list[list[str]] = []
+        self.smoke_calls: list[str] = []
+
+    # -- shell scripts ------------------------------------------------------
+    def ssh_shell(self, spec, script, *, data=None, timeout=120.0):
+        self.shell_calls.append(script)
+        if not self.reachable:
+            return cp(255, "", "ssh: connect to host: Connection refused")
+        text = script.strip()
+        if text == "true":
+            return cp(0)
+        if "import sys" in text:
+            return cp(0, self.python + "\n")
+        if text.startswith("if [ -w"):
+            chosen = str(self.dir) if self.writable else str(self.dir.parent / "home-wakeywakey")
+            return cp(0, chosen + "\n")
+        if text.startswith("mkdir") and "cat >" not in text:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            (self.dir / ".trash").mkdir(exist_ok=True)
+            return cp(0)
+        if "cat >" in text:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            target = self.dir / "wakey.pyz"
+            if target.exists():
+                (self.dir / ".trash").mkdir(exist_ok=True)
+                n = 1
+                while (self.dir / ".trash" / f"wakey.pyz.{n}").exists():
+                    n += 1
+                target.replace(self.dir / ".trash" / f"wakey.pyz.{n}")
+            tmp = self.dir / "wakey.pyz.tmp"
+            tmp.write_bytes(data or b"")
+            tmp.replace(target)
+            return cp(0)
+        if text.startswith("if [ -f"):
+            pyz = self.dir / "wakey.pyz"
+            if pyz.exists():
+                (self.dir / ".trash").mkdir(exist_ok=True)
+                pyz.replace(self.dir / ".trash" / "wakey.pyz.moved")
+            return cp(0)
+        if text.startswith("test -f"):
+            exists = (self.dir / "wakey.pyz").exists()
+            return cp(0 if exists else 1)
+        return cp(0)
+
+    # -- wakey commands -----------------------------------------------------
+    def ssh_exec(self, spec, args, *, timeout=120.0):
+        self.exec_calls.append(list(args))
+        env = dict(os.environ)
+        env["WAKEY_HOME"] = str(self.home)
+        env["PYTHONPATH"] = str(remote.REPO_ROOT / "src")
+        proc = subprocess.run([sys.executable, "-m", "wakey", *args],
+                              capture_output=True, text=True, env=env, timeout=timeout)
+        return proc
+
+
+@pytest.fixture()
+def fake(tmp_path, monkeypatch):
+    f = FakeSsh(tmp_path)
+    monkeypatch.setattr(remote, "ssh_shell", f.ssh_shell)
+    monkeypatch.setattr(remote, "ssh_exec", f.ssh_exec)
+    monkeypatch.setenv(remote.ENV_REMOTES_FILE, str(tmp_path / "remotes.json"))
+
+    def smoke_stub(spec, *, session="", timeout=90.0, log=print):
+        f.smoke_calls.append(session)
+        return {"job_id": "j-smoke", "event": {"type": "finished", "job": "j-smoke"}}
+    monkeypatch.setattr(remote, "smoke", smoke_stub)
+    return f
+
+
+@pytest.fixture()
+def fake_pyz(tmp_path, monkeypatch):
+    path = tmp_path / "wakey.pyz"
+    path.write_bytes(b"PK-fake-zipapp")
+    monkeypatch.setattr(remote, "build_pyz", lambda: path)
+    return path
+
+
+def test_parse_host_variants():
+    assert remote.parse_host("lab") == {"ssh": "lab", "port": None}
+    assert remote.parse_host("michael@lab") == {"ssh": "michael@lab", "port": None}
+    assert remote.parse_host("michael@lab:2222") == {"ssh": "michael@lab", "port": 2222}
+    assert remote.parse_host("lab:22") == {"ssh": "lab", "port": 22}
+    with pytest.raises(remote.RemoteError):
+        remote.parse_host("lab:notaport")
+    with pytest.raises(remote.RemoteError):
+        remote.parse_host("")
+
+
+def test_remotes_roundtrip(tmp_path, monkeypatch):
+    monkeypatch.setenv(remote.ENV_REMOTES_FILE, str(tmp_path / "remotes.json"))
+    assert remote.load_remotes() == {}
+    record = {"name": "lab", "ssh": "lab", "port": None, "dir": "/d",
+              "pyz": "/d/wakey.pyz", "home": "/d/state", "python": "python3"}
+    remote.add_remote(None, record)
+    assert remote.load_remotes()["lab"]["dir"] == "/d"
+    remote.remove_remote(None, "lab")
+    assert remote.load_remotes() == {}
+    with pytest.raises(remote.RemoteError):
+        remote.get("missing")
+
+
+def test_install_dry_run_changes_nothing(fake, fake_pyz, capsys):
+    code = remote_install.install("lab", dry_run=True)
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "remote dir:" in out
+    assert "upload:" in out
+    assert "smoke command:" in out
+    assert "dry-run: nothing was changed" in out
+    assert not (Path(remote.remotes_file())).exists()
+    assert not fake.dir.exists()
+    assert fake_pyz.exists()
+    assert fake.exec_calls == []  # no job, no stream on the server
+
+
+def test_install_happy_path(fake, fake_pyz, capsys):
+    code = remote_install.install("lab", dry_run=False)
+    out = capsys.readouterr().out
+    assert code == 0, out
+    assert "install complete" in out
+    assert (fake.dir / "wakey.pyz").read_bytes() == b"PK-fake-zipapp"
+    saved = json.loads(Path(remote.remotes_file()).read_text(encoding="utf-8"))["remotes"]
+    rec = saved["lab"]
+    assert rec["ssh"] == "lab" and rec["dir"] == str(fake.dir)
+    assert rec["home"] == fake.dir.as_posix() + "/state"
+    assert rec["pyz"] == fake.dir.as_posix() + "/wakey.pyz"
+    assert len(fake.smoke_calls) == 1
+
+
+def test_install_stops_when_ssh_unreachable(fake, fake_pyz, tmp_path):
+    fake.reachable = False
+    code = remote_install.install("lab", dry_run=False)
+    assert code == 1
+    assert not (tmp_path / "remotes.json").exists()
+
+
+def test_install_stops_on_old_python(fake, fake_pyz):
+    fake.python = "3.9"
+    code = remote_install.install("lab", dry_run=False)
+    assert code == 1
+    assert fake.dir.exists() is False
+
+
+def test_install_replaces_pyz_through_trash(fake, fake_pyz):
+    fake.dir.mkdir(parents=True)
+    (fake.dir / "wakey.pyz").write_bytes(b"old-zipapp")
+    code = remote_install.install("lab", dry_run=False)
+    assert code == 0
+    trash = list((fake.dir / ".trash").iterdir())
+    assert any(p.name.startswith("wakey.pyz.") for p in trash)
+    assert (fake.dir / "wakey.pyz").read_bytes() == b"PK-fake-zipapp"
+
+
+def test_uninstall_moves_pyz_and_removes_record(fake, fake_pyz):
+    assert remote_install.install("lab", dry_run=False) == 0
+    code = remote_install.uninstall("lab", dry_run=False)
+    assert code == 0
+    assert remote.load_remotes() == {}
+    assert not (fake.dir / "wakey.pyz").exists()
+    assert (fake.dir / ".trash" / "wakey.pyz.moved").exists()
+
+
+def test_uninstall_dry_run_leaves_everything(fake, fake_pyz):
+    assert remote_install.install("lab", dry_run=False) == 0
+    code = remote_install.uninstall("lab", dry_run=True)
+    assert code == 0
+    assert "lab" in remote.load_remotes()
+    assert (fake.dir / "wakey.pyz").exists()
+
+
+def _add_lab(fake):
+    remote.add_remote(None, {"name": "lab", "ssh": "lab", "port": None,
+                             "dir": str(fake.dir), "pyz": str(fake.dir / "wakey.pyz"),
+                             "home": str(fake.home), "python": "python3"})
+
+
+def test_remote_run_passes_session_and_command(fake, monkeypatch):
+    _add_lab(fake)
+    monkeypatch.setenv("DSH_SESSION_ID", "sess-42")
+    calls = []
+
+    def exec_stub(spec, args, *, timeout=120.0):
+        calls.append(list(args))
+        return cp(0, "job: j-remote-1\n")
+    monkeypatch.setattr(remote, "ssh_exec", exec_stub)
+    info = remote.run_command("lab", ["python3", "-c", "print(1)"], job_name="probe")
+    assert info["job_id"] == "j-remote-1"
+    assert info["remote"] == "lab"
+    assert calls[0][-4:] == ["--", "python3", "-c", "print(1)"]
+    assert "sess-42" in calls[0]
+
+
+def test_run_command_argv(fake, monkeypatch):
+    _add_lab(fake)
+    calls = []
+    monkeypatch.setattr(remote, "ssh_exec",
+                        lambda spec, args, *, timeout=120.0: (calls.append(list(args)) or cp(0, "job: j2\n")))
+    monkeypatch.setenv("DSH_SESSION_ID", "sess-7")
+    remote.run_command("lab", ["python", "x.py"], job_name="probe", cwd="/tmp")
+    assert calls[0][:4] == ["run", "--name", "probe", "--session"]
+    assert "sess-7" in calls[0]
+    assert calls[0][-3:] == ["--", "python", "x.py"]
+    assert "--cwd" in calls[0]
+
+
+def test_watch_command_argv(fake, monkeypatch):
+    _add_lab(fake)
+    calls = []
+    monkeypatch.setattr(remote, "ssh_exec",
+                        lambda spec, args, *, timeout=120.0: (calls.append(list(args)) or cp(0, "job: j3\n")))
+    remote.watch_command("lab", "trainer", job_name="w")
+    assert calls[0][:4] == ["watch", "--container", "trainer", "--interval"]
+    assert "--name" in calls[0]
+
+
+def test_stream_argv_options():
+    spec = {"ssh": "lab", "port": 2222, "home": "/d/state", "pyz": "/d/wakey.pyz",
+            "python": "python3"}
+    argv = remote.stream_argv(spec, 7, keepalive=15.0)
+    assert argv[0] == "ssh"
+    assert "-p" in argv and "2222" in argv
+    assert "BatchMode=yes" in argv
+    joined = " ".join(argv)
+    assert "stream --after 7 --keepalive 15" in joined
+    assert "WAKEY_HOME=/d/state" in joined
+
+
+def test_smoke_args_are_cpu_only():
+    spec = {"ssh": "lab", "python": "python3", "home": "/d/state", "pyz": "/d/wakey.pyz"}
+    args = remote.smoke_args(spec, "sess", "smoke-123")
+    assert args[:2] == ["run", "--name"]
+    assert "--session" in args and "sess" in args
+    assert args[-2] == "-c" and "process_time" in args[-1]
+    assert "docker" not in " ".join(args)
+
+
+def test_doctor_remotes_reports_failures(fake, monkeypatch, tmp_path):
+    fake.dir.mkdir(parents=True)
+    (fake.dir / "wakey.pyz").write_bytes(b"x")
+    remote.add_remote(None, {"name": "ok", "ssh": "lab", "port": None,
+                             "dir": str(fake.dir), "pyz": str(fake.dir / "wakey.pyz"),
+                             "home": str(fake.home), "python": "python3"})
+    real_shell = fake.ssh_shell
+
+    def shell(spec, script, *, data=None, timeout=120.0):
+        if spec.get("ssh") == "down":
+            return cp(255, "", "no route")
+        return real_shell(spec, script, data=data, timeout=timeout)
+    monkeypatch.setattr(remote, "ssh_shell", shell)
+    remote.add_remote(None, {"name": "down", "ssh": "down", "port": None,
+                             "dir": "/x", "pyz": "/x/wakey.pyz", "home": "/x/state",
+                             "python": "python3"})
+    failures = remote_install.doctor_remotes()
+    assert any("down" in line for line in failures)
+    assert not any("remote ok:" in line for line in failures)
