@@ -1,5 +1,6 @@
 """Installer tests: a fake dsh profile under tmp_path, never the real one."""
 import json
+from datetime import datetime, timezone
 
 from wakey import cli, installer
 
@@ -43,6 +44,22 @@ def _fake_profile(tmp_path, monkeypatch):
 def _run(capsys, *argv):
     code = cli.main(list(argv))
     return code, capsys.readouterr().out
+
+
+def _utc_stamp(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _write_started_log(home, ts: float) -> None:
+    (home / "wakey-plugin.log").write_text(
+        f"{_utc_stamp(ts)} wakey-dsh: started instance=deadbeef pid=123 dryRun=false\n",
+        encoding="utf-8")
+
+
+def _installed_at(tmp_path) -> float:
+    directory = next((tmp_path / "backups").iterdir())
+    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    return float(manifest["installed_at"])
 
 
 def _package(profile):
@@ -145,6 +162,7 @@ def test_install_adds_a_row_when_none_exists(tmp_path, monkeypatch, capsys):
 def test_doctor_passes_for_an_installed_profile(tmp_path, monkeypatch, capsys):
     profile = _fake_profile(tmp_path, monkeypatch)
     _run(capsys, "install", "--profile", str(profile))
+    _write_started_log(tmp_path / "wakey-home", _installed_at(tmp_path) + 30)
     capsys.readouterr()
     code, out = _run(capsys, "doctor", "--profile", str(profile))
     assert code == 0, out
@@ -152,9 +170,59 @@ def test_doctor_passes_for_an_installed_profile(tmp_path, monkeypatch, capsys):
     assert "FAIL" not in out
 
 
+def test_doctor_load_line_must_be_newer_than_the_install(tmp_path, monkeypatch, capsys):
+    profile = _fake_profile(tmp_path, monkeypatch)
+    _run(capsys, "install", "--profile", str(profile))
+    home = tmp_path / "wakey-home"
+    installed = _installed_at(tmp_path)
+
+    _write_started_log(home, installed - 120)
+    capsys.readouterr()
+    code, out = _run(capsys, "doctor", "--profile", str(profile))
+    assert code == 1, out
+    assert "load-line" in out and "not newer than install" in out
+
+    _write_started_log(home, installed + 120)
+    capsys.readouterr()
+    code, out = _run(capsys, "doctor", "--profile", str(profile))
+    assert code == 0, out
+    assert "load-line" in out
+
+
+def test_doctor_load_line_warns_without_a_manifest(tmp_path, monkeypatch, capsys):
+    profile = _write_profile(tmp_path / "profile")
+    home = tmp_path / "wakey-home"
+    home.mkdir()
+    monkeypatch.setenv("WAKEY_BACKUP_ROOT", str(tmp_path / "backups"))
+    monkeypatch.setenv("WAKEY_HOME", str(home))
+    _write_started_log(home, datetime.now(timezone.utc).timestamp())
+    code, out = _run(capsys, "doctor", "--profile", str(profile))
+    assert code == 1
+    assert "cannot compare to an install" in out
+
+
+def test_install_writes_a_manifest(tmp_path, monkeypatch, capsys):
+    profile = _fake_profile(tmp_path, monkeypatch)
+    assert _run(capsys, "install", "--profile", str(profile))[0] == 0
+    directory = next((tmp_path / "backups").iterdir())
+    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["action"] == "install"
+    assert manifest["profile"] == str(profile)
+    assert manifest["files"] == ["package.json", "cordis.patch.yml"]
+    assert manifest["installed_at_iso"]
+
+    _run(capsys, "uninstall", "--profile", str(profile))
+    newer = max((tmp_path / "backups").iterdir())
+    manifest = json.loads((newer / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["action"] == "uninstall"
+
+
 def test_doctor_fails_without_rows(tmp_path, monkeypatch, capsys):
     profile = _write_profile(tmp_path / "profile")
+    home = tmp_path / "wakey-home"
+    home.mkdir()
     monkeypatch.setenv("WAKEY_BACKUP_ROOT", str(tmp_path / "backups"))
+    monkeypatch.setenv("WAKEY_HOME", str(home))
     code, out = _run(capsys, "doctor", "--profile", str(profile))
     assert code == 1
     assert "FAIL" in out and "bundle" in out

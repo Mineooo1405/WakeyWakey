@@ -24,6 +24,7 @@ import re
 import shutil
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,11 @@ MAX_WAIT = "590"
 TOOL_TIMEOUT_MS = 600000
 ENV_BACKUP_ROOT = "WAKEY_BACKUP_ROOT"
 ENV_PROFILE = "DSH_PROFILE_DIR"
+MANIFEST_NAME = "manifest.json"
+LOG_STARTED_RE = re.compile(
+    r"^(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)Z\s+wakey-dsh: started\b")
+LOG_FATAL_RE = re.compile(
+    r"^(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)Z\s+wakey-dsh: FATAL\b")
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PLUGIN_DIR = REPO_ROOT / "plugin"
@@ -233,6 +239,63 @@ def backup_files(profile: Path, files: list[Path]) -> Path:
     return target
 
 
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+
+
+def _parse_utc(text: str) -> float:
+    fmt = "%Y-%m-%dT%H:%M:%S.%f" if "." in text else "%Y-%m-%dT%H:%M:%S"
+    return datetime.strptime(text, fmt).replace(tzinfo=timezone.utc).timestamp()
+
+
+def write_manifest(directory: Path, *, action: str, profile: Path, files: list[Path],
+                   when: float | None = None) -> Path:
+    """Record what an install/uninstall did, including its wall-clock time."""
+    moment = time.time() if when is None else when
+    data = {
+        "action": action,
+        "wakey_version": __version__,
+        "installed_at": moment,
+        "installed_at_iso": _iso(moment),
+        "profile": str(profile),
+        "files": [file.name for file in files],
+    }
+    path = directory / MANIFEST_NAME
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return path
+
+
+def latest_manifest() -> tuple[Path, dict[str, Any]] | None:
+    """Newest backup manifest by directory name, or None if nothing ran yet."""
+    root = backup_root()
+    if not root.is_dir():
+        return None
+    for directory in sorted((path for path in root.iterdir() if path.is_dir()), reverse=True):
+        manifest = directory / MANIFEST_NAME
+        if not manifest.is_file():
+            continue
+        try:
+            data = _load_json(manifest)
+        except (OSError, ValueError):
+            continue
+        return manifest, data
+    return None
+
+
+def log_events(log: Path) -> list[tuple[float, str]]:
+    """(utc epoch, kind) for every timestamped wakey-dsh started/FATAL line."""
+    events: list[tuple[float, str]] = []
+    for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+        match = LOG_STARTED_RE.match(line)
+        if match:
+            events.append((_parse_utc(match.group("ts")), "started"))
+            continue
+        match = LOG_FATAL_RE.match(line)
+        if match:
+            events.append((_parse_utc(match.group("ts")), "fatal"))
+    return events
+
+
 # ----------------------------------------------------------------------- writing
 
 
@@ -304,6 +367,8 @@ def install(profile: Path, *, dry_run: bool = False) -> int:
         return 0
 
     created = backup_files(profile, [package_path, patch_path])
+    write_manifest(created, action="install", profile=profile,
+                   files=[package_path, patch_path])
     _emit(f"backup written: {created}")
     if package_changed:
         _write_text(package_path, json.dumps(new_package, indent=2, ensure_ascii=False) + "\n")
@@ -343,6 +408,8 @@ def uninstall(profile: Path, *, dry_run: bool = False) -> int:
         _emit("dry run: nothing written")
         return 0
     created = backup_files(profile, [package_path, patch_path])
+    write_manifest(created, action="uninstall", profile=profile,
+                   files=[package_path, patch_path])
     _emit(f"backup written: {created}")
     _write_text(package_path, json.dumps(new_package, indent=2, ensure_ascii=False) + "\n")
     if patch_changed:
@@ -449,16 +516,45 @@ def doctor(profile: Path) -> int:
         report("WARN", "link", f"{linked} missing (run the plugin manager install / pnpm install)")
 
     log = home / "wakey-plugin.log"
+    manifest_hit = latest_manifest()
+    install_time: float | None = None
+    install_iso = ""
+    action = ""
+    if manifest_hit is not None:
+        manifest_path, manifest = manifest_hit
+        action = str(manifest.get("action") or "install")
+        install_time = float(manifest.get("installed_at") or 0.0)
+        install_iso = str(manifest.get("installed_at_iso") or _iso(install_time))
+        if action == "install":
+            report("OK", "install", f"installed at {install_iso} ({manifest_path.parent.name})")
+        else:
+            report("WARN", "install", f"{action} at {install_iso} ({manifest_path.parent.name})")
+    else:
+        report("WARN", "install", f"no manifest in {backup_root()} yet (run wakey install)")
+
     if not log.is_file():
         report("WARN", "load-line", f"{log} not found (the Host has not loaded the plugin yet)")
+    elif action == "uninstall":
+        report("WARN", "load-line", "plugin was uninstalled; not expecting a load line")
     else:
-        text = log.read_text(encoding="utf-8", errors="replace")
-        if "wakey-dsh: FATAL" in text:
-            report("FAIL", "load-line", "wakey-dsh: FATAL found in the plugin log")
-        elif "wakey-dsh: started" in text:
-            report("OK", "load-line", "wakey-dsh: started")
+        events = log_events(log)
+        started = [ts for ts, kind in events if kind == "started"]
+        fatals = [ts for ts, kind in events if kind == "fatal"]
+        fatal = max(fatals) if fatals else None
+        last_start = max(started) if started else None
+        if fatal is not None and (install_time is None or fatal > install_time):
+            report("FAIL", "load-line", f"wakey-dsh: FATAL at {_iso(fatal)}")
+        elif install_time is None:
+            report("WARN", "load-line",
+                   f"cannot compare to an install: no manifest in {backup_root()}")
+        elif last_start is None:
+            report("FAIL", "load-line",
+                   f"no timestamped 'wakey-dsh: started' line after install {install_iso}; restart the Host")
+        elif last_start <= install_time:
+            report("FAIL", "load-line",
+                   f"last start {_iso(last_start)} is not newer than install {install_iso}; restart the Host")
         else:
-            report("WARN", "load-line", "no 'wakey-dsh: started' line yet")
+            report("OK", "load-line", f"started {_iso(last_start)} (install {install_iso})")
 
     root = backup_root()
     report("OK" if root.is_dir() else "WARN", "backups",

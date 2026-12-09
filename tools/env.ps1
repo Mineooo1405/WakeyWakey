@@ -1,6 +1,9 @@
 # Point every python / uv / pytest run at D:\ (AGENTS.md section 0).
 # Dot-source this before running anything:
 #   . D:\WakeyWakey\tools\env.ps1
+# If that is refused with "running scripts is disabled on this system", set the
+# process policy first (it does not change the machine policy):
+#   $env:PSExecutionPolicyPreference = 'Bypass'; . D:\WakeyWakey\tools\env.ps1
 $root = 'D:\WakeyWakey'
 $tmp = Join-Path $root '.tmp'
 $uvPython = 'D:\uv\python'
