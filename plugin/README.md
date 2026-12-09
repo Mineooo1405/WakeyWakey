@@ -37,7 +37,8 @@ logs one `wakey-dsh: FATAL ...` line and does not start — there is no fallback
 | --- | --- | --- |
 | `home` | `$WAKEY_HOME`, else `./.wakey` | directory holding `events.jsonl`; must match the `WAKEY_HOME` of the `wakey` MCP row and of `wakey run` |
 | `coalesceSeconds` | `5` | debounce window per session |
-| `capPerHour` | `3` | max wakes per job per hour, then one "wake cap reached" note |
+| `capPerHour` | `3` | max wakes per `loop_key` per hour, then one "wake cap reached" note |
+| `sessionCapPerHour` | `20` | max wakes per session per hour across all jobs (backstop), then one "session wake cap reached" note |
 | `wakeOnSuccess` | `true` | `false` = record successful jobs without waking |
 | `pollMs` | `1000` | stream poll interval |
 | `dryRun` | `false` | log the exact message and target session, call no followup/steer |
@@ -53,6 +54,7 @@ logs one `wakey-dsh: FATAL ...` line and does not start — there is no fallback
         home: 'D:/WakeyWakey/.wakey'
         coalesceSeconds: 5
         capPerHour: 3
+        sessionCapPerHour: 20
         wakeOnSuccess: true
 ```
 

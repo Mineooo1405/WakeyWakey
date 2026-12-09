@@ -1,6 +1,7 @@
 """Detached supervisor: run a command, log it, watch for stall/timeout/exit."""
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 import sys
@@ -20,10 +21,13 @@ TAIL_FOR_CLASSIFY = 200
 
 def build_spec(argv: list[str], name: str, cwd: str, stall_min: float, timeout_s: float,
                mode: str, pid: int | None = None) -> dict[str, Any]:
+    argv = [str(item) for item in argv]
+    cwd = str(Path(cwd).resolve())
     return {
-        "argv": [str(item) for item in argv],
+        "argv": argv,
         "name": name,
-        "cwd": str(Path(cwd).resolve()),
+        "cwd": cwd,
+        "loop_key": loop_key_for(name, argv, cwd),
         "stall_min": float(stall_min or 0.0),
         "timeout_s": float(timeout_s or 0.0),
         "mode": mode,
@@ -55,6 +59,7 @@ def start_job(argv: list[str], name: str = "", cwd: str | None = None,
         "pid": None,
         "log": str(state.log_path(directory)),
         "mode": "spawn",
+        "loop_key": spec["loop_key"],
     }
     state.save_meta(directory, meta)
     supervisor = [sys.executable, "-m", "wakey", "_supervise", str(directory)]
@@ -88,6 +93,7 @@ def start_watch(pid: int, log: str, name: str = "", stall_min: float = 10.0,
         "pid": pid,
         "log": spec["log"],
         "mode": "watch",
+        "loop_key": spec["loop_key"],
     }
     state.save_meta(directory, meta)
     return directory
@@ -236,11 +242,30 @@ def _finalize(directory: Path, meta: dict[str, Any], exit_code: int | None, labe
 def _stream(directory: Path, spec: dict[str, Any], event_type: str, *, status: str,
             label: str, error_line: str, hint: str, duration: float) -> None:
     """Publish a wake-worthy event (with its rendered digest) to the host stream."""
+    loop_key = str(spec.get("loop_key") or "")
+    repeat_of = 0
+    if event_type == "finished" and status != "success":
+        repeat_of = events.repeats(loop_key, label, error_line)
     try:
         digest = render_digest(build_digest(directory))
     except Exception:  # a digest failure must never lose the event
         digest = ""
+    if repeat_of:
+        digest = f"{digest}\nsame failure as the previous {repeat_of} run(s)"
     events.append_stream(directory.name, event_type,
                          session=str(spec.get("session") or ""),
+                         loop_key=loop_key, repeat_of=repeat_of,
                          status=status, label=label, error_line=error_line, hint=hint,
                          duration_s=round(max(0.0, duration), 1), digest=digest)
+
+def loop_key_for(name: str, argv: list[str], cwd: str) -> str:
+    """Stable identity for "the same job run again", used by the wake cap.
+
+    A named job keeps its name; an unnamed one hashes its command and cwd, so a
+    rerun loop (new job id every time) still shares one cap key.
+    """
+    if name:
+        return name
+    seed = " ".join(str(item).strip() for item in argv) + "\n" + str(Path(cwd).resolve()).lower()
+    return "cmd-" + hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12]
+

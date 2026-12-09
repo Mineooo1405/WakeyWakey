@@ -68,6 +68,35 @@ def append_stream(job_id: str, event_type: str, **fields: Any) -> dict[str, Any]
     return event
 
 
+def repeats(loop_key: str, label: str, error_line: str, limit: int = 500) -> int:
+    """How many earlier runs with this loop key ended in this same failure."""
+    if not loop_key:
+        return 0
+    path = state.stream_path()
+    if not path.exists():
+        return 0
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()[-limit:]
+    except OSError:
+        return 0
+    count = 0
+    for raw in reversed(lines):
+        try:
+            event = json.loads(raw)
+        except ValueError:
+            continue
+        if event.get("loop_key") != loop_key:
+            continue
+        if event.get("type") == "started":
+            break
+        if (event.get("status") != "failed" or event.get("label") != label
+                or event.get("error_line") != error_line):
+            break
+        count += 1
+    return count
+
+
 def read_all(directory: Path) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
     try:

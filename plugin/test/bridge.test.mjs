@@ -382,3 +382,44 @@ test('pump stays quiet when its own flush holds the state lock', () => {
   bridge.flushing.clear()
   bridge.stop()
 })
+
+test('cap follows the loop key across different job ids', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const bridge = makeBridge(home, new Map([['session-a', agent]]), { capPerHour: 3 })
+  bridge.start()
+  try {
+    for (let index = 1; index <= 3; index += 1) {
+      appendEvent(home, makeEvent('session-a', `job-${index}`, { loop_key: 'loop-x' }))
+      await waitFor(() => agent.received.length === index)
+    }
+    appendEvent(home, makeEvent('session-a', 'job-4', { loop_key: 'loop-x' }))
+    await waitFor(() => agent.received.length === 4)
+    assert.match(textOf(agent.received[3].message), /wake cap reached for loop-x/)
+    assert.ok(!textOf(agent.received[3].message).includes('job-4'), 'capped event body is not sent')
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('session backstop caps wakes even when every job is new', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const bridge = makeBridge(home, new Map([['session-a', agent]]),
+    { capPerHour: 10, sessionCapPerHour: 2 })
+  bridge.start()
+  try {
+    for (let index = 1; index <= 2; index += 1) {
+      appendEvent(home, makeEvent('session-a', `s-${index}`))
+      await waitFor(() => agent.received.length === index)
+    }
+    appendEvent(home, makeEvent('session-a', 's-3'))
+    await waitFor(() => agent.received.length === 3)
+    assert.match(textOf(agent.received[2].message), /session wake cap reached/)
+    appendEvent(home, makeEvent('session-a', 's-4'))
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    assert.equal(agent.received.length, 3, 'suppressed after the session cap')
+  } finally {
+    bridge.stop()
+  }
+})

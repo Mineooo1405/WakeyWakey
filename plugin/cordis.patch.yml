@@ -9,5 +9,6 @@
         dryRun: false
         coalesceSeconds: 5
         capPerHour: 3
+        sessionCapPerHour: 20
         wakeOnSuccess: true
         logFile: 'D:/WakeyWakey/.wakey/wakey-plugin.log'

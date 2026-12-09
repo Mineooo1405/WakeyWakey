@@ -71,6 +71,7 @@ export function apply(ctx, config = {}) {
     wakeOnSuccess: config.wakeOnSuccess !== false,
     coalesceSeconds: config.coalesceSeconds ?? DEFAULT_COALESCE_SECONDS,
     capPerHour: config.capPerHour ?? DEFAULT_CAP_PER_HOUR,
+    sessionCapPerHour: config.sessionCapPerHour ?? 20,
     pollMs: config.pollMs ?? 1000,
     dryRun: config.dryRun === true,
     logFile,
@@ -90,7 +91,7 @@ export function apply(ctx, config = {}) {
         }))
         bridge.start()
         const line = `wakey-dsh: started instance=${INSTANCE} pid=${process.pid} `
-          + `dryRun=${bridge.dryRun} stream=${bridge.streamPath} capPerHour=${bridge.capPerHour} `
+          + `dryRun=${bridge.dryRun} stream=${bridge.streamPath} capPerHour=${bridge.capPerHour} sessionCapPerHour=${bridge.sessionCapPerHour} `
           + `coalesceMs=${bridge.coalesceMs} wakeOnSuccess=${bridge.wakeOnSuccess} dsh-llm=${entry}`
         logLine(logFile, line)
         log(line)

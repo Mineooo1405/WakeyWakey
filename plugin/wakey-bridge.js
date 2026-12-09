@@ -94,7 +94,7 @@ export function buildUserMessage({ text, session }) {
 
 export class WakeyBridge {
   constructor({ home, getAgent, makeMessage, wakeOnSuccess = true, coalesceSeconds = 5,
-                capPerHour = 3, pollMs = 1000, dryRun = false, logFile = null,
+                capPerHour = 3, sessionCapPerHour = 20, pollMs = 1000, dryRun = false, logFile = null,
                 log = () => {}, now = () => Date.now(), afterFollowup = null,
                 setTimer = (fn, ms) => setTimeout(fn, ms),
                 clearTimer = (handle) => clearTimeout(handle) }) {
@@ -106,6 +106,7 @@ export class WakeyBridge {
     this.wakeOnSuccess = wakeOnSuccess
     this.coalesceMs = Math.max(0, coalesceSeconds * 1000)
     this.capPerHour = Math.max(1, capPerHour)
+    this.sessionCapPerHour = Math.max(1, sessionCapPerHour)
     this.pollMs = Math.max(10, pollMs)
     this.dryRun = dryRun
     this.logFile = logFile
@@ -147,7 +148,8 @@ export class WakeyBridge {
   // -- state ---------------------------------------------------------------
 
   _fresh() {
-    return { offset: 0, pending: {}, wakes: {}, capped: {}, delivered: [], orphans: 0 }
+    return { offset: 0, pending: {}, wakes: {}, capped: {}, sessionWakes: {}, sessionCapped: {},
+      delivered: [], orphans: 0 }
   }
 
   loadState() {
@@ -159,6 +161,8 @@ export class WakeyBridge {
         pending: raw.pending && typeof raw.pending === 'object' ? raw.pending : {},
         wakes: raw.wakes && typeof raw.wakes === 'object' ? raw.wakes : {},
         capped: raw.capped && typeof raw.capped === 'object' ? raw.capped : {},
+        sessionWakes: raw.sessionWakes && typeof raw.sessionWakes === 'object' ? raw.sessionWakes : {},
+        sessionCapped: raw.sessionCapped && typeof raw.sessionCapped === 'object' ? raw.sessionCapped : {},
         delivered: Array.isArray(raw.delivered) ? raw.delivered : [],
       }
     } catch {
@@ -308,7 +312,7 @@ export class WakeyBridge {
     const gate = this.retry.get(session)
     if (gate && gate.nextAt > this.now()) return
 
-    const composed = this._compose(batch)
+    const composed = this._compose(batch, session)
     if (!composed) {
       // Everything left was already suppressed by the cap and the note went out
       // earlier: consume it so it does not sit pending forever.
@@ -363,21 +367,32 @@ export class WakeyBridge {
     this._log(`not acknowledged for ${session} (${err.message}); retry ${attempt} in ${delay}ms`)
   }
 
-  _compose(batch) {
+  _compose(batch, session) {
     const now = this.now()
     const blocks = []
     const notes = []
     const jobs = new Set()
+    const recentSession = (this.state.sessionWakes[session] || [])
+      .filter((ts) => now - ts < CAP_WINDOW_MS)
+    const sessionFull = recentSession.length >= this.sessionCapPerHour
     for (const event of batch) {
       const job = event.job || 'job'
-      if (event.status === 'success' && !this.wakeOnSuccess) {
-        jobs.add(job)
+      const key = event.loop_key || job
+      if (sessionFull) {
+        if (!this.state.sessionCapped[session] && !notes.some((note) => note.session)) {
+          notes.push({ session, text: `session wake cap reached: ${this.sessionCapPerHour} wakes in `
+            + 'the last hour, further events are recorded only' })
+        }
         continue
       }
-      const recent = (this.state.wakes[job] || []).filter((ts) => now - ts < CAP_WINDOW_MS)
+      if (event.status === 'success' && !this.wakeOnSuccess) {
+        jobs.add(key)
+        continue
+      }
+      const recent = (this.state.wakes[key] || []).filter((ts) => now - ts < CAP_WINDOW_MS)
       if (recent.length >= this.capPerHour) {
-        if (!this.state.capped[job]) {
-          notes.push({ job, text: `wake cap reached for ${job}: ${this.capPerHour} wakes in the last `
+        if (!this.state.capped[key] && !notes.some((note) => note.key === key)) {
+          notes.push({ key, text: `wake cap reached for ${key}: ${this.capPerHour} wakes in the last `
             + 'hour, further events are recorded only' })
         }
         continue
@@ -385,13 +400,14 @@ export class WakeyBridge {
       const seq = event.seq ?? '?'
       const type = event.type || 'event'
       blocks.push(`event: ${job}#${seq} ${type}\n${event.digest || event.label || event.hint || ''}`)
-      jobs.add(job)
+      jobs.add(key)
     }
     if (blocks.length === 0 && notes.length === 0) return null
     const parts = []
     if (blocks.length) parts.push(blocks.join('\n\n---\n\n'))
     if (notes.length) parts.push(notes.map((note) => note.text).join('\n'))
-    return { text: `${MESSAGE_HEADER}\n\n${parts.join('\n\n')}`, jobs, notes }
+    return { text: `${MESSAGE_HEADER}\n\n${parts.join('\n\n')}`, jobs, notes,
+      delivered: blocks.length }
   }
 
   _ack(session, batch, composed) {
@@ -401,13 +417,20 @@ export class WakeyBridge {
     this.state.delivered.push(...ids)
     this.state.delivered = this.state.delivered.slice(-DELIVERED_KEEP)
     const now = this.now()
-    for (const job of composed.jobs) {
-      const wakes = (this.state.wakes[job] || []).filter((ts) => now - ts < CAP_WINDOW_MS)
+    for (const key of composed.jobs) {
+      const wakes = (this.state.wakes[key] || []).filter((ts) => now - ts < CAP_WINDOW_MS)
       wakes.push(now)
-      this.state.wakes[job] = wakes
+      this.state.wakes[key] = wakes
     }
     for (const note of composed.notes) {
-      this.state.capped[note.job] = true
+      if (note.session) this.state.sessionCapped[note.session] = true
+      else this.state.capped[note.key] = true
+    }
+    if (composed.delivered) {
+      const sessionWakes = (this.state.sessionWakes[session] || [])
+        .filter((ts) => now - ts < CAP_WINDOW_MS)
+      sessionWakes.push(now)
+      this.state.sessionWakes[session] = sessionWakes
     }
     this.retry.delete(session)
   }
