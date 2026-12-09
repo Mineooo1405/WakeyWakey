@@ -6,6 +6,8 @@
       name: '@mineooo/dsh-plugin-wakey'
       config:
         home: 'D:/WakeyWakey/.wakey'
+        dryRun: true
         coalesceSeconds: 5
         capPerHour: 3
         wakeOnSuccess: true
+        logFile: 'D:/WakeyWakey/.wakey/wakey-plugin.log'

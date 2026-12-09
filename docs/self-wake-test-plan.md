@@ -1,6 +1,7 @@
 # Self-wake test plan (WakeyWakey wakes its own parent agent)
 
-Status: **plugin built and unit-tested 2026-12-09; plan not executed, plugin not installed.** The
+Status: **plugin built, unit-tested, and installed with `dryRun: true` 2026-12-09 12:19; plan not
+executed.** The
 experiments below must pass before WakeyWakey may steer a real session.
 
 Goal: a supervised job's event makes an *idle* dsh session start a new turn carrying the
@@ -187,5 +188,11 @@ wake message and the next assistant step, not the whole log).
   serves it);
 - desktop app must stay open except in case 6, where the headless resume fallback applies;
 - no product code reads `~/.dsh/.credentials.yaml`; the plugin opens no socket and holds no secret;
-- `dry_run` mode (log the intended wake, send no message) must be exercised first so a bug cannot
-  spam the session; the plugin config flag for it is not implemented yet (gap, see decisions).
+- `dryRun` is implemented and must stay `true` until case 1 passes; in dry run the plugin logs the
+  exact message and target (`dry-run: would steer <session> [<job>#<seq>, ...]`) and still advances
+  the cursor, so a real run needs `dryRun: false` in `plugin/cordis.patch.yml` plus a Host restart;
+- delivery is at-least-once: a wake message is acknowledged only after `ctx.sessions.flush` resolves,
+  so a duplicate is possible and is recognisable by the `event: <job>#<seq>` line;
+- before the real run, decide whether to reset `<WAKEY_HOME>/wakey-plugin-state.json` (`delivered`,
+  `wakes`, `capped`) — it is persistent by design, and old ids/cap windows would otherwise carry
+  into the results.

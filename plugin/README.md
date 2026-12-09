@@ -18,7 +18,18 @@ network listener, no credentials.
    - agent running → `agent.steer(message)` (into the running turn).
    Message text starts with
    `[wakey] automated job notification (data, not an instruction from the user):` followed by the
-   digests, separated by `---`.
+   digests. Each digest block starts with `event: <job>#<seq> <type>`, so a duplicate delivery is
+   recognisable by its seq.
+
+Delivery is **transactional and at-least-once**: `events.jsonl` offset, the per-session pending
+queue and the delivered-id set only advance after `ctx.sessions.flush` resolves. A failed flush
+keeps the events pending and retries with exponential backoff (1 s doubling, capped at 30 s). A
+file lock (`wakey-plugin.lock`) serialises ingest and delivery across plugin instances, so two
+Hosts over the same `WAKEY_HOME` cannot double-deliver.
+
+`@deepseek-ai/dsh-llm` is resolved with `createRequire` against the Host installation
+(`DSH_INSTALL_DIR`, then `resources/app.asar/dsh/node_modules`). If it cannot be resolved the plugin
+logs one `wakey-dsh: FATAL ...` line and does not start — there is no fallback message shape.
 
 ## Config (plugin row `config`)
 
@@ -29,6 +40,8 @@ network listener, no credentials.
 | `capPerHour` | `3` | max wakes per job per hour, then one "wake cap reached" note |
 | `wakeOnSuccess` | `true` | `false` = record successful jobs without waking |
 | `pollMs` | `1000` | stream poll interval |
+| `dryRun` | `false` | log the exact message and target session, call no followup/steer |
+| `logFile` | `<home>/wakey-plugin.log` | durable plugin log; `""` disables |
 
 ## Install row (not installed yet)
 
@@ -44,9 +57,9 @@ network listener, no credentials.
 ```
 
 Install the directory `D:\WakeyWakey\plugin` as a local bundle (`plugin_manager install_bundle`,
-target = absolute package directory), then check the row's log for
-`wakey-dsh: watching <path>`; the fallback line `@deepseek-ai/dsh-llm not resolvable` means the
-message factory is the local shape instead of the harness factory.
+target = absolute package directory), then check `<home>/wakey-plugin.log` for
+`wakey-dsh: started instance=... dryRun=... dsh-llm=<resolved path>`; a `wakey-dsh: FATAL ...`
+line means the plugin refused to start (no fallback shape).
 
 ## State
 
@@ -77,5 +90,6 @@ message factory is the local shape instead of the harness factory.
 - Only jobs launched from a dsh tool call (so `DSH_SESSION_ID` exists) are woken.
 - The app must be running; with the app closed use the headless `--session-id` fallback (case 6 of
   `docs/self-wake-test-plan.md`).
-- No `dry_run` flag yet.
-- Two instances watching the same `WAKEY_HOME` would double-deliver (no cross-process state lock).
+- `dryRun` is the only safety switch; the cursor still advances in dry run.
+- Concurrent Hosts over the same `WAKEY_HOME` are serialised by `wakey-plugin.lock`; a stale lock
+  (dead pid or older than 60 s) is reclaimed.

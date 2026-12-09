@@ -57,6 +57,11 @@ def stream_lock_path() -> Path:
     return home() / ".events-stream.lock"
 
 
+def stream_seq_path() -> Path:
+    """Dense, host-wide sequence number for the event stream (duplicate detection)."""
+    return home() / "events.seq"
+
+
 def meta_path(directory: Path) -> Path:
     return Path(directory) / "meta.json"
 

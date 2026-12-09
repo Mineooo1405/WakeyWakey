@@ -18,8 +18,18 @@ def test_append_stream_writes_one_parseable_line(tmp_path, monkeypatch):
     assert event["job"] == "j1"
     assert event["session"] == "s1"
     assert event["type"] == "finished"
+    assert isinstance(event["seq"], int) and event["seq"] >= 1
     assert event["id"] == f"j1:finished:{event['ts']}"
     assert event["digest"].startswith("wakey job j1")
+
+
+def test_stream_seq_is_dense_and_monotonic(tmp_path, monkeypatch):
+    monkeypatch.setenv("WAKEY_HOME", str(tmp_path))
+    seqs = [events.append_stream("j1", "finished", session="s1")["seq"] for _ in range(3)]
+    assert seqs == [1, 2, 3]
+    # a lost counter file falls back to line count + 1 instead of restarting at 1
+    (tmp_path / "events.seq").unlink()
+    assert events.append_stream("j1", "finished", session="s1")["seq"] == 4
 
 
 def test_run_records_session_and_publishes_digest(tmp_path, monkeypatch):

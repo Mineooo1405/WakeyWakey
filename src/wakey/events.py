@@ -49,16 +49,22 @@ def append_stream(job_id: str, event_type: str, **fields: Any) -> dict[str, Any]
     """
     path = state.stream_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    event: dict[str, Any] = {"ts": iso(), "job": job_id, "type": event_type}
-    event.update(fields)
-    event.setdefault("session", "")
-    event["id"] = f"{job_id}:{event_type}:{event['ts']}"
-    line = json.dumps(event, ensure_ascii=False) + "\n"
+    seq_path = state.stream_seq_path()
     with FileLock(state.stream_lock_path()):
+        try:
+            seq = int(seq_path.read_text(encoding="utf-8").strip()) + 1
+        except (OSError, ValueError):
+            seq = _count_lines(path) + 1
+        event: dict[str, Any] = {"seq": seq, "ts": iso(), "job": job_id, "type": event_type}
+        event.update(fields)
+        event.setdefault("session", "")
+        event["id"] = f"{job_id}:{event_type}:{event['ts']}"
+        line = json.dumps(event, ensure_ascii=False) + "\n"
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(line)
             fh.flush()
             os.fsync(fh.fileno())
+        seq_path.write_text(str(seq), encoding="utf-8")
     return event
 
 

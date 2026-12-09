@@ -2,26 +2,61 @@
  * wakey-dsh: Host half of WakeyWakey.
  *
  * Tails <WAKEY_HOME>/events.jsonl and appends one user-role message to the dsh
- * session that launched each job, so the agent is woken by the Host itself
- * (the same path a subagent settlement notice takes) instead of polling with
- * sleep+tail. Idle session -> followup (queued, starts a turn); busy session ->
- * steer (into the running turn).
+ * session that launched each job (the same delivery path a subagent notice
+ * takes). Idle session -> followup (queued, starts a turn); busy -> steer.
  *
  * Host-only bundle: no client half, no network listener, no credentials.
+ * If @deepseek-ai/dsh-llm cannot be resolved from the Host installation the
+ * plugin refuses to start: there is no fallback message shape.
  */
 import path from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
 
-import { WakeyBridge } from './wakey-bridge.js'
+import { WakeyBridge, logLine } from './wakey-bridge.js'
 
 export const name = 'wakey-dsh'
 export const inject = ['agents', 'sessions']
 
 const DEFAULT_COALESCE_SECONDS = 5
 const DEFAULT_CAP_PER_HOUR = 3
+const INSTANCE = randomUUID().slice(0, 8)
+
+function candidateDshRoots() {
+  const roots = []
+  if (process.env.DSH_INSTALL_DIR) roots.push(process.env.DSH_INSTALL_DIR)
+  if (process.resourcesPath) {
+    roots.push(path.join(process.resourcesPath, 'app.asar', 'dsh', 'node_modules',
+      '@deepseek-ai', 'dsh'))
+  }
+  roots.push(path.join(path.dirname(process.execPath), 'resources', 'app.asar', 'dsh',
+    'node_modules', '@deepseek-ai', 'dsh'))
+  return [...new Set(roots)]
+}
+
+async function resolveLlm() {
+  const failures = []
+  for (const root of candidateDshRoots()) {
+    try {
+      const hostRequire = createRequire(path.join(root, 'index.js'))
+      const entry = hostRequire.resolve('@deepseek-ai/dsh-llm')
+      const mod = await import(pathToFileURL(entry).href)
+      if (typeof mod.createUserMessage !== 'function') {
+        throw new Error('dsh-llm resolved but exports no createUserMessage')
+      }
+      return { mod, entry }
+    } catch (err) {
+      failures.push(`${root} -> ${err.message}`)
+    }
+  }
+  throw new Error('cannot resolve @deepseek-ai/dsh-llm from the Host installation; refusing to '
+    + `start (tried: ${failures.join(' | ')})`)
+}
 
 export function apply(ctx, config = {}) {
-  const home = config.home || process.env.WAKEY_HOME
-    || path.join(process.cwd(), '.wakey')
+  const home = config.home || process.env.WAKEY_HOME || path.join(process.cwd(), '.wakey')
+  const logFile = config.logFile === '' ? null : (config.logFile || path.join(home, 'wakey-plugin.log'))
   const log = (message) => {
     try {
       ctx.logger.info(message)
@@ -37,27 +72,43 @@ export function apply(ctx, config = {}) {
     coalesceSeconds: config.coalesceSeconds ?? DEFAULT_COALESCE_SECONDS,
     capPerHour: config.capPerHour ?? DEFAULT_CAP_PER_HOUR,
     pollMs: config.pollMs ?? 1000,
+    dryRun: config.dryRun === true,
+    logFile,
     log,
     afterFollowup: (agent) => ctx.sessions.flush(agent.session),
   })
 
-  // Prefer the harness factory so the message carries the canonical shape
-  // (generated id, frozen payload). Falls back to the local shape if the
-  // package is not resolvable from the bundle location.
-  import('@deepseek-ai/dsh-llm').then((llm) => {
-    if (typeof llm.createUserMessage === 'function') {
-      bridge.setMessageFactory(({ text, session }) => llm.createUserMessage({
-        content: [{ type: 'text', text }],
-        source: { kind: 'wakey-event', session },
-      }))
-    }
-  }).catch(() => {
-    log('wakey-dsh: @deepseek-ai/dsh-llm not resolvable; using the built-in message shape')
-  })
-
   ctx.effect(() => {
-    bridge.start()
-    log(`wakey-dsh: watching ${bridge.streamPath}`)
-    return () => bridge.stop()
-  }, 'wakey-dsh.watch()')
+    let stopped = false
+    const boot = async () => {
+      try {
+        const { mod, entry } = await resolveLlm()
+        if (stopped) return
+        bridge.setMessageFactory(({ text, session }) => mod.createUserMessage({
+          content: [{ type: 'text', text }],
+          source: { kind: 'wakey-event', session },
+        }))
+        bridge.start()
+        const line = `wakey-dsh: started instance=${INSTANCE} pid=${process.pid} `
+          + `dryRun=${bridge.dryRun} stream=${bridge.streamPath} capPerHour=${bridge.capPerHour} `
+          + `coalesceMs=${bridge.coalesceMs} wakeOnSuccess=${bridge.wakeOnSuccess} dsh-llm=${entry}`
+        logLine(logFile, line)
+        log(line)
+      } catch (err) {
+        // Refuse to start: no fallback message shape, no bridge, one clear error.
+        const line = `wakey-dsh: FATAL ${err.message}`
+        logLine(logFile, line)
+        try {
+          ctx.logger.error(line)
+        } catch {
+          // the log file line above is the durable copy
+        }
+      }
+    }
+    boot()
+    return () => {
+      stopped = true
+      bridge.stop()
+    }
+  }, 'wakey-dsh.start()')
 }

@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { MESSAGE_HEADER, WakeyBridge } from '../wakey-bridge.js'
+import { MESSAGE_HEADER, WakeyBridge, acquireLockFile, releaseLockFile } from '../wakey-bridge.js'
 
 function tmpHome() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'wakey-dsh-'))
@@ -248,5 +248,97 @@ test('does not advance past a partial trailing line', async () => {
     assert.equal(bridge.state.offset, 0)
   } finally {
     bridge.stop()
+  }
+})
+
+test('dry run logs the exact message and touches no session', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const logFile = path.join(home, 'wakey-plugin.log')
+  appendEvent(home, makeEvent('session-a', 'j1', { seq: 2, digest: 'wakey job j1\nstatus: failed' }))
+  const bridge = makeBridge(home, new Map([['session-a', agent]]),
+    { dryRun: true, logFile })
+  bridge.start()
+  try {
+    await waitFor(() => bridge.state.delivered.length === 1)
+  } finally {
+    bridge.stop()
+  }
+  assert.equal(agent.received.length, 0, 'dry run never calls followup/steer')
+  const log = fs.readFileSync(logFile, 'utf8')
+  assert.match(log, /dry-run: would followup session-a \[j1#2\]/)
+  assert.match(log, /automated job notification/)
+  assert.match(log, /status: failed/)
+  assert.equal(bridge.state.delivered.length, 1)
+})
+
+test('keeps the event pending until the session flush acknowledges, then retries', async () => {
+  let clock = Date.now()
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  let flushCalls = 0
+  const afterFollowup = async () => {
+    flushCalls += 1
+    if (flushCalls === 1) throw new Error('persistence not ready')
+  }
+  appendEvent(home, makeEvent('session-a', 'j-retry', { seq: 5 }))
+  const bridge = makeBridge(home, new Map([['session-a', agent]]),
+    { afterFollowup, now: () => clock })
+  bridge.start()
+  try {
+    await waitFor(() => bridge.retry.get('session-a')?.attempt === 1)
+    assert.equal(bridge.state.delivered.length, 0, 'not acknowledged, so not advanced')
+    assert.equal((bridge.state.pending['session-a'] || []).length, 1)
+    clock += 5000 // past the 1 s backoff
+    bridge.pump()
+    await waitFor(() => bridge.state.delivered.length === 1)
+    assert.equal(agent.received.length, 2, 'at least once: the duplicate carries the same seq')
+    assert.equal(textOf(agent.received[0].message), textOf(agent.received[1].message))
+    assert.match(textOf(agent.received[1].message), /j-retry#5/)
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('two instances never double-deliver the same event', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const agents = new Map([['session-a', agent]])
+  appendEvent(home, makeEvent('session-a', 'j-once'))
+  const first = makeBridge(home, agents)
+  const second = makeBridge(home, agents)
+  first.start()
+  second.start()
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.equal(agent.received.length, 1, 'exactly one delivery across two instances')
+  } finally {
+    first.stop()
+    second.stop()
+  }
+})
+
+test('a held state lock blocks delivery until it is released', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  appendEvent(home, makeEvent('session-a', 'j-lock'))
+  const bridge = makeBridge(home, new Map([['session-a', agent]]))
+  const lock = acquireLockFile(home)
+  assert.ok(lock, 'lock acquired')
+  bridge.start()
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.equal(agent.received.length, 0, 'the holder of the lock owns delivery')
+    assert.equal(bridge.state.delivered.length, 0)
+  } finally {
+    releaseLockFile(lock)
+    bridge.stop()
+  }
+  const third = makeBridge(home, new Map([['session-a', agent]]))
+  third.start()
+  try {
+    await waitFor(() => agent.received.length === 1)
+  } finally {
+    third.stop()
   }
 })
