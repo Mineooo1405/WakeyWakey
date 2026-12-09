@@ -41,6 +41,27 @@ def append(directory: Path, event_type: str, **fields: Any) -> dict[str, Any]:
     return event
 
 
+def append_stream(job_id: str, event_type: str, **fields: Any) -> dict[str, Any]:
+    """Append one line to the host-wide stream the dsh plugin tails.
+
+    Separate from the per-job log: the plugin needs a single file that carries
+    the session id, so it can route without scanning every job directory.
+    """
+    path = state.stream_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    event: dict[str, Any] = {"ts": iso(), "job": job_id, "type": event_type}
+    event.update(fields)
+    event.setdefault("session", "")
+    event["id"] = f"{job_id}:{event_type}:{event['ts']}"
+    line = json.dumps(event, ensure_ascii=False) + "\n"
+    with FileLock(state.stream_lock_path()):
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(line)
+            fh.flush()
+            os.fsync(fh.fileno())
+    return event
+
+
 def read_all(directory: Path) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
     try:

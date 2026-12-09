@@ -15,6 +15,10 @@ DEFAULT_HOME = ".wakey"
 ENV_MAX_WAIT = "WAKEY_MAX_WAIT"
 DEFAULT_MAX_WAIT = 50.0
 
+# The harness session that launched the job (recorded at launch time). The dsh
+# plugin routes events back to exactly this session.
+ENV_SESSION = "DSH_SESSION_ID"
+
 
 def home() -> Path:
     raw = os.environ.get(ENV_HOME) or DEFAULT_HOME
@@ -42,6 +46,15 @@ def log_path(directory: Path) -> Path:
 
 def events_path(directory: Path) -> Path:
     return Path(directory) / "events.jsonl"
+
+
+def stream_path() -> Path:
+    """Host-wide event stream: one JSON line per wake-worthy event, all jobs."""
+    return home() / "events.jsonl"
+
+
+def stream_lock_path() -> Path:
+    return home() / ".events-stream.lock"
 
 
 def meta_path(directory: Path) -> Path:

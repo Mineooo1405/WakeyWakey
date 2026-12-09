@@ -1,0 +1,11 @@
+# Rows inserted when the profile loads the @mineooo/dsh-plugin-wakey bundle.
+# `home` must equal the WAKEY_HOME used by the wakey MCP row and by `wakey run`
+# (both write/read <home>/events.jsonl).
+- insert:
+    - id: wakey-dsh
+      name: '@mineooo/dsh-plugin-wakey'
+      config:
+        home: 'D:/WakeyWakey/.wakey'
+        coalesceSeconds: 5
+        capPerHour: 3
+        wakeOnSuccess: true

@@ -1,7 +1,7 @@
 # Self-wake test plan (WakeyWakey wakes its own parent agent)
 
-Status: **plan only, not executed.** Written 2026-12-09. Product code not started; this file
-defines the experiments that must pass before WakeyWakey may steer a real session.
+Status: **plugin built and unit-tested 2026-12-09; plan not executed, plugin not installed.** The
+experiments below must pass before WakeyWakey may steer a real session.
 
 Goal: a supervised job's event makes an *idle* dsh session start a new turn carrying the
 digest, without the agent polling, without a watcher subagent, and without losing or duplicating
@@ -15,10 +15,10 @@ and starts a turn. **session** = the dsh session whose job launched the event.
 
 | Channel | Verdict | How |
 | --- | --- | --- |
-| Host HTTP API, `POST /api/session/prompt` | **works, proven end-to-end** | mint an owner cookie `dsh-auth-<b64url(sha256(authority))>` from the `client-connection/browser-session` secret in `~/.dsh/.credentials.yaml`, then POST `{type:'client-request', method:'session/prompt', payload:{args:{request:{requestId, sessionId, mode:'queue', content:[{type:'text',text}]}}}}` |
-| Plugin in the desktop profile (`agent.followup`) | works by construction, not yet executed | Host-process module; `ctx.agents.get(sessionId).followup(createUserMessage(...))`; file/socket watch available |
+| Plugin in the desktop profile (`agent.followup`) | **production channel: built, unit-tested, not yet executed end-to-end** | Host-process bundle `WakeyWakey/plugin` (`@mineooo/dsh-plugin-wakey`); tails `<WAKEY_HOME>/events.jsonl`, routes by `DSH_SESSION_ID` recorded at launch, calls `agent.followup(createUserMessage({... source:{kind:'wakey-event'}}))` when idle and `agent.steer(...)` when busy, then `ctx.sessions.flush` |
+| Host HTTP API, `POST /api/session/prompt` | **probe only, not shipped** | mint an owner cookie `dsh-auth-<b64url(sha256(authority))>` from the `client-connection/browser-session` secret in `~/.dsh/.credentials.yaml`, then POST `{type:'client-request', method:'session/prompt', payload:{args:{request:{requestId, sessionId, mode:'queue', content:[{type:'text',text}]}}}}`; rejected for the product because it needs the credential file and is version-fragile |
 | MCP notification (`notifications/*`) | does not work | dsh registers only cancelled/progress + tools/list_changed; the rest is dropped |
-| `dsh --profile headless --session-id` on an open session | does not work | `SessionAlreadyOwnedError`, exit 1, fail-fast; only works with the app closed |
+| `dsh --profile headless --session-id` | **fallback for case 6** (app closed, write lease free) | resumes the same session with `--session-id`; refused only while the desktop app holds the lease, so it cannot wake a live session |
 | `dsh-schedule` task into an existing session | works in-app | `agent.followup` via the `schedule/resolve-agent` waterfall; only as an in-app scheduler |
 
 Probe evidence (`D:\WakeyWakey-probes\wake-probe.mjs`, node, detached via `Start-Process`):
@@ -26,12 +26,12 @@ armed `2026-12-09T03:01:30.112Z` (`12:01:30` local), posted `03:02:30.171Z` stat
 `{"ok":true,"value":{"accepted":true}}`, and the idle session started a new turn whose user
 message was exactly `WAKE-PROBE 12:02:30` — no polling, no subagent, no user typing.
 
-Consequence for the architecture: the deliverable is a **wake bridge that lives inside the
-desktop Host** (plugin) so it can call `agent.followup` directly; the Host HTTP API is the
-*probe/test harness* channel, not the product channel, because minting the owner cookie requires
-reading `~/.dsh/.credentials.yaml` and any same-user process that reads it becomes a full owner.
-The plugin path has the same trust boundary but no credential theft: it runs in the Host and gets
-the agent registry legitimately.
+Consequence for the architecture (revised by the user after the probe): the deliverable is the
+**plugin** (`WakeyWakey/plugin`), a Host-process bundle that calls `agent.followup`/`agent.steer`
+directly. The Host HTTP API stays a probe: minting the owner cookie needs
+`~/.dsh/.credentials.yaml`, the endpoint is version-fragile, and the Host listens on `0.0.0.0`
+(any same-user process is an owner), so it must never ship. The plugin has no listener, reads no
+credentials, and is the same trust boundary as any other Host plugin.
 
 
 ---
@@ -115,24 +115,27 @@ archived/deleted; (c) start the app again and open the session.
 Pass criterion:
 - the event stays in `WAKEY_HOME` (durable), no crash, no partial digest;
 - on the next app start / session open, the pending event is delivered once (case 6a/6c), or
-  clearly reported as undeliverable (`wakey jobs --undelivered`) with a fallback push
-  notification (case 6b);
+  clearly reported as undeliverable (case 6b);
+- **fallback path (app closed, write lease free):** `dsh --profile headless --session-id <session>`
+  resumes that session and can be handed the pending digest (exit 0, one turn, no second live
+  writer); while the app is open the same command must fail fast with `SessionAlreadyOwnedError`;
 - nothing wakes a *different* session and no data is attributed to the wrong job.
 
-Log: event ts, app stop/start ts, delivery ts, `undelivered` output, notification receipt.
+Log: event ts, app stop/start ts, delivery ts, the plugin's `pending` map in
+`wakey-plugin-state.json`, headless exit status and transcript.
 
 ## Case 7 — wake loop guard
 
-Setup: a job that fails in < 1 s; the agent (or a script) reruns it after each wake. Cap = 5
-wakes per job per hour (configurable `wake_cap_per_hour`).
+Setup: a job that fails in < 1 s; the agent (or a script) reruns it after each wake. Cap = 3
+wakes per job per hour (plugin config `capPerHour`, default 3).
 
 Pass criterion:
-- exactly 5 wakes for that job id in the first hour, then suppression with a single
-  `wake suppressed: cap reached` note (not silence forever);
+- exactly 3 wakes for that job id in the first hour, then suppression with a single
+  `wake cap reached for <job>` note (not silence forever);
 - a *different* job id is unaffected; the counter resets by window, not by app restart;
 - the transcript shows no runaway turns and no crash.
 
-Log: wake timestamps, cap config, suppression note, counter file contents across restart.
+Log: wake timestamps, cap config, cap note, `wakes`/`capped` maps across restart.
 
 ## Case 8 — two sessions open
 
@@ -141,7 +144,8 @@ Setup: session A launches job X; session B is open and idle. Event for X arrives
 Pass criterion:
 - the wake goes only to A, exactly once; B's transcript unchanged;
 - B can still see job X via `wakey jobs` (read-only), but never receives its wake;
-- delivery cursor per (session, job) is not shared with B.
+- the plugin keeps a pending queue per session and skips already-delivered event ids, so B's
+  unrelated session state cannot consume A's event.
 
 Log: session ids, wake destination, both transcripts.
 
@@ -172,11 +176,16 @@ wake message and the next assistant step, not the whole log).
 ## Preconditions / risks that would invalidate results
 
 - anything below still polling (a `sleep` loop, a `wakey jobs` poll) invalidates cases 1 and 9;
-- the wake channel must be the one probed in Step 4 (Host HTTP for cases, plugin after it
-  exists); a subagent notice is not a valid substitute;
-- desktop app must stay open except in case 6;
-- the dsh profile patch must be reverted after the probe (no leftover MCP/probe entries);
-- the probe channel reads `~/.dsh/.credentials.yaml` to mint the cookie: keep those scripts in
-  `D:\WakeyWakey-probes`, never ship that read in product code;
-- `dry_run` mode (log intended wake, no message) must be exercised first so a bug cannot spam
-  the session.
+- the wake channel must be the plugin (`@mineooo/dsh-plugin-wakey`); the Host HTTP probe channel is
+  retired and a subagent notice is not a valid substitute;
+- the plugin row must be active in the desktop profile and the app restarted if the row reports
+  `restart-required` (an HMR apply is not proof of a fresh module generation);
+- `WAKEY_HOME` must be identical in three places: the `wakey` MCP row env, the shell that runs
+  `wakey run`, and the plugin row's `home` config — otherwise the plugin tails a file nobody writes;
+- `wakey run` must be launched from a dsh tool call so `DSH_SESSION_ID` is in its environment; a job
+  launched outside dsh has `session: ""` and is skipped by the plugin (MCP `wait_for_event` still
+  serves it);
+- desktop app must stay open except in case 6, where the headless resume fallback applies;
+- no product code reads `~/.dsh/.credentials.yaml`; the plugin opens no socket and holds no secret;
+- `dry_run` mode (log the intended wake, send no message) must be exercised first so a bug cannot
+  spam the session; the plugin config flag for it is not implemented yet (gap, see decisions).

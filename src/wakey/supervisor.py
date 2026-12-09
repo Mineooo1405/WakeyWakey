@@ -10,7 +10,7 @@ from typing import Any
 
 from wakey import events, state
 from wakey.classify import classify
-from wakey.digest import capture_env
+from wakey.digest import build_digest, capture_env, render_digest
 from wakey.util import (FileLock, file_size, iso, kill_proc, pid_state, spawn_detached,
                         terminate_pid, tail_lines)
 
@@ -28,6 +28,7 @@ def build_spec(argv: list[str], name: str, cwd: str, stall_min: float, timeout_s
         "timeout_s": float(timeout_s or 0.0),
         "mode": mode,
         "pid": pid,
+        "session": os.environ.get(state.ENV_SESSION) or "",
         "env": capture_env(),
         "created_at": iso(),
     }
@@ -126,7 +127,8 @@ def supervise(directory: Path) -> int:
     meta["started_at"] = meta.get("started_at") or time.time()
     state.save_meta(directory, meta)
     events.append(directory, "started", name=meta.get("name") or "",
-                  pid=meta.get("pid"), command=" ".join(spec.get("argv") or []))
+                  pid=meta.get("pid"), command=" ".join(spec.get("argv") or []),
+                  session=spec.get("session") or "")
 
     return _monitor(directory, spec, meta, proc=proc, pid=meta.get("pid"))
 
@@ -172,6 +174,8 @@ def _monitor(directory: Path, spec: dict[str, Any], meta: dict[str, Any],
             state.save_meta(directory, meta)
             events.append(directory, "stall", label=label, error_line=line, hint=hint,
                           idle_s=round(now - last_progress, 1))
+            _stream(directory, spec, "stall", status="stalled", label=label,
+                    error_line=line, hint=hint, duration=now - started)
         if alive and timeout_s > 0 and now - started >= timeout_s:
             timed_out = True
             if proc is not None:
@@ -225,3 +229,18 @@ def _finalize(directory: Path, meta: dict[str, Any], exit_code: int | None, labe
             return
         events.append(directory, "finished", status=status, exit_code=exit_code, label=label,
                       error_line=line, hint=hint, duration_s=round(max(0.0, duration), 1))
+    _stream(directory, state.load_spec(directory), "finished", status=status, label=label,
+            error_line=line, hint=hint, duration=duration)
+
+
+def _stream(directory: Path, spec: dict[str, Any], event_type: str, *, status: str,
+            label: str, error_line: str, hint: str, duration: float) -> None:
+    """Publish a wake-worthy event (with its rendered digest) to the host stream."""
+    try:
+        digest = render_digest(build_digest(directory))
+    except Exception:  # a digest failure must never lose the event
+        digest = ""
+    events.append_stream(directory.name, event_type,
+                         session=str(spec.get("session") or ""),
+                         status=status, label=label, error_line=error_line, hint=hint,
+                         duration_s=round(max(0.0, duration), 1), digest=digest)

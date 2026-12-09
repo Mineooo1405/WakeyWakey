@@ -1,0 +1,22 @@
+{
+  "name": "@mineooo/dsh-plugin-wakey",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Wake the launching dsh session when a wakey-supervised job ends, fails or stalls.",
+  "exports": {
+    ".": "./index.js"
+  },
+  "files": [
+    "index.js",
+    "wakey-bridge.js",
+    "cordis.patch.yml",
+    "README.md",
+    "test"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
