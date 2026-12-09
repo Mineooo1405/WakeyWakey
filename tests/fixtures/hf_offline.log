@@ -1,0 +1,7 @@
+2026-12-09 10:02:11 loading dataset from /hf
+Traceback (most recent call last):
+  File "prepare.py", line 41, in <module>
+    path = hf_hub_download(repo_id="allenai/c4", filename="data/en.jsonl", cache_dir="/hf")
+  File "/opt/venv/lib/python3.10/site-packages/huggingface_hub/file_download.py", line 1240, in hf_hub_download
+huggingface_hub.errors.LocalEntryNotFoundError: An error happened while trying to locate the file on the Hub and we cannot find the requested files in the local cache.
+huggingface_hub.utils._errors.OfflineModeIsEnabled: Cannot reach https://huggingface.co because offline mode is enabled.

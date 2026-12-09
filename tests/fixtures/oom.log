@@ -1,0 +1,7 @@
+2026-12-09 09:41:02 starting run seed=7
+2026-12-09 09:41:03 model loaded: 1.3B params
+2026-12-09 09:41:44 Traceback (most recent call last):
+  File "train.py", line 88, in <module>
+    loss.backward()
+  File "/opt/venv/lib/python3.10/site-packages/torch/nn/modules/module.py", line 1130, in _call_impl
+torch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate 512.00 MiB (GPU 0; 23.65 GiB total capacity; 22.10 GiB already allocated; 1.02 GiB free)

@@ -1,0 +1,154 @@
+"""Build and render the short digest (a few hundred tokens)."""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import time as _time
+from pathlib import Path
+from typing import Any
+
+from wakey import events as events_mod
+from wakey import state
+from wakey.redact import redact
+
+ENV_PREFIXES = ("HF_", "TRANSFORMERS_")
+ENV_EXACT = ("CUDA_VISIBLE_DEVICES",)
+TAIL_LINES = 20
+LINE_MAX = 240
+CMD_MAX = 300
+
+
+def whitelisted_env(source: dict[str, str] | None = None) -> dict[str, str]:
+    source = dict(os.environ) if source is None else source
+    picked = {}
+    for key, value in source.items():
+        if key.startswith(ENV_PREFIXES) or key in ENV_EXACT:
+            picked[key] = value
+    return picked
+
+
+def capture_env() -> dict[str, str]:
+    return whitelisted_env()
+
+
+def gpu_snapshot() -> list[str]:
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return []
+    try:
+        proc = subprocess.run(
+            [exe, "--query-gpu=index,name,memory.used,memory.total,utilization.gpu",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    rows = []
+    for line in proc.stdout.splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) >= 5:
+            rows.append(f"gpu{parts[0]} {parts[1]} {parts[2]}/{parts[3]} MiB util={parts[4]}%")
+    return rows
+
+
+def build_digest(directory: Path, with_gpu: bool = True) -> dict[str, Any]:
+    directory = Path(directory)
+    meta = state.load_meta(directory)
+    spec = state.load_spec(directory)
+    job_events = events_mod.read_all(directory)
+    last = job_events[-1] if job_events else {}
+
+    started = float(meta.get("started_at") or _time.time())
+    ended = meta.get("ended_at")
+    duration = (float(ended) - started) if ended else (_time.time() - started)
+
+    argv = spec.get("argv") or []
+    command = " ".join(str(part) for part in argv) if argv else str(meta.get("command") or "")
+    status = str(meta.get("status") or "running")
+    exit_code = meta.get("exit_code")
+
+    log = Path(str(spec["log"])) if spec.get("log") else state.log_path(directory)
+    return {
+        "job": {
+            "id": directory.name,
+            "name": redact(str(spec.get("name") or meta.get("name") or "")),
+            "command": redact(command)[:CMD_MAX],
+            "cwd": str(spec.get("cwd") or meta.get("cwd") or ""),
+        },
+        "status": status,
+        "exit_code": exit_code,
+        "duration_s": round(max(0.0, duration), 1),
+        "label": str(meta.get("label") or last.get("label") or ""),
+        "error_line": redact(str(meta.get("error_line") or last.get("error_line") or "")),
+        "hint": redact(str(meta.get("hint") or last.get("hint") or "")),
+        "env": {key: redact(str(value))
+                for key, value in whitelisted_env(spec.get("env") or {}).items()},
+        "gpu": gpu_snapshot() if with_gpu else [],
+        "tail": [redact(line)[:LINE_MAX] for line in _log_tail(log)],
+        "event_count": len(job_events),
+        "pid": meta.get("pid"),
+    }
+
+
+def _log_tail(path: Path) -> list[str]:
+    from wakey.util import tail_lines
+
+    return tail_lines(path, TAIL_LINES)
+
+
+def render_digest(digest: dict[str, Any]) -> str:
+    job = digest.get("job", {})
+    lines = [f"wakey job {job.get('id')}" + (f" ({job.get('name')})" if job.get("name") else "")]
+    head = f"status: {digest.get('status')}"
+    if digest.get("exit_code") is not None:
+        head += f"  exit: {digest.get('exit_code')}"
+    head += f"  duration: {digest.get('duration_s')}s"
+    if digest.get("label"):
+        head += f"  label: {digest.get('label')}"
+    lines.append(head)
+    if digest.get("hint"):
+        lines.append(f"hint: {digest['hint']}")
+    if digest.get("error_line"):
+        lines.append(f"error: {digest['error_line']}")
+    if job.get("command"):
+        lines.append(f"cmd: {job['command']}")
+    if digest.get("env"):
+        lines.append("env: " + " ".join(f"{k}={v}" for k, v in digest["env"].items()))
+    if digest.get("gpu"):
+        lines.append("gpu: " + " | ".join(digest["gpu"]))
+    tail = digest.get("tail") or []
+    if tail:
+        lines.append(f"tail (last {len(tail)} lines):")
+        lines.extend("  " + line for line in tail)
+    return "\n".join(lines)
+
+
+def job_summary(directory: Path) -> str:
+    meta = state.load_meta(directory)
+    spec = state.load_spec(directory)
+    started = float(meta.get("started_at") or 0.0)
+    ended = meta.get("ended_at")
+    duration = (float(ended) - started) if ended else (_time.time() - started) if started else 0.0
+    argv = spec.get("argv") or []
+    command = " ".join(str(part) for part in argv) if argv else str(meta.get("command") or "")
+    name = spec.get("name") or meta.get("name") or ""
+    label = meta.get("label") or ""
+    status = meta.get("status") or "running"
+    text = f"{directory.name}  {status:<8} {duration:6.1f}s"
+    if label:
+        text += f"  label={label}"
+    if name:
+        text += f"  ({redact(str(name))})"
+    if command:
+        text += "  " + redact(command)[:160]
+    return text
+
+
+def render_jobs(limit: int = 20) -> str:
+    dirs = state.all_job_dirs()[:limit]
+    if not dirs:
+        return "no wakey jobs in " + str(state.jobs_dir())
+    return "\n".join(job_summary(directory) for directory in dirs)

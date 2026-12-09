@@ -1,0 +1,2 @@
+2026-12-09 10:31:00 guard: refusing to run: another instance is already running (pid 4021)
+2026-12-09 10:31:00 guard: remove /data/run/lock or wait for pid 4021

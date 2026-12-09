@@ -1,0 +1,2 @@
+docker: Error response from daemon: could not select device driver "" with capabilities: [[gpu]].
+run: docker run --gpus device=0,1,2,3 img:latest python train.py
