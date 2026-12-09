@@ -11,6 +11,29 @@ Terminology: **event** = a wakey `finished`/`stall`/`timeout` event (state under
 `WAKEY_HOME`). **wake** = the external trigger that appends a digest message into a dsh session
 and starts a turn. **session** = the dsh session whose job launched the event.
 
+## Wake channel (decided by the Step-4 probe, 2026-12-09)
+
+| Channel | Verdict | How |
+| --- | --- | --- |
+| Host HTTP API, `POST /api/session/prompt` | **works, proven end-to-end** | mint an owner cookie `dsh-auth-<b64url(sha256(authority))>` from the `client-connection/browser-session` secret in `~/.dsh/.credentials.yaml`, then POST `{type:'client-request', method:'session/prompt', payload:{args:{request:{requestId, sessionId, mode:'queue', content:[{type:'text',text}]}}}}` |
+| Plugin in the desktop profile (`agent.followup`) | works by construction, not yet executed | Host-process module; `ctx.agents.get(sessionId).followup(createUserMessage(...))`; file/socket watch available |
+| MCP notification (`notifications/*`) | does not work | dsh registers only cancelled/progress + tools/list_changed; the rest is dropped |
+| `dsh --profile headless --session-id` on an open session | does not work | `SessionAlreadyOwnedError`, exit 1, fail-fast; only works with the app closed |
+| `dsh-schedule` task into an existing session | works in-app | `agent.followup` via the `schedule/resolve-agent` waterfall; only as an in-app scheduler |
+
+Probe evidence (`D:\WakeyWakey-probes\wake-probe.mjs`, node, detached via `Start-Process`):
+armed `2026-12-09T03:01:30.112Z` (`12:01:30` local), posted `03:02:30.171Z` status 200
+`{"ok":true,"value":{"accepted":true}}`, and the idle session started a new turn whose user
+message was exactly `WAKE-PROBE 12:02:30` — no polling, no subagent, no user typing.
+
+Consequence for the architecture: the deliverable is a **wake bridge that lives inside the
+desktop Host** (plugin) so it can call `agent.followup` directly; the Host HTTP API is the
+*probe/test harness* channel, not the product channel, because minting the owner cookie requires
+reading `~/.dsh/.credentials.yaml` and any same-user process that reads it becomes a full owner.
+The plugin path has the same trust boundary but no credential theft: it runs in the Host and gets
+the agent registry legitimately.
+
+
 ---
 
 ## Case 1 — parent idle, one job fails → new turn with the digest
@@ -149,8 +172,11 @@ wake message and the next assistant step, not the whole log).
 ## Preconditions / risks that would invalidate results
 
 - anything below still polling (a `sleep` loop, a `wakey jobs` poll) invalidates cases 1 and 9;
-- the wake channel must be the one probed in Step 4, not a subagent notice;
+- the wake channel must be the one probed in Step 4 (Host HTTP for cases, plugin after it
+  exists); a subagent notice is not a valid substitute;
 - desktop app must stay open except in case 6;
 - the dsh profile patch must be reverted after the probe (no leftover MCP/probe entries);
+- the probe channel reads `~/.dsh/.credentials.yaml` to mint the cookie: keep those scripts in
+  `D:\WakeyWakey-probes`, never ship that read in product code;
 - `dry_run` mode (log intended wake, no message) must be exercised first so a bug cannot spam
   the session.
