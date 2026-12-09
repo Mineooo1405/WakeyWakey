@@ -12,10 +12,10 @@ from typing import Any
 from wakey import docker, events, state
 from wakey.classify import classify
 from wakey.digest import build_digest, capture_env, render_digest
-from wakey.util import (FileLock, file_size, iso, kill_proc, pid_state, proc_start,
+from wakey.util import (CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, FileLock,
+                        file_size, iso, kill_proc, pid_state, proc_start,
                         spawn_detached, terminate_pid, tail_lines)
 
-CREATE_NEW_PROCESS_GROUP = 0x00000200
 TAIL_FOR_CLASSIFY = 200
 TAIL_FOR_CONTAINER = 500
 
@@ -200,7 +200,7 @@ def supervise(directory: Path) -> int:
             close_fds=True,
         )
         if os.name == "nt":
-            kwargs["creationflags"] = CREATE_NEW_PROCESS_GROUP
+            kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
         else:
             kwargs["start_new_session"] = True
         proc = subprocess.Popen(argv, **kwargs)

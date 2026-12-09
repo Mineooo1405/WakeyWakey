@@ -24,7 +24,12 @@ IS_WINDOWS = os.name == "nt"
 # cross-thread and cross-process exclusion while making nested use a no-op.
 _LOCAL = threading.local()
 
-DETACHED_PROCESS = 0x00000008
+DETACHED_PROCESS = 0x00000008  # NOT used for spawns: see CREATE_NO_WINDOW
+# Hide the console window for detached spawns.  DETACHED_PROCESS alone is wrong
+# here: the uv python.exe trampoline is console-less, so the real interpreter it
+# launches allocates a new *visible* console.  A hidden console created at spawn
+# time is inherited all the way down.
+CREATE_NO_WINDOW = 0x08000000
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_TERMINATE = 0x0001
@@ -140,11 +145,12 @@ def spawn_detached(argv: list[str], cwd: str | None = None, env: dict | None = N
                    out_path: Path | None = None) -> int:
     """Start a detached process and return its pid.
 
-    On Windows the process is detached from the console, but it does **not**
-    survive the Host quitting: the app cleans up every process spawned from
-    its shell tool (measured 2026-12-09: python, a renamed python copy and a
-    cmd loop all died on tray-Quit). That is why the supervisor heartbeats and
-    the reaper publishes a ``lost`` wake after the app restarts.
+    On Windows the process gets a hidden console (``CREATE_NO_WINDOW``) so no
+    black window flashes for supervisors, workers or the commands they spawn.
+    It does **not** survive the Host quitting: the app cleans up every process
+    spawned from its shell tool (measured 2026-12-09: python, a renamed python
+    copy and a cmd loop all died on tray-Quit). That is why the supervisor
+    heartbeats and the reaper publishes a ``lost`` wake after the app restarts.
     """
     kwargs: dict[str, Any] = dict(cwd=cwd, env=env, stdin=subprocess.DEVNULL, close_fds=True)
     out = None
@@ -161,7 +167,7 @@ def spawn_detached(argv: list[str], cwd: str | None = None, env: dict | None = N
         if not IS_WINDOWS:
             kwargs["start_new_session"] = True
             return subprocess.Popen(argv, **kwargs).pid
-        flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
         return subprocess.Popen(argv, creationflags=flags, **kwargs).pid
     finally:
         if out is not None:
