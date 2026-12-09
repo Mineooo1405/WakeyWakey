@@ -22,6 +22,22 @@ def test_password_and_bearer() -> None:
     assert "s3cr3t" not in redact("api_key: s3cr3tvalue")
 
 
+def test_prefixed_env_secret_names() -> None:
+    cases = [
+        ("DB_PASSWORD=correct-horse-battery-staple", "correct-horse"),
+        ("MYSQL_PWD=hunter2", "hunter2"),
+        ("MY_API_KEY=abc123def456", "abc123def456"),
+        ("GITHUB_TOKEN=ghp_" + "Z" * 36, "Z" * 36),
+        ("PGPASSWORD=swordfish99", "swordfish99"),
+    ]
+    for raw, secret in cases:
+        out = redact(raw)
+        assert secret not in out, f"leaked in {raw!r}: {out!r}"
+        assert "<redacted>" in out
+    # ordinary prose must not be treated as an assignment
+    assert "budget" in redact("the token budget: 100")
+
+
 def test_url_credentials() -> None:
     out = redact("postgres://user:pw123@db:5432/x")
     assert "pw123" not in out

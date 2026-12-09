@@ -369,3 +369,16 @@ test('a held state lock blocks delivery until it is released', async () => {
     third.stop()
   }
 })
+
+test('pump stays quiet when its own flush holds the state lock', () => {
+  const home = tmpHome()
+  const bridge = makeBridge(home, new Map())
+  const logs = []
+  bridge.log = (message) => logs.push(message)
+  bridge.flushing.add('session-a')
+  bridge.pump()
+  assert.equal(logs.filter((line) => line.includes('lock busy')).length, 0)
+  assert.equal(bridge.pumping, false)
+  bridge.flushing.clear()
+  bridge.stop()
+})

@@ -180,6 +180,9 @@ export class WakeyBridge {
     this.pumping = true
     let lock = null
     try {
+      // a flush in this same instance holds the state lock briefly; that is
+      // self-contention, not another instance, so stay quiet and retry later
+      if (this.flushing.size > 0) return
       lock = acquireLockFile(this.home, { now: this.now })
       if (!lock) {
         const now = this.now()

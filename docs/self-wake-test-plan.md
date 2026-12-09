@@ -138,6 +138,24 @@ Pass criterion:
 
 Log: wake timestamps, cap config, cap note, `wakes`/`capped` maps across restart.
 
+Batch A note (2026-12-09): this case was driven with hand-written lines appended to
+`events.jsonl`, because the supervisor emits exactly one `finished` event per job id. The cap
+logic and its note were therefore verified against synthetic stream records, not end-to-end.
+A real rerun-on-each-wake loop creates a *new* job id every time, so a per-job cap never trips
+— that gap goes to the Batch B decision list (candidate: cap keyed by session, or by job family).
+
+### Lesson: a "must not wake" assertion needs an external end signal
+Silence alone cannot distinguish "suppressed by the cap" from "watcher stuck / bridge dead".
+Every negative case must end by a signal that is independent of the mechanism under test:
+- a timed control job launched before the silence window whose own wake ends the wait
+  (e.g. a 2-minute success job while `wakeOnSuccess: true`), or
+- an explicit operator message when no automated signal is available.
+
+Batch A's `#1006` silence check ran 15 minutes with no control job; it was accepted only
+because `plugin-state.json` showed `capped: {j-fake-7: true}`, `seq_journal` intact and the
+poll offset advanced. Record the end signal in every case log.
+
+
 ## Case 8 — two sessions open
 
 Setup: session A launches job X; session B is open and idle. Event for X arrives.

@@ -17,8 +17,8 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._\-]{8,}"), r"\1 " + REDACTED),
     (
         re.compile(
-            r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token)"
-            r"(\s*[=:]\s*)(\"?)([^\s\"',;]+)"
+            r"(?i)\b([A-Za-z0-9_.\-]*(?:password|passwd|pwd|secret|token|api[_-]?key"
+            r"|access[_-]?key|auth[_-]?token))\b(\s*[=:]\s*)(\"?)([^\s\"',;]+)"
         ),
         r"\1\2\3" + REDACTED,
     ),
