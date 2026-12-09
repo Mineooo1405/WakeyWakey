@@ -10,12 +10,19 @@ import os
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 IS_WINDOWS = os.name == "nt"
+
+# Paths already locked by the current thread.  The OS lock is per file handle,
+# so re-entering the same lock from the same thread (reap() -> finalize())
+# would deadlock against itself.  Tracking it per thread keeps the OS lock for
+# cross-thread and cross-process exclusion while making nested use a no-op.
+_LOCAL = threading.local()
 
 DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
@@ -35,29 +42,22 @@ def write_json(path: Path, obj: Any) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(obj, fh, indent=2, ensure_ascii=False)
-            fh.flush()
-            os.fsync(fh.fileno())
-        # On Windows os.replace fails with WinError 5 while another process has
-        # the destination open (plain readers do not share delete), so retry
-        # briefly instead of losing the write.
-        deadline = time.monotonic() + 2.0
-        while True:
-            try:
-                os.replace(tmp, path)
-                break
-            except PermissionError:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.02)
-    except BaseException:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, indent=2, ensure_ascii=False)
+        fh.flush()
+        os.fsync(fh.fileno())
+    # On Windows os.replace fails with WinError 5 while another process has
+    # the destination open (plain readers do not share delete), so retry
+    # briefly instead of losing the write.
+    deadline = time.monotonic() + 2.0
+    while True:
         try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+            os.replace(tmp, path)
+            break
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
 
 
 def read_json(path: Path, default: Any = None) -> Any:
@@ -73,10 +73,25 @@ class FileLock:
 
     def __init__(self, path: Path, timeout: float = 10.0):
         self.path = Path(path)
+        self._key = self.path.resolve()
         self.timeout = timeout
         self._fh = None
+        self._nested = False
+
+    @staticmethod
+    def _held() -> set[Path]:
+        held = getattr(_LOCAL, "paths", None)
+        if held is None:
+            held = set()
+            _LOCAL.paths = held
+        return held
 
     def __enter__(self) -> "FileLock":
+        held = self._held()
+        if self._key in held:
+            # Same thread already owns this lock (reap() -> finalize()).
+            self._nested = True
+            return self
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._fh = open(self.path, "a+b")
         deadline = time.monotonic() + self.timeout
@@ -91,6 +106,7 @@ class FileLock:
                     import fcntl
 
                     fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.add(self._key)
                 return self
             except OSError:
                 if time.monotonic() > deadline:
@@ -100,21 +116,24 @@ class FileLock:
                 time.sleep(0.02)
 
     def __exit__(self, *exc: object) -> None:
-        if self._fh is None:
+        if self._nested:
+            self._nested = False
             return
-        try:
-            if IS_WINDOWS:
-                import msvcrt
+        if self._fh is not None:
+            try:
+                if IS_WINDOWS:
+                    import msvcrt
 
-                self._fh.seek(0)
-                msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
+                    self._fh.seek(0)
+                    msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
 
-                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
-        finally:
-            self._fh.close()
-            self._fh = None
+                    fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                self._fh.close()
+                self._fh = None
+        self._held().discard(self._key)
 
 
 def spawn_detached(argv: list[str], cwd: str | None = None, env: dict | None = None,

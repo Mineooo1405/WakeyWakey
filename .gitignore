@@ -1,6 +1,8 @@
 .venv/
+.venv310/
 .wakey/
+.tmp/
+.backups/
 __pycache__/
 *.pyc
 .pytest_cache/
-_to_delete/

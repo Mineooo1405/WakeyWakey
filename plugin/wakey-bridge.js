@@ -64,23 +64,32 @@ export function acquireLockFile(directory, { staleMs = 60_000, now = Date.now } 
         || now() - holder.ts > staleMs
         || !processAlive(holder.pid)
       if (!stale) return null
-      try {
-        fs.unlinkSync(file)
-      } catch {
-        return null
-      }
+      if (!moveAside(file, 'stale')) return null
     }
   }
   return null
 }
 
+/** Move *file* aside without deleting it (AGENTS.md); Windows refuses to
+ * overwrite on rename, so fall back to a unique side name. */
+function moveAside(file, suffix) {
+  try {
+    fs.renameSync(file, `${file}.${suffix}`)
+    return true
+  } catch {
+    try {
+      fs.renameSync(file, `${file}.${suffix}-${process.pid}-${Date.now()}`)
+      return true
+    } catch {
+      return false
+    }
+  }
+}
+
 export function releaseLockFile(file) {
   if (!file) return
-  try {
-    fs.unlinkSync(file)
-  } catch {
-    // already gone
-  }
+  // Move, do not delete (AGENTS.md); a stale .released name is harmless.
+  moveAside(file, 'released')
 }
 
 export function buildUserMessage({ text, session }) {

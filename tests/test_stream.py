@@ -28,7 +28,8 @@ def test_stream_seq_is_dense_and_monotonic(tmp_path, monkeypatch):
     seqs = [events.append_stream("j1", "finished", session="s1")["seq"] for _ in range(3)]
     assert seqs == [1, 2, 3]
     # a lost counter file falls back to line count + 1 instead of restarting at 1
-    (tmp_path / "events.seq").unlink()
+    # (move it aside; deleting is only allowed through tools/recycle.ps1)
+    (tmp_path / "events.seq").rename(tmp_path / "events.seq.moved")
     assert events.append_stream("j1", "finished", session="s1")["seq"] == 4
 
 

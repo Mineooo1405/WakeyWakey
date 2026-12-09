@@ -44,9 +44,7 @@ def main() -> int:
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     TARGET.parent.mkdir(parents=True, exist_ok=True)
     target = _inside_repo(TARGET)
-    if target.exists():
-        print(f"removing {target}")
-        target.unlink()
+    # zipapp truncates an existing target in place; no delete needed here.
     zipapp.create_archive(BUILD, target=target, interpreter="/usr/bin/env python3",
                           main="wakey.cli:main", compressed=True)
     print(target)

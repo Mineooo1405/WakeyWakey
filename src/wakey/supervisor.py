@@ -366,8 +366,10 @@ def _monitor(directory: Path, spec: dict[str, Any], meta: dict[str, Any],
             exit_code = None if alive_now else killed_code
         events.append(directory, "timeout", label=label, error_line=line, hint=hint,
                       timeout_s=timeout_s)
+        # The job event above records the timeout; finalize records the job's
+        # terminal "finished" event (with status "timeout").
         finalize(directory, exit_code, label, line, hint, now - started,
-                 status="timeout", event_type="timeout", spec=spec, meta=meta)
+                 status="timeout", spec=spec, meta=meta)
         return 0
 
     text = "\n".join(tail_lines(log_path, TAIL_FOR_CLASSIFY))
