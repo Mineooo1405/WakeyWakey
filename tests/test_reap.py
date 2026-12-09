@@ -2,19 +2,20 @@
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
 from helpers import wait_status
-from wakey import cli, events, reap, state, supervisor, util
+from wakey import cli, events, mcp_server, reap, state, supervisor, util
 
 PY = sys.executable
 
 
 def _fake_job(*, heartbeat_age: float = 300.0, supervisor_pid: int = 999999,
-              name: str = "case6", status: str = "running") -> Path:
+              pid: int = 999998, name: str = "case6", status: str = "running") -> Path:
     directory = state.make_job_dir()
     now = time.time()
     meta = {
@@ -25,7 +26,7 @@ def _fake_job(*, heartbeat_age: float = 300.0, supervisor_pid: int = 999999,
         "status": status,
         "started_at": now - heartbeat_age,
         "created_at": util.iso(now - heartbeat_age),
-        "pid": 999998,
+        "pid": pid,
         "supervisor_pid": supervisor_pid,
         "log": str(state.log_path(directory)),
         "mode": "spawn",
@@ -67,16 +68,51 @@ def test_vanished_supervisor_becomes_one_lost_wake(wakey_home) -> None:
     assert reap.reap_all() == []  # idempotent: never a second wake
 
 
-def test_fresh_heartbeat_is_not_reaped(wakey_home) -> None:
-    directory = _fake_job(heartbeat_age=1.0)
+def test_fresh_heartbeat_with_a_live_pid_is_not_reaped(wakey_home) -> None:
+    directory = _fake_job(heartbeat_age=1.0, supervisor_pid=999999, pid=os.getpid())
     assert reap.reap_all() == []
     assert state.load_meta(directory)["status"] == "running"
+
+
+def test_dead_supervisor_and_worker_are_reaped_immediately(wakey_home) -> None:
+    # A quick app restart leaves the heartbeat only seconds old; both pids dead
+    # must still reap at once instead of waiting for the 120 s rule.
+    directory = _fake_job(heartbeat_age=0.5)
+    reaped = reap.reap_all()
+    assert [meta["id"] for meta in reaped] == [directory.name]
+    assert state.load_meta(directory)["status"] == "lost"
 
 
 def test_finished_job_is_not_reaped(wakey_home) -> None:
     directory = _fake_job(status="success")
     assert reap.reap_all() == []
     assert state.load_meta(directory)["status"] == "success"
+
+
+def test_reap_loop_reaps_and_survives_errors(wakey_home, monkeypatch) -> None:
+    directory = _fake_job(heartbeat_age=0.5)
+    stop = threading.Event()
+    thread = threading.Thread(target=mcp_server.reap_loop, args=(stop, 0.01), daemon=True)
+    thread.start()
+    deadline = time.time() + 5.0
+    while time.time() < deadline and state.load_meta(directory)["status"] != "lost":
+        time.sleep(0.05)
+    stop.set()
+    thread.join(timeout=5.0)
+    assert not thread.is_alive()
+    assert state.load_meta(directory)["status"] == "lost"
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("reap failed")
+
+    monkeypatch.setattr(mcp_server.reap, "reap_all", boom)
+    stop2 = threading.Event()
+    thread2 = threading.Thread(target=mcp_server.reap_loop, args=(stop2, 0.01), daemon=True)
+    thread2.start()
+    time.sleep(0.2)
+    stop2.set()
+    thread2.join(timeout=5.0)
+    assert not thread2.is_alive()
 
 
 def test_alive_but_silent_supervisor_is_reported(wakey_home) -> None:

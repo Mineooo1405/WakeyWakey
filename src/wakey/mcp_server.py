@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 from typing import Any
 
 from wakey import __version__, digest as digest_mod, events, reap, state
@@ -158,27 +159,47 @@ def handle(message: dict[str, Any]) -> None:
     _error(request_id, -32601, f"method not found: {method}")
 
 
+REAP_INTERVAL = 60.0
+
+
+def reap_loop(stop: threading.Event, interval: float = REAP_INTERVAL) -> None:
+    """Reap stale jobs until ``stop`` is set; a failure never kills the loop."""
+    while not stop.is_set():
+        try:
+            reap.reap_all()
+        except Exception as exc:  # noqa: BLE001 - the server must keep serving
+            print(f"wakey: periodic reap failed: {exc}", file=sys.stderr, flush=True)
+        stop.wait(interval)
+
+
 def serve() -> int:
     # The Host starts this server eagerly when it boots (mcp-manager mounts
     # configured servers at startup), which makes it the reliable place to reap
-    # jobs whose supervisor died while the app was closed.
+    # jobs whose supervisor died while the app was closed. Reap once now, then
+    # keep reaping: a crash mid-session must not wait for the next Host start.
     try:
         reap.reap_all()
     except Exception as exc:  # noqa: BLE001 - reaping must never block the server
         print(f"wakey: reap on start failed: {exc}", file=sys.stderr, flush=True)
-    for raw in sys.stdin:
-        line = raw.strip()
-        if not line:
-            continue
-        try:
-            message = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(message, dict):
+    stop = threading.Event()
+    reaper = threading.Thread(target=reap_loop, args=(stop,), name="wakey-reaper", daemon=True)
+    reaper.start()
+    try:
+        for raw in sys.stdin:
+            line = raw.strip()
+            if not line:
+                continue
             try:
-                handle(message)
-            except Exception as exc:  # noqa: BLE001 - never die on one bad request
-                request_id = message.get("id")
-                if request_id is not None:
-                    _error(request_id, -32603, f"internal error: {exc}")
+                message = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(message, dict):
+                try:
+                    handle(message)
+                except Exception as exc:  # noqa: BLE001 - never die on one bad request
+                    request_id = message.get("id")
+                    if request_id is not None:
+                        _error(request_id, -32603, f"internal error: {exc}")
+    finally:
+        stop.set()
     return 0

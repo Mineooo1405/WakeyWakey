@@ -39,13 +39,26 @@ def _heartbeat(meta: dict[str, Any], directory: Path) -> float | None:
         return None
 
 
+def _alive(pid: Any) -> bool:
+    return isinstance(pid, int) and pid > 0 and pid_state(pid)[0]
+
+
 def stale_jobs(now: float | None = None, stale_s: float = STALE_SECONDS) -> list[Path]:
-    """Jobs still marked running whose supervisor stopped heartbeating."""
+    """Jobs still marked running that are provably gone or stopped heartbeating.
+
+    Dead supervisor *and* dead worker means the job cannot make progress, so it
+    is reaped immediately — a quick app restart (heartbeat only seconds old)
+    would otherwise leave it ``running`` forever. Heartbeat age only matters
+    when some pid is alive, where it doubles as the pid-reuse guard.
+    """
     now = time.time() if now is None else now
     result: list[Path] = []
     for directory in state.all_job_dirs():
         meta = state.load_meta(directory)
         if meta.get("status") not in ("starting", "running"):
+            continue
+        if not _alive(meta.get("supervisor_pid")) and not _alive(meta.get("pid")):
+            result.append(directory)
             continue
         beat = _heartbeat(meta, directory)
         if beat is None or now - beat < stale_s:
