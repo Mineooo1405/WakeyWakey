@@ -1,7 +1,7 @@
 # Self-wake test plan (WakeyWakey wakes its own parent agent)
 
-Status: **plugin built, unit-tested, and installed with `dryRun: true` 2026-12-09 12:19; plan not
-executed.** The
+Status: **plugin built, unit-tested, installed; `dryRun: false` set 2026-12-09 12:25, effective on the
+next Host restart; plan not executed.** The
 experiments below must pass before WakeyWakey may steer a real session.
 
 Goal: a supervised job's event makes an *idle* dsh session start a new turn carrying the

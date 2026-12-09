@@ -300,6 +300,33 @@ test('keeps the event pending until the session flush acknowledges, then retries
   }
 })
 
+test('a rejected steer is retried as a followup once the turn is over', async () => {
+  let clock = Date.now()
+  const home = tmpHome()
+  const agent = new FakeAgent('running')
+  agent.steer = () => {
+    throw new Error('turn already finished')
+  }
+  appendEvent(home, makeEvent('session-a', 'j-steer'))
+  const bridge = makeBridge(home, new Map([['session-a', agent]]), { now: () => clock })
+  bridge.start()
+  try {
+    await waitFor(() => bridge.retry.get('session-a')?.attempt === 1)
+    assert.equal(agent.received.length, 0, 'the rejected steer delivered nothing')
+    assert.equal(bridge.state.delivered.length, 0)
+    // The agent finishes its turn while the event waits: the retry must re-read
+    // status and choose followup, not replay the steer.
+    agent.status = 'idle'
+    clock += 5000
+    bridge.pump()
+    await waitFor(() => agent.received.length === 1)
+    assert.equal(agent.received[0].via, 'followup')
+    assert.equal(bridge.state.delivered.length, 1)
+  } finally {
+    bridge.stop()
+  }
+})
+
 test('two instances never double-deliver the same event', async () => {
   const home = tmpHome()
   const agent = new FakeAgent()

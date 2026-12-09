@@ -6,7 +6,7 @@
       name: '@mineooo/dsh-plugin-wakey'
       config:
         home: 'D:/WakeyWakey/.wakey'
-        dryRun: true
+        dryRun: false
         coalesceSeconds: 5
         capPerHour: 3
         wakeOnSuccess: true
