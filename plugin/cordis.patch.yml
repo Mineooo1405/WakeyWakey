@@ -10,5 +10,5 @@
         coalesceSeconds: 5
         capPerHour: 3
         sessionCapPerHour: 20
-        wakeOnSuccess: true
+        wakeOnSuccess: false
         logFile: 'D:/WakeyWakey/.wakey/wakey-plugin.log'
