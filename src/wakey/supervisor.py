@@ -60,6 +60,7 @@ def start_job(argv: list[str], name: str = "", cwd: str | None = None,
         "log": str(state.log_path(directory)),
         "mode": "spawn",
         "loop_key": spec["loop_key"],
+        "session": spec["session"],
     }
     state.save_meta(directory, meta)
     supervisor = [sys.executable, "-m", "wakey", "_supervise", str(directory)]
@@ -94,6 +95,7 @@ def start_watch(pid: int, log: str, name: str = "", stall_min: float = 10.0,
         "log": spec["log"],
         "mode": "watch",
         "loop_key": spec["loop_key"],
+        "session": spec["session"],
     }
     state.save_meta(directory, meta)
     return directory
@@ -131,6 +133,7 @@ def supervise(directory: Path) -> int:
 
     meta["status"] = "running"
     meta["started_at"] = meta.get("started_at") or time.time()
+    meta["heartbeat_at"] = time.time()
     state.save_meta(directory, meta)
     events.append(directory, "started", name=meta.get("name") or "",
                   pid=meta.get("pid"), command=" ".join(spec.get("argv") or []),
@@ -149,6 +152,7 @@ def _monitor(directory: Path, spec: dict[str, Any], meta: dict[str, Any],
 
     last_size = file_size(log_path)
     last_progress = time.time()
+    last_beat = 0.0
     stall_active = False
     timed_out = False
     exit_code: int | None = None
@@ -164,6 +168,13 @@ def _monitor(directory: Path, spec: dict[str, Any], meta: dict[str, Any],
             if not alive:
                 exit_code = code
         now = time.time()
+        if now - last_beat >= 2.0:
+            meta["heartbeat_at"] = now
+            try:
+                state.save_meta(directory, meta)
+            except OSError:
+                pass  # a missed beat only delays the reaper, never kills the job
+            last_beat = now
         size = file_size(log_path)
         if size != last_size:
             last_size = size
@@ -219,20 +230,21 @@ def _monitor(directory: Path, spec: dict[str, Any], meta: dict[str, Any],
 def _finalize(directory: Path, meta: dict[str, Any], exit_code: int | None, label: str,
               line: str, hint: str, duration: float, status: str = "failed") -> None:
     now = time.time()
-    meta.update({
-        "status": status,
-        "exit_code": exit_code,
-        "label": label,
-        "error_line": line,
-        "hint": hint,
-        "ended_at": now,
-        "duration_s": round(max(0.0, duration), 1),
-    })
-    state.save_meta(directory, meta)
     with FileLock(directory / ".finalize.lock"):
         existing = events.read_all(directory)
-        if any(ev.get("type") == "finished" for ev in existing):
+        if any(ev.get("type") in ("finished", "lost") for ev in existing):
             return
+        meta.update({
+            "status": status,
+            "exit_code": exit_code,
+            "label": label,
+            "error_line": line,
+            "hint": hint,
+            "ended_at": now,
+            "heartbeat_at": now,
+            "duration_s": round(max(0.0, duration), 1),
+        })
+        state.save_meta(directory, meta)
         events.append(directory, "finished", status=status, exit_code=exit_code, label=label,
                       error_line=line, hint=hint, duration_s=round(max(0.0, duration), 1))
     _stream(directory, state.load_spec(directory), "finished", status=status, label=label,

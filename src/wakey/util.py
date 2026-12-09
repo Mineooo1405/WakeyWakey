@@ -40,7 +40,18 @@ def write_json(path: Path, obj: Any) -> None:
             json.dump(obj, fh, indent=2, ensure_ascii=False)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        # On Windows os.replace fails with WinError 5 while another process has
+        # the destination open (plain readers do not share delete), so retry
+        # briefly instead of losing the write.
+        deadline = time.monotonic() + 2.0
+        while True:
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -108,7 +119,14 @@ class FileLock:
 
 def spawn_detached(argv: list[str], cwd: str | None = None, env: dict | None = None,
                    out_path: Path | None = None) -> int:
-    """Start a process in its own session/console so it outlives the caller."""
+    """Start a detached process and return its pid.
+
+    On Windows the process is detached from the console, but it does **not**
+    survive the Host quitting: the app cleans up every process spawned from
+    its shell tool (measured 2026-12-09: python, a renamed python copy and a
+    cmd loop all died on tray-Quit). That is why the supervisor heartbeats and
+    the reaper publishes a ``lost`` wake after the app restarts.
+    """
     kwargs: dict[str, Any] = dict(cwd=cwd, env=env, stdin=subprocess.DEVNULL, close_fds=True)
     out = None
     try:
@@ -121,12 +139,11 @@ def spawn_detached(argv: list[str], cwd: str | None = None, env: dict | None = N
         else:
             kwargs["stdout"] = subprocess.DEVNULL
             kwargs["stderr"] = subprocess.DEVNULL
-        if IS_WINDOWS:
-            kwargs["creationflags"] = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-        else:
+        if not IS_WINDOWS:
             kwargs["start_new_session"] = True
-        proc = subprocess.Popen(argv, **kwargs)
-        return proc.pid
+            return subprocess.Popen(argv, **kwargs).pid
+        flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        return subprocess.Popen(argv, creationflags=flags, **kwargs).pid
     finally:
         if out is not None:
             out.close()

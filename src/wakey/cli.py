@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from pathlib import Path
 
-from wakey import __version__, digest as digest_mod, mcp_server, supervisor
+from wakey import __version__, digest as digest_mod, mcp_server, reap, state, supervisor
+from wakey.util import pid_state, terminate_pid
 
 
 def _split_dash(argv: list[str]) -> tuple[list[str], list[str]]:
@@ -24,6 +26,7 @@ def cmd_run(argv: list[str]) -> int:
     args = parser.parse_args(options)
     if not command:
         parser.error("missing command after --")
+    reap.reap_all()
     info = supervisor.start_job(command, name=args.name, stall_min=args.stall_min,
                                 timeout_s=args.timeout)
     print(f"started {info['job_id']}" + (f" ({args.name})" if args.name else ""))
@@ -80,7 +83,51 @@ def cmd_digest(argv: list[str]) -> int:
 
 
 def cmd_jobs(argv: list[str]) -> int:
+    reap.reap_all()
     print(digest_mod.render_jobs())
+    return 0
+
+
+def cmd_reap(argv: list[str]) -> int:
+    if argv:
+        print("wakey reap takes no arguments", file=sys.stderr)
+        return 2
+    reaped = reap.reap_all()
+    if not reaped:
+        print("no stale jobs")
+        return 0
+    for meta in reaped:
+        print(f"lost {meta.get('id')} (no result from supervisor)")
+    return 0
+
+
+def cmd_kill(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="wakey kill")
+    parser.add_argument("job_id")
+    args = parser.parse_args(argv)
+    directory = state.job_dir(args.job_id)
+    if not directory.is_dir():
+        print(f"unknown job: {args.job_id}", file=sys.stderr)
+        return 2
+    meta = state.load_meta(directory)
+    status = str(meta.get("status") or "")
+    pid = meta.get("pid")
+    if status not in ("starting", "running", "stalled"):
+        print(f"job {args.job_id} is already {status or 'unknown'}; nothing to kill")
+        return 0
+    if not pid:
+        print("job has no worker pid yet; try again in a moment", file=sys.stderr)
+        return 1
+    terminate_pid(int(pid))
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline and pid_state(int(pid))[0]:
+        time.sleep(0.1)
+    alive = pid_state(int(pid))[0]
+    if alive:
+        print(f"worker pid {pid} of {args.job_id} is still alive", file=sys.stderr)
+        return 1
+    print(f"killed worker pid {pid} of {args.job_id}")
+    print("  the supervisor records the exit and publishes the digest")
     return 0
 
 
@@ -90,6 +137,8 @@ HELP = """usage: wakey <command> [options]
   watch --pid P --log FILE [--stall-min M] [--timeout S]  watch an existing process
   digest JOB_ID                                           print one digest
   jobs                                                    list jobs
+  kill JOB_ID                                             stop a running job's worker
+  reap                                                    mark jobs whose supervisor died as lost
   mcp                                                     MCP stdio server
 """
 
@@ -115,5 +164,9 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_digest(rest)
     if command == "jobs":
         return cmd_jobs(rest)
+    if command == "reap":
+        return cmd_reap(rest)
+    if command == "kill":
+        return cmd_kill(rest)
     print(f"unknown command: {command}\n{HELP}", file=sys.stderr)
     return 2

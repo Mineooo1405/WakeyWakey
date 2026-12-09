@@ -10,7 +10,7 @@ from typing import Any
 from wakey import state
 from wakey.util import FileLock, iso, read_json, write_json
 
-EVENT_TYPES = ("started", "progress", "stall", "timeout", "finished")
+EVENT_TYPES = ("started", "progress", "stall", "timeout", "finished", "lost")
 _LOCK_NAME = ".events.lock"
 
 

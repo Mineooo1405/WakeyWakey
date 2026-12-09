@@ -5,12 +5,13 @@ import json
 import sys
 from typing import Any
 
-from wakey import __version__, digest as digest_mod, events, state
+from wakey import __version__, digest as digest_mod, events, reap, state
 
 PROTOCOL_VERSION = "2025-06-18"
 SUPPORTED_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18"}
-# "started" is not a wake: an agent only cares about finished / stall / timeout.
-WAKE_TYPES = {"finished", "stall", "timeout"}
+# "started" is not a wake: an agent only cares about finished / stall / timeout,
+# and "lost" (supervisor vanished) is a real failure the agent must see.
+WAKE_TYPES = {"finished", "stall", "timeout", "lost"}
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -158,6 +159,13 @@ def handle(message: dict[str, Any]) -> None:
 
 
 def serve() -> int:
+    # The Host starts this server eagerly when it boots (mcp-manager mounts
+    # configured servers at startup), which makes it the reliable place to reap
+    # jobs whose supervisor died while the app was closed.
+    try:
+        reap.reap_all()
+    except Exception as exc:  # noqa: BLE001 - reaping must never block the server
+        print(f"wakey: reap on start failed: {exc}", file=sys.stderr, flush=True)
     for raw in sys.stdin:
         line = raw.strip()
         if not line:
