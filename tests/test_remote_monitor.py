@@ -53,7 +53,8 @@ def test_dry_run_builds_script_without_network(home: Path, monkeypatch) -> None:
                                   target="da_orchestrator", project="dense")
     assert re.fullmatch(r"m\d{8}-\d{6}-[0-9a-f]{4}", plan["job_id"])
     script = plan["script"]
-    assert script.startswith("mkdir -p ")
+    assert script.startswith(remote.UMASK)
+    assert "mkdir -p " in script
     assert "umask 077;" in script
     assert "setsid" in script and "WAKEY_SERVER=1" in script
     assert plan["log"].endswith(f"monitor-{plan['job_id']}.log")
@@ -86,3 +87,58 @@ def test_monitor_status_remote(home: Path, monkeypatch) -> None:
     monkeypatch.setattr(remote, "ssh_exec", lambda _r, args, **kw: subprocess.CompletedProcess(
         args, 0, "monitor m1 status=running target=da_agent\n", ""))
     assert "status=running" in remote.monitor_status_remote("lab")
+
+
+def write_rules(path: Path, project: str = "dense") -> Path:
+    path.write_text(json.dumps({"project": project, "target": "da",
+                                "name_regex": "^da_", "poll": 30,
+                                "rules": {"stall": {"enabled": True, "stall_min": 20}}}),
+                    encoding="utf-8")
+    return path
+
+
+def test_monitor_args_carry_the_rules_path(home: Path) -> None:
+    args = remote.monitor_args("m1", name_regex="^da_", target="da",
+                               rules_path="/data/michael/wakeywakey/state/rules/dense.json")
+    assert args[args.index("--rules") + 1] == \
+        "/data/michael/wakeywakey/state/rules/dense.json"
+
+
+def test_dry_run_uploads_rules_file(tmp_path: Path, home: Path, monkeypatch) -> None:
+    monkeypatch.setattr(remote, "ssh_shell", lambda *_a, **_k: (_ for _ in ()).throw(
+        AssertionError("dry-run must not touch the network")))
+    rules_file = write_rules(tmp_path / "dense.json")
+    plan = remote.monitor_dry_run("lab", name_regex="^da_", target="da",
+                                  rules_path=str(rules_file))
+    assert plan["rules_path"] == "/data/michael/wakeywakey/state/rules/dense.json"
+    assert "base64 -d" in plan["rules_upload"]
+    assert "--rules" in plan["args"]
+    assert plan["job_id"] in plan["script"]
+
+
+def test_dry_run_rejects_rules_file_without_project(tmp_path: Path, home: Path) -> None:
+    rules_file = tmp_path / "nameless.json"
+    rules_file.write_text(json.dumps({"rules": {}}), encoding="utf-8")
+    with pytest.raises(remote.RemoteError, match="project"):
+        remote.monitor_dry_run("lab", name_regex="^da_", target="da",
+                               rules_path=str(rules_file))
+
+
+def test_start_monitor_uploads_rules_then_launches(tmp_path: Path, home: Path,
+                                                   monkeypatch) -> None:
+    calls: list[str] = []
+
+    def fake_shell(remote_spec, script, **kwargs):
+        calls.append(script)
+        if "setsid" not in script:  # the rules-file upload: plain success
+            return subprocess.CompletedProcess([], 0, "", "")
+        job = re.search(r"job: ([^'\s]+)", script).group(1)
+        return subprocess.CompletedProcess([], 0, f"job: {job}\n", "")
+
+    monkeypatch.setattr(remote, "ssh_shell", fake_shell)
+    rules_file = write_rules(tmp_path / "dense.json")
+    info = remote.start_monitor("lab", name_regex="^da_", target="da",
+                                rules_path=str(rules_file))
+    assert len(calls) == 2, "upload first, then launch"
+    assert "base64 -d" in calls[0] and "state/rules/dense.json" in calls[0]
+    assert "monitor" in calls[1] and f"job: {info['job_id']}" in calls[1]

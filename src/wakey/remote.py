@@ -25,6 +25,7 @@ that executes the wakey command locally against a temporary state directory.
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import secrets
@@ -36,7 +37,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from wakey import state
+from wakey import rules, state
 from wakey.guard import parse_sha256sum, sha256_bytes
 from wakey.util import read_json, write_json
 
@@ -495,9 +496,43 @@ def new_monitor_id() -> str:
     return "m" + time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(2)
 
 
+def monitor_rules_path(remote: dict[str, Any], project: str) -> str:
+    return _join(str(remote["dir"]), "state", "rules", f"{project}.json")
+
+
+def rules_upload_script(remote: dict[str, Any], project: str, text: str) -> str:
+    """Upload the local rules JSON to state/rules/<project>.json (one ssh line)."""
+    path = monitor_rules_path(remote, project)
+    encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    return (f"mkdir -p {shlex.quote(_join(str(remote['dir']), 'state', 'rules'))}; "
+            f"printf %s {shlex.quote(encoded)} | base64 -d > {shlex.quote(path)}")
+
+
+def load_rules_text(rules_path: str) -> tuple[str, str]:
+    """Read and validate a local rules file; returns (project, text)."""
+    try:
+        text = Path(rules_path).read_text(encoding="utf-8")
+    except OSError as err:
+        raise RemoteError(f"cannot read rules file {rules_path}: {err}") from err
+    try:
+        config = json.loads(text)
+    except ValueError as err:
+        raise RemoteError(f"rules file {rules_path} is not valid JSON: {err}") from err
+    if not isinstance(config, dict):
+        raise RemoteError(f"rules file {rules_path} must contain a JSON object")
+    try:
+        config = rules.normalize_rules(config)
+    except rules.RulesError as err:
+        raise RemoteError(f"rules file {rules_path}: {err}") from err
+    project = str(config.get("project") or "").strip()
+    if not project:
+        raise RemoteError(f"rules file {rules_path} needs a \"project\" name")
+    return project, json.dumps(config, ensure_ascii=False, indent=2)
+
+
 def monitor_args(monitor_ref: str, *, name_regex: str, exclude: list[str] | None = None,
                  empty_min: float = 10.0, stall_min: float = 30.0, poll: float = 60.0,
-                 target: str = "", project: str = "") -> list[str]:
+                 target: str = "", project: str = "", rules_path: str = "") -> list[str]:
     """The exact ``wakey.pyz monitor`` argv (shared with tests and the dry-run)."""
     args = ["monitor", "--id", monitor_ref, "--name-regex", name_regex,
             "--empty-min", str(float(empty_min)), "--stall-min", str(float(stall_min)),
@@ -506,6 +541,8 @@ def monitor_args(monitor_ref: str, *, name_regex: str, exclude: list[str] | None
         args += ["--exclude", item]
     if project:
         args += ["--project", project]
+    if rules_path:
+        args += ["--rules", rules_path]
     return args
 
 
@@ -536,14 +573,22 @@ def monitor_script(remote: dict[str, Any], monitor_ref: str, args: list[str]) ->
 def monitor_dry_run(name: str, *, name_regex: str, exclude: list[str] | None = None,
                     empty_min: float = 10.0, stall_min: float = 30.0, poll: float = 60.0,
                     target: str = "", project: str = "", monitor_ref: str | None = None,
-                    ) -> dict[str, Any]:
-    """Build the exact launch command without touching the network (AGENTS 6.6)."""
+                    rules_path: str = "") -> dict[str, Any]:
+    """Build the exact launch commands without touching the network (AGENTS 6.6)."""
     remote = get(name)
     ref = monitor_ref or new_monitor_id()
+    upload = ""
+    server_rules = ""
+    if rules_path:
+        project, text = load_rules_text(rules_path)
+        upload = rules_upload_script(remote, project, text)
+        server_rules = monitor_rules_path(remote, project)
     args = monitor_args(ref, name_regex=name_regex, exclude=exclude, empty_min=empty_min,
-                        stall_min=stall_min, poll=poll, target=target, project=project)
+                        stall_min=stall_min, poll=poll, target=target, project=project,
+                        rules_path=server_rules)
     script = monitor_script(remote, ref, args)
-    return {"remote": remote["name"], "job_id": ref, "args": args, "script": script,
+    return {"remote": remote["name"], "job_id": ref, "args": args, "script": _umask(script),
+            "rules_upload": _umask(upload) if upload else "", "rules_path": server_rules,
             "python": str(remote.get("python") or "python3"),
             "pyz": str(remote["pyz"]), "dir": str(remote["dir"]),
             "home": str(remote["home"]), "log": monitor_log_path(remote, ref)}
@@ -552,12 +597,19 @@ def monitor_dry_run(name: str, *, name_regex: str, exclude: list[str] | None = N
 def start_monitor(name: str, *, name_regex: str, exclude: list[str] | None = None,
                   empty_min: float = 10.0, stall_min: float = 30.0, poll: float = 60.0,
                   target: str = "", project: str = "", monitor_ref: str | None = None,
-                  ) -> dict[str, Any]:
+                  rules_path: str = "") -> dict[str, Any]:
     """Launch one detached monitor on the server; returns its id and argv."""
     plan = monitor_dry_run(name, name_regex=name_regex, exclude=exclude, empty_min=empty_min,
                            stall_min=stall_min, poll=poll, target=target, project=project,
-                           monitor_ref=monitor_ref)
+                           monitor_ref=monitor_ref, rules_path=rules_path)
     remote = get(name)
+    if plan["rules_upload"]:
+        up = ssh_shell(remote, plan["rules_upload"], timeout=60.0)
+        if up.returncode != 0:
+            err = up.stderr if isinstance(up.stderr, str) else up.stderr.decode(errors="replace")
+            raise RemoteError(
+                f"uploading the rules file to {remote['name']} failed "
+                f"(exit {up.returncode}): {str(err).strip()[-500:]}")
     proc = ssh_shell(remote, plan["script"], timeout=60.0)
     out = proc.stdout if isinstance(proc.stdout, str) else proc.stdout.decode(errors="replace")
     err = proc.stderr if isinstance(proc.stderr, str) else proc.stderr.decode(errors="replace")

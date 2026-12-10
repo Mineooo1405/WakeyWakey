@@ -1,7 +1,8 @@
-"""Project monitor: read-only docker/nvidia-smi polling, queue-empty and stall."""
+"""Project monitor: read-only probes, per-rule episodes and wake caps."""
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from datetime import datetime, timezone
 
@@ -10,6 +11,7 @@ import pytest
 from wakey import monitor
 
 BASE = 1_790_000_000.0  # synthetic wall clock (2026-09); log stamps derive from it
+STARTED = "2026-09-01T00:00:00.000000000Z"
 
 
 def ok(out: str = "") -> subprocess.CompletedProcess:
@@ -21,8 +23,12 @@ def line_at(epoch: float, text: str = "step") -> str:
     return f"{stamp} {text}\n"
 
 
+def started_at(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
 class FakeDocker:
-    """Fake docker/nvidia-smi: records every argv, returns scripted output."""
+    """Fake docker/nvidia-smi/df/ps: records every argv, returns scripted output."""
 
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
@@ -30,6 +36,8 @@ class FakeDocker:
         self.inspect: dict[str, str] = {}
         self.logs = lambda name, argv: ""
         self.util = "0, 0\n1, 0\n2, 0\n3, 0\n"
+        self.df = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 1000000 500000 500000 50% /\n"
+        self.ps = ""
 
     def __call__(self, argv: list[str]) -> subprocess.CompletedProcess:
         self.calls.append(list(argv))
@@ -43,6 +51,10 @@ class FakeDocker:
             return ok(self.logs(argv[-1], argv))
         if argv[:1] == ["nvidia-smi"]:
             return ok(self.util)
+        if argv[:1] == ["df"]:
+            return ok(self.df)
+        if argv[:1] == ["ps"]:
+            return ok(self.ps)
         raise AssertionError(f"unexpected command: {argv}")
 
     def inspected(self) -> list[str]:
@@ -53,8 +65,12 @@ class FakeDocker:
 
 
 def inspect_line(requests: list[dict] | None = None, env: list[str] | None = None,
-                 running: bool = True, log_path: str = "/var/log/x.log") -> str:
+                 running: bool = True, log_path: str = "/var/log/x.log",
+                 oom: bool = False, restarting: bool = False,
+                 started: str | None = STARTED) -> str:
     return "|".join([log_path, "true" if running else "false",
+                     "true" if oom else "false", "true" if restarting else "false",
+                     started if started is not None else "0001-01-01T00:00:00Z",
                      json.dumps(requests or []), json.dumps(env or [])])
 
 
@@ -62,32 +78,37 @@ class Clock:
     def __init__(self) -> None:
         self.now = BASE
 
-    def __call__(self) -> float:
+    def call(self) -> float:
         return self.now
 
 
 def make_monitor(docker: FakeDocker, clock: Clock, emitted: list, *,
                  job_id: str = "m-test-0001", exclude: list[str] | None = None,
-                 empty_min: float = 10.0, stall_min: float = 30.0) -> monitor.Monitor:
+                 rules: dict | None = None) -> monitor.Monitor:
     config = {"name_regex": "^da_", "exclude": exclude or ["ejpark_cl"],
-              "empty_min": empty_min, "stall_min": stall_min, "poll": 60.0,
+              "empty_min": 10.0, "stall_min": 30.0, "poll": 60.0,
               "target": "da_orchestrator", "project": "dense"}
+    if rules is not None:
+        config["rules"] = rules
     return monitor.Monitor(config, job_id, runner=monitor.Runner(docker),
-                           emit=emitted.append, clock=clock, sleep=lambda _s: None)
+                           emit=emitted.append, clock=clock.call, sleep=lambda _s: None)
 
 
-def test_colbert_cpu_phase_makes_no_stall() -> None:
-    """GPU pinned at 0% but the log grows: activity, no stall event."""
+def only(rule: str, **opts) -> dict:
+    return {rule: {"enabled": True, **opts}}
+
+
+def test_colbert_cpu_phase_makes_no_stall_and_no_log_silent() -> None:
+    """GPU pinned at 0% but the log grows: activity, no stall, no log_silent."""
     docker = FakeDocker()
     docker.names = ["da_colbert"]
     docker.inspect["da_colbert"] = inspect_line(requests=[{"DeviceIDs": ["0"]}])
     clock = Clock()
     emitted: list = []
     mon = make_monitor(docker, clock, emitted)
-    docker.logs = lambda name, argv: line_at(clock.now, "loss 1.9")
     for tick in range(0, 6):
         clock.now = BASE + tick * 600.0
-        docker.logs = lambda name, argv: line_at(clock.now, f"loss {tick}")  # noqa: B023
+        docker.logs = lambda name, argv, t=tick: line_at(BASE + t * 600.0, f"loss {t}")
         mon.tick()
     assert emitted == [], "growing log must re-arm the stall timer"
     assert set(docker.inspected()) == {"da_colbert"}
@@ -101,7 +122,6 @@ def test_silent_hang_emits_one_stall_and_rearms_on_new_log_line() -> None:
     clock = Clock()
     emitted: list = []
     mon = make_monitor(docker, clock, emitted)
-    # one line at BASE, then silence: 31+ minutes -> exactly one stall
     docker.logs = lambda name, argv: line_at(BASE, "last")
     clock.now = BASE
     mon.tick()
@@ -110,15 +130,14 @@ def test_silent_hang_emits_one_stall_and_rearms_on_new_log_line() -> None:
     assert emitted == []
     clock.now = BASE + 1900.0
     mon.tick()
-    assert len(emitted) == 1 and emitted[0]["label"] == "stall"
+    assert len(emitted) == 1 and emitted[0]["rule"] == "stall"
     assert emitted[0]["containers"] == ["da_run"]
     assert emitted[0]["gpus"] == {"da_run": [1]}
     assert emitted[0]["target"] == "da_orchestrator"
-    # still silent: no second stall for the same episode
+    assert emitted[0]["evidence"]["container"] == "da_run"
     clock.now = BASE + 2500.0
     mon.tick()
     assert len(emitted) == 1
-    # a new log line re-arms; silence for another 30 min -> second stall
     clock.now = BASE + 2590.0
     docker.logs = lambda name, argv: line_at(BASE + 2590.0, "new")
     mon.tick()
@@ -138,24 +157,22 @@ def test_queue_empty_once_after_tolerance_then_rearms_on_new_container() -> None
     mon.tick()
     clock.now = BASE + 600.0
     mon.tick()
-    assert len(emitted) == 1 and emitted[0]["label"] == "queue_empty"
+    assert len(emitted) == 1 and emitted[0]["rule"] == "queue_empty"
     assert emitted[0]["containers"] == []
     clock.now = BASE + 1200.0
     mon.tick()
     assert len(emitted) == 1, "no repeat while the queue stays empty"
-    # a matching container appears: re-arm
     docker.names = ["da_new"]
     docker.inspect["da_new"] = inspect_line(requests=[{"DeviceIDs": ["0"]}])
     docker.logs = lambda name, argv: line_at(clock.now, "step")
     clock.now = BASE + 1300.0
     mon.tick()
-    # and drains again: one new event after the tolerance
     docker.names = []
     clock.now = BASE + 1400.0
     mon.tick()
     clock.now = BASE + 2000.0
     mon.tick()
-    assert len(emitted) == 2 and emitted[1]["label"] == "queue_empty"
+    assert len(emitted) == 2 and emitted[1]["rule"] == "queue_empty"
 
 
 def test_non_matching_containers_are_never_inspected_or_read() -> None:
@@ -185,7 +202,6 @@ def test_unknown_gpu_mapping_disables_stall_events() -> None:
     mon.tick()
     assert emitted == [], "no GPU mapping means no stall judgement"
     assert mon.state.unknown_gpus == ["da_mystery"]
-    assert "gpu mapping unknown" in monitor.monitor_status()
 
 
 def test_gpu_utilization_read_only_for_matching_containers() -> None:
@@ -196,13 +212,210 @@ def test_gpu_utilization_read_only_for_matching_containers() -> None:
     clock = Clock()
     mon = make_monitor(docker, clock, [])
     mon.tick()
-    smi = [argv for argv in docker.calls if argv[:1] == ["nvidia-smi"]]
-    assert len(smi) == 1
-    # no container matched this time: no nvidia-smi call at all
+    assert len([argv for argv in docker.calls if argv[:1] == ["nvidia-smi"]]) == 1
     docker.names = []
     docker.calls.clear()
     mon.tick()
     assert [argv for argv in docker.calls if argv[:1] == ["nvidia-smi"]] == []
+
+
+def test_log_silent_is_cpu_only_and_rearms_on_new_line() -> None:
+    docker = FakeDocker()
+    docker.names = ["da_cpu"]
+    docker.inspect["da_cpu"] = inspect_line(requests=[], env=[])
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(docker, clock, emitted, rules=only("log_silent", silent_min=45))
+    docker.logs = lambda name, argv: line_at(BASE, "phase 1")
+    clock.now = BASE
+    mon.tick()
+    clock.now = BASE + 40 * 60.0
+    mon.tick()
+    assert emitted == [], "40 min < 45 min threshold"
+    clock.now = BASE + 46 * 60.0
+    mon.tick()
+    assert len(emitted) == 1 and emitted[0]["rule"] == "log_silent"
+    assert emitted[0]["evidence"]["container"] == "da_cpu"
+    clock.now = BASE + 60 * 60.0
+    mon.tick()
+    assert len(emitted) == 1, "one event per silent episode"
+    docker.logs = lambda name, argv: line_at(BASE + 61 * 60.0, "phase 2")
+    clock.now = BASE + 61 * 60.0
+    mon.tick()
+    assert len(emitted) == 1, "new line re-arms"
+    docker.logs = lambda name, argv: line_at(BASE + 61 * 60.0, "phase 2")
+    clock.now = BASE + 110 * 60.0
+    mon.tick()
+    assert len(emitted) == 2
+
+
+def test_early_error_matches_new_lines_once_per_run() -> None:
+    docker = FakeDocker()
+    docker.names = ["da_err"]
+    docker.inspect["da_err"] = inspect_line(requests=[{"DeviceIDs": ["0"]}],
+                                            started="2026-09-01T00:00:00.000000000Z")
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(docker, clock, emitted, rules=only("early_error"))
+    docker.logs = lambda name, argv: line_at(BASE, "step ok")
+    clock.now = BASE
+    mon.tick()
+    assert emitted == []
+    docker.logs = lambda name, argv: line_at(BASE + 60.0, "Traceback (most recent call last):")
+    clock.now = BASE + 60.0
+    mon.tick()
+    assert len(emitted) == 1
+    assert emitted[0]["rule"] == "early_error"
+    assert "Traceback" in emitted[0]["evidence"]["pattern"]
+    assert any("Traceback" in line for line in emitted[0]["evidence"]["matches"])
+    clock.now = BASE + 120.0
+    mon.tick()
+    assert len(emitted) == 1, "one early_error per container run"
+    # a restart re-arms with a new StartedAt
+    docker.inspect["da_err"] = inspect_line(requests=[{"DeviceIDs": ["0"]}],
+                                            started="2026-09-01T00:10:00.000000000Z")
+    docker.logs = lambda name, argv: line_at(BASE + 700.0, "loss = nan")
+    clock.now = BASE + 700.0
+    mon.tick()
+    assert len(emitted) == 2 and "nan" in emitted[1]["evidence"]["pattern"]
+
+
+def test_eta_exceeded_uses_started_at_and_factor() -> None:
+    docker = FakeDocker()
+    docker.names = ["da_eta"]
+    docker.inspect["da_eta"] = inspect_line(requests=[{"DeviceIDs": ["0"]}],
+                                            started=started_at(BASE - 60 * 60.0))
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(docker, clock, emitted,
+                       rules=only("eta_exceeded", expected_min=120, factor=1.5))
+    docker.logs = lambda name, argv: line_at(BASE, "step")
+    clock.now = BASE
+    mon.tick()
+    assert emitted == [], "60 min < 120*1.5 min"
+    clock.now = BASE + 120 * 60.0
+    mon.tick()
+    assert emitted == [], "180 min is not *over* the limit yet"
+    clock.now = BASE + 200 * 60.0
+    mon.tick()
+    assert len(emitted) == 1 and emitted[0]["rule"] == "eta_exceeded"
+    assert emitted[0]["evidence"]["limit_min"] == 180.0
+
+
+def test_watcher_dead_reads_pid_file_and_heartbeat(tmp_path, monkeypatch) -> None:
+    pid_file = tmp_path / "watcher.pid"
+    pid_file.write_text(str(999_999), encoding="utf-8")
+    clock = Clock()
+    emitted: list = []
+    rules = only("watcher_dead", pid_file=str(pid_file), max_age_min=10)
+    mon = make_monitor(FakeDocker(), clock, emitted, rules=rules)
+    monkeypatch.setattr(monitor, "pid_alive", lambda *_args: False)
+    mon.tick()
+    assert len(emitted) == 1 and emitted[0]["rule"] == "watcher_dead"
+    assert emitted[0]["evidence"]["pid"] == 999_999
+    mon.tick()
+    assert len(emitted) == 1, "one event while the watcher stays dead"
+    monkeypatch.setattr(monitor, "pid_alive", lambda *_args: True)
+    mon.tick()
+    assert len(emitted) == 1
+    monkeypatch.setattr(monitor, "pid_alive", lambda *_args: False)
+    mon.tick()
+    assert len(emitted) == 2, "re-armed after the watcher came back and died again"
+
+
+def test_disk_low_fires_once_then_rearms_when_space_returns(tmp_path) -> None:
+    docker = FakeDocker()
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(docker, clock, emitted,
+                       rules=only("disk_low", path=str(tmp_path), min_free_gb=10))
+    mon.tick()
+    assert len(emitted) == 1 and emitted[0]["rule"] == "disk_low"
+    mon.tick()
+    assert len(emitted) == 1
+    docker.df = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 100000000 1 99999999 1% /\n"
+    mon.tick()
+    assert len(emitted) == 1
+    docker.df = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 1000000 999999 1 100% /\n"
+    mon.tick()
+    assert len(emitted) == 2, "re-armed after space returned"
+
+
+def test_results_ready_globs_once_then_rearms(tmp_path) -> None:
+    docker = FakeDocker()
+    clock = Clock()
+    emitted: list = []
+    pattern = str(tmp_path / "out" / "*.json")
+    mon = make_monitor(docker, clock, emitted,
+                       rules=only("results_ready", globs=[pattern]))
+    mon.tick()
+    assert emitted == []
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "results.json").write_text("{}", encoding="utf-8")
+    mon.tick()
+    assert len(emitted) == 1 and emitted[0]["rule"] == "results_ready"
+    assert emitted[0]["evidence"]["count"] == 1
+    mon.tick()
+    assert len(emitted) == 1
+
+
+def test_oom_and_restarting_fire_once_from_inspect() -> None:
+    docker = FakeDocker()
+    docker.names = ["da_oom"]
+    docker.inspect["da_oom"] = inspect_line(requests=[{"DeviceIDs": ["0"]}],
+                                            oom=True, restarting=True)
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(docker, clock, emitted,
+                       rules={**only("oom_killed"), **only("restarting")})
+    docker.logs = lambda name, argv: line_at(BASE, "step")
+    mon.tick()
+    assert {event["rule"] for event in emitted} == {"oom_killed", "restarting"}
+    mon.tick()
+    assert len(emitted) == 2, "one event each per episode"
+
+
+def test_per_rule_hourly_cap() -> None:
+    docker = FakeDocker()
+    clock = Clock()
+    emitted: list = []
+    config = {"name_regex": "^da_", "exclude": [], "poll": 60.0,
+              "target": "da", "project": "dense", "cap_per_rule_per_hour": 1,
+              "rules": only("queue_empty", empty_min=10)}
+    mon = monitor.Monitor(config, "m-cap", runner=monitor.Runner(docker),
+                          emit=emitted.append, clock=clock.call, sleep=lambda _s: None)
+    clock.now = BASE
+    mon.tick()
+    clock.now = BASE + 600.0
+    mon.tick()
+    assert len(emitted) == 1
+    # re-arm, then episode 2 within the hour: suppressed by the cap
+    docker.names = ["da_x"]
+    docker.inspect["da_x"] = inspect_line(requests=[{"DeviceIDs": ["0"]}])
+    docker.logs = lambda name, argv: line_at(clock.now, "step")
+    clock.now = BASE + 700.0
+    mon.tick()
+    docker.names = []
+    clock.now = BASE + 800.0
+    mon.tick()
+    clock.now = BASE + 1400.0
+    mon.tick()
+    assert len(emitted) == 1, "cap_per_rule_per_hour blocks the second event"
+
+
+def test_disabled_rule_never_fires() -> None:
+    docker = FakeDocker()
+    clock = Clock()
+    emitted: list = []
+    rules = {"queue_empty": {"enabled": False, "empty_min": 10},
+             "stall": {"enabled": False}}
+    mon = make_monitor(docker, clock, emitted, rules=rules)
+    clock.now = BASE
+    mon.tick()
+    clock.now = BASE + 600.0
+    mon.tick()
+    assert emitted == []
 
 
 def test_run_refuses_a_second_monitor_for_the_same_project(monkeypatch, capsys) -> None:

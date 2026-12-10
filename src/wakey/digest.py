@@ -108,14 +108,26 @@ def _log_tail(path: Path) -> list[str]:
     return tail_lines(path, TAIL_LINES)
 
 
+def _fmt_evidence(value: Any) -> str:
+    if isinstance(value, (list, tuple)):
+        return ", ".join(_fmt_evidence(item) for item in value) or "(none)"
+    if isinstance(value, dict):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    return redact(str(value))[:240]
+
+
 def render_monitor_event(event: dict[str, Any]) -> str:
-    """Digest for a project-monitor event (queue_empty / stall), consumer-side."""
+    """Digest for a project-monitor event: which rule fired and its evidence."""
     monitor_id = event.get("monitor_id") or event.get("job_id") or "?"
+    rule = event.get("rule") or event.get("label") or "?"
     lines = [f"wakey monitor {monitor_id} [{event.get('project') or 'project'}]"
              f"  target: {event.get('target') or '?'}",
-             f"label: {event.get('label')}  idle: {event.get('idle_min')} min"]
+             f"rule: {rule}  label: {event.get('label')}"]
+    if event.get("idle_min") is not None:
+        lines.append(f"idle: {event.get('idle_min')} min")
     containers = event.get("containers") or []
-    lines.append("containers: " + (", ".join(containers) if containers else "(none running)"))
+    lines.append("containers: " + (", ".join(str(c) for c in containers)
+                                   if containers else "(none running)"))
     gpus = event.get("gpus") or {}
     util = event.get("util") or {}
     if gpus:
@@ -130,6 +142,11 @@ def render_monitor_event(event: dict[str, Any]) -> str:
     util_keys = [key for key, value in util.items() if key not in gpus and value is not None]
     if util_keys:
         lines.append("gpu util: " + ", ".join(f"gpu{key}={util[key]}%" for key in sorted(util_keys)))
+    evidence = event.get("evidence") or {}
+    if evidence:
+        lines.append("evidence:")
+        for key in sorted(evidence):
+            lines.append(f"  {key}: {_fmt_evidence(evidence[key])}")
     if event.get("unknown_gpus"):
         lines.append("note: GPU mapping unknown for " + ", ".join(event["unknown_gpus"])
                      + " - no stall detection for those containers")

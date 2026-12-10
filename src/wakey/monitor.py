@@ -1,17 +1,20 @@
-"""Project monitor (server side): queue-empty and stall events for docker jobs.
+"""Project monitor (server side): queue-empty, stall and rule-based events.
 
 Read-only by construction, so it is safe on the shared lab machine (AGENTS.md 6):
 
 * ``docker ps`` first, names only; the name regex and exclusions are applied
   locally *before* any other container command runs, and non-matching names are
   never inspected, queried or written to the log.
-* ``docker inspect`` only for matching containers, only for the fields needed:
-  running state, GPU device requests, ``NVIDIA_VISIBLE_DEVICES``, log path.
+* ``docker inspect`` only for matching containers, only for the fields needed.
 * ``docker logs --timestamps --since`` for new-line detection on matching
-  containers (a readable log file size is the fallback), ``--tail 20`` only when
-  a stall digest is built.
+  containers (a readable log file size is the fallback).
 * ``nvidia-smi`` utilization is read only for the GPUs mapped to matching
-  containers.
+  containers; the per-rule probes (``df``, ``stat``, watcher pid file) touch only
+  the paths the rules file names.
+
+Rules come from ``state/rules/<project>.json`` (see :mod:`wakey.rules`); each rule
+can be switched off, fires at most once per episode (re-armed when the episode
+ends) and at most ``cap_per_rule_per_hour`` times per hour.
 
 One long-running monitor per project: it records itself in ``jobs/<id>/meta.json``
 (kind ``monitor``, pid and start time, refreshed heartbeat) so ``wakey kill`` and
@@ -19,6 +22,7 @@ the reaper treat it as ours, and it exits on the ``STOP`` file.
 """
 from __future__ import annotations
 
+import glob as globmod
 import json
 import os
 import re
@@ -28,11 +32,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from wakey import events, guard, state
-from wakey.util import iso, proc_start, read_json, write_json
+from wakey import events, guard, rules, state
+from wakey.util import iso, pid_alive, proc_start, read_json, write_json
 
 DEFAULT_POLL = 60.0
 TAIL_LINES = 20
+CAP_WINDOW_S = 3600.0
 
 
 class MonitorError(RuntimeError):
@@ -68,7 +73,7 @@ def _text(proc: subprocess.CompletedProcess) -> str:
 
 
 # ---------------------------------------------------------------------------
-# read-only docker / nvidia-smi probes (the only commands this module runs)
+# read-only docker / nvidia-smi / df probes
 # ---------------------------------------------------------------------------
 
 def container_names(runner: Runner) -> list[str]:
@@ -81,39 +86,47 @@ def container_names(runner: Runner) -> list[str]:
 
 def select_containers(names: list[str], name_regex: str, exclude: list[str]) -> list[str]:
     """Apply the project regex and exclusions before any inspect/log call."""
-    pattern = re.compile(name_regex)
+    pattern = re.compile(name_regex or ".^")
     return [name for name in names
             if pattern.search(name) and not any(item and item in name for item in exclude)]
 
 
-_INSPECT_FORMAT = ("{{.LogPath}}|{{json .State.Running}}|"
+_INSPECT_FORMAT = ("{{.LogPath}}|{{json .State.Running}}|{{json .State.OOMKilled}}|"
+                   "{{json .State.Restarting}}|{{.State.StartedAt}}|"
                    "{{json .HostConfig.DeviceRequests}}|{{json .Config.Env}}")
 
 
 def inspect_container(runner: Runner, name: str) -> dict[str, Any]:
-    """Only the four fields the monitor needs; matching containers only."""
+    """Only the fields the monitor needs; matching containers only."""
     proc = runner.run(["docker", "inspect", "-f", _INSPECT_FORMAT, name])
     if proc.returncode != 0:
         raise MonitorError(f"docker inspect {name} failed: {_text(proc).strip()[-300:]}")
-    parts = _text(proc).strip().split("|", 3)
-    if len(parts) != 4:
+    parts = _text(proc).strip().split("|", 6)
+    if len(parts) != 7:
         raise MonitorError(f"unexpected docker inspect output for {name}: {_text(proc)[:200]!r}")
-    log_path, running_raw, requests_raw, env_raw = parts
+    log_path, running_raw, oom_raw, restart_raw, started_raw, requests_raw, env_raw = parts
+    return {"log_path": log_path.strip(),
+            "running": _json_bool(running_raw),
+            "oom_killed": _json_bool(oom_raw),
+            "restarting": _json_bool(restart_raw),
+            "started_at": started_raw.strip(),
+            "device_requests": _json_list(requests_raw),
+            "env": _json_list(env_raw)}
+
+
+def _json_bool(raw: str) -> bool:
     try:
-        running = bool(json.loads(running_raw))
+        return bool(json.loads(raw))
     except ValueError:
-        running = running_raw.strip().lower() == "true"
+        return raw.strip().lower() == "true"
+
+
+def _json_list(raw: str) -> list[Any]:
     try:
-        requests = json.loads(requests_raw) or []
+        value = json.loads(raw) or []
     except ValueError:
-        requests = []
-    try:
-        env = json.loads(env_raw) or []
-    except ValueError:
-        env = []
-    return {"log_path": log_path.strip(), "running": running,
-            "device_requests": requests if isinstance(requests, list) else [],
-            "env": env if isinstance(env, list) else []}
+        return []
+    return value if isinstance(value, list) else []
 
 
 def mapped_gpus(info: dict[str, Any]) -> list[int] | None:
@@ -163,8 +176,22 @@ def gpu_utilization(runner: Runner) -> dict[int, int]:
     return rows
 
 
+def df_free_gb(runner: Runner, path: str) -> float:
+    """Free space on the filesystem holding ``path`` (``df -Pk``, read-only)."""
+    proc = runner.run(["df", "-Pk", path])
+    if proc.returncode != 0:
+        raise MonitorError(f"df {path} failed: {_text(proc).strip()[-300:]}")
+    lines = [line for line in _text(proc).splitlines() if line.strip()]
+    if len(lines) < 2:
+        raise MonitorError(f"unexpected df output for {path}: {_text(proc)[:200]!r}")
+    parts = lines[-1].split()
+    if len(parts) < 4 or not parts[3].isdigit():
+        raise MonitorError(f"unexpected df output for {path}: {lines[-1]!r}")
+    return int(parts[3]) / (1024.0 * 1024.0)
+
+
 # ---------------------------------------------------------------------------
-# log activity
+# log / time helpers
 # ---------------------------------------------------------------------------
 
 _TS_RE = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?Z")
@@ -182,28 +209,92 @@ def parse_log_ts(raw: str) -> float | None:
     return stamp.replace(tzinfo=timezone.utc).timestamp()
 
 
+def parse_started_at(raw: str) -> float | None:
+    """docker's RFC3339-nano StartedAt -> epoch, or None for the zero time."""
+    raw = (raw or "").strip()
+    if not raw or raw.startswith("0001-01-01"):
+        return None
+    match = re.match(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?Z?$", raw)
+    if not match:
+        return None
+    frac = (match.group(2) or "")[:6].ljust(6, "0")
+    try:
+        stamp = datetime.fromisoformat(f"{match.group(1)}.{frac}")
+    except ValueError:
+        return None
+    return stamp.replace(tzinfo=timezone.utc).timestamp()
+
+
 def iso_utc(epoch: float) -> str:
     stamp = datetime.fromtimestamp(float(epoch), timezone.utc)
     return stamp.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 class MonitorState:
-    """In-memory counters, persisted to jobs/<id>/monitor.json every poll."""
+    """In-memory episode/cap counters, persisted to jobs/<id>/monitor.json."""
+
+    FIELDS = (
+        "empty_since", "armed_empty", "stall_armed", "silent_armed", "watcher_armed",
+        "disk_armed", "results_armed", "eta_armed", "eta_started", "early_armed",
+        "oom_armed", "restart_armed", "log_ts", "log_size", "unknown_gpus",
+        "containers", "rule_wakes",
+    )
 
     def __init__(self) -> None:
         self.empty_since: float | None = None
         self.armed_empty = True
         self.stall_armed: dict[str, bool] = {}
+        self.silent_armed: dict[str, bool] = {}
+        self.watcher_armed = True
+        self.disk_armed = True
+        self.results_armed = True
+        self.eta_armed: dict[str, bool] = {}
+        self.eta_started: dict[str, str] = {}
+        self.early_armed: dict[str, dict[str, Any]] = {}
+        self.oom_armed: dict[str, bool] = {}
+        self.restart_armed: dict[str, bool] = {}
         self.log_ts: dict[str, float] = {}
         self.log_size: dict[str, int] = {}
         self.unknown_gpus: list[str] = []
         self.containers: list[str] = []
+        self.rule_wakes: dict[str, list[float]] = {}
 
     def as_dict(self, now: float) -> dict[str, Any]:
-        return {"updated_at": iso_utc(now), "empty_since": self.empty_since,
-                "armed_empty": self.armed_empty, "stall_armed": self.stall_armed,
-                "log_ts": self.log_ts, "log_size": self.log_size,
-                "unknown_gpus": self.unknown_gpus, "containers": self.containers}
+        out: dict[str, Any] = {"updated_at": iso_utc(now)}
+        for name in self.FIELDS:
+            out[name] = getattr(self, name)
+        return out
+
+    def load(self, raw: dict[str, Any]) -> None:
+        for name in self.FIELDS:
+            if name not in raw:
+                continue
+            value = raw[name]
+            if name in ("empty_since",):
+                self.empty_since = float(value) if value is not None else None
+            elif name in ("armed_empty", "watcher_armed", "disk_armed", "results_armed"):
+                setattr(self, name, bool(value))
+            elif name in ("stall_armed", "silent_armed", "oom_armed", "restart_armed"):
+                setattr(self, name, {str(k): bool(v) for k, v in (value or {}).items()})
+            elif name in ("eta_started",):
+                self.eta_started = {str(k): str(v) for k, v in (value or {}).items()}
+            elif name == "eta_armed":
+                self.eta_armed = {str(k): bool(v) for k, v in (value or {}).items()}
+            elif name == "early_armed":
+                self.early_armed = {str(k): {"started_at": str(v.get("started_at", "")),
+                                             "patterns": [str(p) for p in v.get("patterns", [])]}
+                                    for k, v in (value or {}).items()}
+            elif name == "log_ts":
+                self.log_ts = {str(k): float(v) for k, v in (value or {}).items()}
+            elif name == "log_size":
+                self.log_size = {str(k): int(v) for k, v in (value or {}).items()}
+            elif name == "unknown_gpus":
+                self.unknown_gpus = [str(v) for v in (value or [])]
+            elif name == "containers":
+                self.containers = [str(v) for v in (value or [])]
+            elif name == "rule_wakes":
+                self.rule_wakes = {str(k): [float(t) for t in (v or [])]
+                                   for k, v in (value or {}).items()}
 
 
 class Monitor:
@@ -212,7 +303,7 @@ class Monitor:
                  emit: Callable[[dict[str, Any]], None] | None = None,
                  clock: Callable[[], float] = None,
                  sleep: Callable[[float], None] = None):
-        self.config = config
+        self.config = rules.normalize_rules(config)
         self.job_id = job_id
         self.runner = runner or Runner()
         self.emit = emit or self._default_emit
@@ -228,12 +319,7 @@ class Monitor:
         return self.directory / "monitor.json"
 
     def _load(self) -> None:
-        raw = read_json(self._state_path(), {}) or {}
-        self.state.empty_since = raw.get("empty_since")
-        self.state.armed_empty = bool(raw.get("armed_empty", True))
-        self.state.stall_armed = {str(k): bool(v) for k, v in (raw.get("stall_armed") or {}).items()}
-        self.state.log_ts = {str(k): float(v) for k, v in (raw.get("log_ts") or {}).items()}
-        self.state.log_size = {str(k): int(v) for k, v in (raw.get("log_size") or {}).items()}
+        self.state.load(read_json(self._state_path(), {}) or {})
 
     def _save(self, now: float) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -251,8 +337,11 @@ class Monitor:
             "target": self.config.get("target", ""),
             "project": self.config.get("project", ""),
             "command": "monitor",
-            "params": {key: self.config.get(key) for key in
-                       ("name_regex", "exclude", "empty_min", "stall_min", "poll")},
+            "params": {"name_regex": self.config.get("name_regex"),
+                       "exclude": self.config.get("exclude"),
+                       "poll": self.config.get("poll"),
+                       "rules": rules.rules_summary(self.config),
+                       "cap_per_rule_per_hour": self.config.get("cap_per_rule_per_hour")},
         })
         state.save_meta(self.directory, meta)
 
@@ -270,13 +359,37 @@ class Monitor:
         events.append_stream(self.job_id, "monitor", **event)
         guard.audit("monitor-event",
                     f"id={self.job_id} label={event.get('label')} "
-                    f"target={event.get('target')}")
+                    f"rule={event.get('rule')} target={event.get('target')}")
 
     def _emit(self, event: dict[str, Any]) -> None:
         event.setdefault("target", self.config.get("target", ""))
         event.setdefault("project", self.config.get("project", ""))
         event.setdefault("monitor_id", self.job_id)
         self.emit(event)
+
+    def _rule(self, name: str) -> dict[str, Any] | None:
+        return rules.enabled_rule(self.config, name)
+
+    def _cap_ok(self, rule: str, now: float) -> bool:
+        cap = int(float(self.config.get("cap_per_rule_per_hour") or 0))
+        if cap <= 0:
+            return True
+        stamps = [t for t in self.state.rule_wakes.get(rule, []) if t > now - CAP_WINDOW_S]
+        self.state.rule_wakes[rule] = stamps
+        return len(stamps) < cap
+
+    def _emit_rule(self, rule: str, now: float, **fields: Any) -> dict[str, Any] | None:
+        if not self._cap_ok(rule, now):
+            return None
+        event: dict[str, Any] = {"label": rule, "rule": rule}
+        event.update(fields)
+        event.setdefault("containers", list(self.state.containers))
+        event.setdefault("gpus", {})
+        event.setdefault("util", {})
+        event.setdefault("log_tail", [])
+        self._emit(event)
+        self.state.rule_wakes.setdefault(rule, []).append(now)
+        return event
 
     # -- one poll ----------------------------------------------------------
 
@@ -298,12 +411,29 @@ class Monitor:
             if info.get("running"):
                 infos[name] = info
         running = sorted(infos)
-
+        activity = {name: self._activity(name, info, now) for name, info in infos.items()}
         util = gpu_utilization(self.runner) if infos else {}
+
         emitted: list[dict[str, Any]] = []
-        emitted.extend(self._check_empty(now, running))
-        if infos:
-            emitted.extend(self._check_stalls(now, infos, util))
+        for rule in ("queue_empty", "stall", "log_silent", "eta_exceeded", "oom_killed",
+                     "restarting", "early_error"):
+            check = getattr(self, f"_check_{rule}")
+            emitted.extend(check(now, infos, util, activity, running))
+        emitted.extend(self._check_watcher(now))
+        emitted.extend(self._check_disk(now))
+        emitted.extend(self._check_results(now))
+
+        for mapping in (self.state.stall_armed, self.state.silent_armed,
+                        self.state.eta_armed, self.state.eta_started,
+                        self.state.oom_armed, self.state.restart_armed,
+                        self.state.log_ts, self.state.log_size):
+            for key in list(mapping):
+                if key not in infos:
+                    del mapping[key]
+        for key in list(self.state.early_armed):
+            if key not in infos:
+                del self.state.early_armed[key]
+
         self._save(now)
         meta = state.load_meta(self.directory)
         if meta:
@@ -312,7 +442,60 @@ class Monitor:
             state.save_meta(self.directory, meta)
         return emitted
 
-    def _check_empty(self, now: float, running: list[str]) -> list[dict[str, Any]]:
+    def _recent_lines(self, name: str) -> list[tuple[float, str]]:
+        since = self.state.log_ts.get(name)
+        if since is None:
+            since = self.clock() - float(self.config.get("poll") or DEFAULT_POLL) * 2
+        proc = self.runner.run(["docker", "logs", "--timestamps", "--since",
+                                iso_utc(since), name])
+        if proc.returncode != 0:
+            return []
+        lines: list[tuple[float, str]] = []
+        for raw in _text(proc).splitlines():
+            stamp = parse_log_ts(raw)
+            if stamp is None:
+                continue
+            parts = raw.split(" ", 1)
+            lines.append((stamp, parts[1] if len(parts) > 1 else ""))
+        return lines
+
+    def _activity(self, name: str, info: dict[str, Any],
+                  now: float) -> dict[str, Any]:
+        """New lines since the previous poll and whether the log grew."""
+        last = self.state.log_ts.get(name)
+        lines = self._recent_lines(name)
+        fresh = [(ts, text) for ts, text in lines if last is None or ts > last]
+        active = bool(fresh)
+        if lines:
+            self.state.log_ts[name] = max(ts for ts, _ in lines)
+        elif last is None:
+            # no timestamped lines: fall back to the log file size (read-only)
+            path = str(info.get("log_path") or "")
+            try:
+                size = os.path.getsize(path) if path else -1
+            except OSError:
+                size = -1
+            previous = self.state.log_size.get(name, -1)
+            self.state.log_size[name] = size
+            if previous < 0:
+                active = True
+            else:
+                active = size > previous
+            if active:
+                self.state.log_ts[name] = now
+        return {"active": active, "fresh": fresh,
+                "idle_min": (now - self.state.log_ts.get(name, now)) / 60.0}
+
+    def _tail(self, name: str) -> list[str]:
+        proc = self.runner.run(["docker", "logs", "--tail", str(TAIL_LINES), name])
+        return _text(proc).splitlines()[-TAIL_LINES:]
+
+    # -- rules -------------------------------------------------------------
+
+    def _check_queue_empty(self, now, infos, util, activity, running) -> list[dict[str, Any]]:
+        cfg = self._rule("queue_empty")
+        if cfg is None:
+            return []
         if running:
             self.state.armed_empty = True
             self.state.empty_since = None
@@ -320,76 +503,265 @@ class Monitor:
         if self.state.empty_since is None:
             self.state.empty_since = now
         idle_min = (now - self.state.empty_since) / 60.0
-        if self.state.armed_empty and idle_min >= float(self.config.get("empty_min") or 10.0):
+        if self.state.armed_empty and idle_min >= float(cfg.get("empty_min") or 10.0):
             self.state.armed_empty = False
-            event = {"label": "queue_empty", "containers": [], "gpus": {},
-                     "util": {}, "idle_min": round(idle_min, 1), "log_tail": []}
-            self._emit(event)
-            return [event]
+            event = self._emit_rule("queue_empty", now, idle_min=round(idle_min, 1),
+                                    evidence={"empty_min": cfg.get("empty_min")})
+            return [event] if event else []
         return []
 
-    def _new_activity(self, name: str, info: dict[str, Any], now: float) -> bool:
-        last = self.state.log_ts.get(name)
-        since = last if last is not None else now - float(self.config.get("poll") or DEFAULT_POLL) * 2
-        proc = self.runner.run(["docker", "logs", "--timestamps", "--since", iso_utc(since), name])
-        if proc.returncode == 0:
-            stamps = [parse_log_ts(line) for line in _text(proc).splitlines()]
-            stamps = [stamp for stamp in stamps if stamp is not None]
-            newest = max(stamps) if stamps else since
-            if last is None:
-                self.state.log_ts[name] = newest
-                return True
-            if newest > last:
-                self.state.log_ts[name] = newest
-                return True
-            return False
-        # fallback: log file size (read-only), when the log driver keeps the file
-        path = str(info.get("log_path") or "")
-        try:
-            size = os.path.getsize(path) if path else -1
-        except OSError:
-            return True  # cannot tell -> treat as active, never invent a stall
-        previous = self.state.log_size.get(name, -1)
-        self.state.log_size[name] = size
-        if previous < 0:
-            return True
-        return size > previous
-
-    def _check_stalls(self, now: float, infos: dict[str, dict[str, Any]],
-                      util: dict[int, int]) -> list[dict[str, Any]]:
+    def _check_stall(self, now, infos, util, activity, running) -> list[dict[str, Any]]:
+        cfg = self._rule("stall")
+        if cfg is None:
+            return []
         emitted: list[dict[str, Any]] = []
         known = []
         for name in sorted(infos):
             info = infos[name]
             gpus = mapped_gpus(info)
-            active = self._new_activity(name, info, now)
-            if active:
+            act = activity.get(name) or {"active": False, "idle_min": 0.0}
+            if act.get("active"):
                 self.state.stall_armed[name] = True
             if gpus is None:
                 known.append(name)
                 continue
             if not gpus:
-                continue  # container sees no GPU: nothing to judge
+                continue  # CPU-only job: log_silent is the rule that applies
             armed = self.state.stall_armed.get(name, True)
-            idle_since = self.state.log_ts.get(name, now)
-            idle_min = (now - idle_since) / 60.0
+            idle_min = act.get("idle_min", 0.0)
             gpu_idle = all(int(util.get(gpu, 0)) == 0 for gpu in gpus)
-            if armed and gpu_idle and idle_min >= float(self.config.get("stall_min") or 30.0):
+            if armed and gpu_idle and idle_min >= float(cfg.get("stall_min") or 30.0):
                 self.state.stall_armed[name] = False
-                event = {"label": "stall", "containers": sorted(infos),
-                         "gpus": {name: gpus}, "util": {str(gpu): util.get(gpu, 0)
-                                                       for gpu in gpus},
-                         "idle_min": round(idle_min, 1),
-                         "stalled": name,
-                         "log_tail": self._tail(name)}
-                self._emit(event)
-                emitted.append(event)
+                event = self._emit_rule(
+                    "stall", now, idle_min=round(idle_min, 1),
+                    gpus={name: gpus},
+                    util={str(gpu): util.get(gpu, 0) for gpu in gpus},
+                    evidence={"container": name, "gpus": gpus,
+                              "util": {str(gpu): util.get(gpu, 0) for gpu in gpus},
+                              "idle_min": round(idle_min, 1),
+                              "stall_min": cfg.get("stall_min")},
+                    log_tail=self._tail(name))
+                if event:
+                    emitted.append(event)
         self.state.unknown_gpus = known
         return emitted
 
-    def _tail(self, name: str) -> list[str]:
-        proc = self.runner.run(["docker", "logs", "--tail", str(TAIL_LINES), name])
-        return _text(proc).splitlines()[-TAIL_LINES:]
+    def _check_log_silent(self, now, infos, util, activity, running) -> list[dict[str, Any]]:
+        cfg = self._rule("log_silent")
+        if cfg is None:
+            return []
+        emitted: list[dict[str, Any]] = []
+        for name in sorted(infos):
+            info = infos[name]
+            gpus = mapped_gpus(info)
+            if gpus:
+                continue  # GPU jobs are judged by stall; unknown mapping -> log_silent
+            act = activity.get(name) or {"active": False, "idle_min": 0.0}
+            if act.get("active"):
+                self.state.silent_armed[name] = True
+            armed = self.state.silent_armed.get(name, True)
+            idle_min = act.get("idle_min", 0.0)
+            if armed and idle_min >= float(cfg.get("silent_min") or 60.0):
+                self.state.silent_armed[name] = False
+                event = self._emit_rule(
+                    "log_silent", now, idle_min=round(idle_min, 1),
+                    evidence={"container": name, "idle_min": round(idle_min, 1),
+                              "silent_min": cfg.get("silent_min")},
+                    log_tail=self._tail(name))
+                if event:
+                    emitted.append(event)
+        return emitted
+
+    def _check_eta_exceeded(self, now, infos, util, activity, running) -> list[dict[str, Any]]:
+        cfg = self._rule("eta_exceeded")
+        if cfg is None:
+            return []
+        expected = cfg.get("expected_min") or 120.0
+        factor = float(cfg.get("factor") or 1.5)
+        emitted: list[dict[str, Any]] = []
+        for name in sorted(infos):
+            started = parse_started_at(infos[name].get("started_at", ""))
+            if started is None:
+                continue
+            start_key = infos[name].get("started_at", "")
+            if self.state.eta_started.get(name) != start_key:
+                self.state.eta_started[name] = start_key
+                self.state.eta_armed[name] = True
+            if isinstance(expected, dict):
+                limit_min = float(expected.get(name, expected.get("default", 120.0)))
+            else:
+                limit_min = float(expected)
+            limit_min *= factor
+            run_min = (now - started) / 60.0
+            if self.state.eta_armed.get(name, True) and run_min > limit_min:
+                self.state.eta_armed[name] = False
+                event = self._emit_rule(
+                    "eta_exceeded", now,
+                    evidence={"container": name, "running_min": round(run_min, 1),
+                              "limit_min": round(limit_min, 1), "factor": factor})
+                if event:
+                    emitted.append(event)
+        return emitted
+
+    def _check_early_error(self, now, infos, util, activity, running) -> list[dict[str, Any]]:
+        cfg = self._rule("early_error")
+        if cfg is None:
+            return []
+        try:
+            patterns = [re.compile(raw) for raw in cfg.get("patterns") or []]
+        except re.error as err:
+            print(f"monitor: bad early_error pattern: {err}", file=sys.stderr, flush=True)
+            return []
+        emitted: list[dict[str, Any]] = []
+        for name in sorted(infos):
+            fresh = (activity.get(name) or {}).get("fresh") or []
+            if not fresh:
+                continue
+            start_key = infos[name].get("started_at", "")
+            entry = self.state.early_armed.get(name)
+            if entry is None or entry.get("started_at") != start_key:
+                entry = {"started_at": start_key, "patterns": []}
+                self.state.early_armed[name] = entry
+            hit_pattern = None
+            hits: list[str] = []
+            for pattern in patterns:
+                matched = [text for _, text in fresh if pattern.search(text)]
+                if matched and pattern.pattern not in entry["patterns"]:
+                    hit_pattern = pattern.pattern
+                    hits = matched
+                    break
+            if hit_pattern is None:
+                continue
+            entry["patterns"].append(hit_pattern)
+            event = self._emit_rule(
+                "early_error", now,
+                evidence={"container": name, "pattern": hit_pattern,
+                          "matches": hits[-TAIL_LINES:]},
+                log_tail=hits[-TAIL_LINES:])
+            if event:
+                emitted.append(event)
+        return emitted
+
+    def _check_oom_killed(self, now, infos, util, activity, running) -> list[dict[str, Any]]:
+        cfg = self._rule("oom_killed")
+        if cfg is None:
+            return []
+        emitted: list[dict[str, Any]] = []
+        for name in sorted(infos):
+            oom = bool(infos[name].get("oom_killed"))
+            if not oom:
+                self.state.oom_armed[name] = True
+                continue
+            if self.state.oom_armed.get(name, True):
+                self.state.oom_armed[name] = False
+                event = self._emit_rule("oom_killed", now,
+                                        evidence={"container": name, "oom_killed": True})
+                if event:
+                    emitted.append(event)
+        return emitted
+
+    def _check_restarting(self, now, infos, util, activity, running) -> list[dict[str, Any]]:
+        cfg = self._rule("restarting")
+        if cfg is None:
+            return []
+        emitted: list[dict[str, Any]] = []
+        for name in sorted(infos):
+            restarting = bool(infos[name].get("restarting"))
+            if not restarting:
+                self.state.restart_armed[name] = True
+                continue
+            if self.state.restart_armed.get(name, True):
+                self.state.restart_armed[name] = False
+                event = self._emit_rule("restarting", now,
+                                        evidence={"container": name, "restarting": True})
+                if event:
+                    emitted.append(event)
+        return emitted
+
+    def _check_watcher(self, now, *unused) -> list[dict[str, Any]]:
+        cfg = self._rule("watcher_dead")
+        if cfg is None:
+            return []
+        pid_file = str(cfg.get("pid_file") or "")
+        if not pid_file:
+            return []
+        pid: int | None = None
+        try:
+            raw = Path(pid_file).read_text(encoding="utf-8").strip()
+            pid = int(raw.split()[0]) if raw else None
+        except (OSError, ValueError):
+            pid = None
+        alive = pid is not None and pid_alive(pid)
+        heartbeat_age_min = 0.0
+        heartbeat_file = str(cfg.get("heartbeat_file") or "")
+        if alive and heartbeat_file:
+            try:
+                heartbeat_age_min = (now - os.path.getmtime(heartbeat_file)) / 60.0
+            except OSError:
+                heartbeat_age_min = float("inf")
+            if heartbeat_age_min > float(cfg.get("max_age_min") or 10.0):
+                alive = False
+        pattern = str(cfg.get("process_pattern") or "")
+        if alive and pattern and not _pid_matches(self.runner, pid, pattern):
+            alive = False
+        if alive:
+            self.state.watcher_armed = True
+            return []
+        if not self.state.watcher_armed:
+            return []
+        self.state.watcher_armed = False
+        event = self._emit_rule(
+            "watcher_dead", now,
+            evidence={"pid_file": pid_file, "pid": pid, "alive": False,
+                      "heartbeat_age_min": (round(heartbeat_age_min, 1)
+                                            if heartbeat_age_min != float("inf") else None),
+                      "max_age_min": cfg.get("max_age_min"),
+                      "process_pattern": pattern})
+        return [event] if event else []
+
+    def _check_disk(self, now, *unused) -> list[dict[str, Any]]:
+        cfg = self._rule("disk_low")
+        if cfg is None:
+            return []
+        path = str(cfg.get("path") or "/")
+        threshold = float(cfg.get("min_free_gb") or 50.0)
+        try:
+            free = df_free_gb(self.runner, path)
+        except MonitorError as err:
+            print(f"monitor: {err}", file=sys.stderr, flush=True)
+            return []
+        if free >= threshold:
+            self.state.disk_armed = True
+            return []
+        if not self.state.disk_armed:
+            return []
+        self.state.disk_armed = False
+        event = self._emit_rule(
+            "disk_low", now,
+            evidence={"path": path, "free_gb": round(free, 1),
+                      "min_free_gb": threshold})
+        return [event] if event else []
+
+    def _check_results(self, now, *unused) -> list[dict[str, Any]]:
+        cfg = self._rule("results_ready")
+        if cfg is None:
+            return []
+        matches: list[str] = []
+        for pattern in cfg.get("globs") or []:
+            matches.extend(sorted(globmod.glob(str(pattern), recursive=True)))
+        matches = sorted(set(matches))
+        if not matches:
+            self.state.results_armed = True
+            return []
+        if not self.state.results_armed:
+            return []
+        self.state.results_armed = False
+        event = self._emit_rule(
+            "results_ready", now,
+            evidence={"globs": list(cfg.get("globs") or []),
+                      "matched": matches[:TAIL_LINES],
+                      "count": len(matches)})
+        return [event] if event else []
 
     # -- loop --------------------------------------------------------------
 
@@ -397,7 +769,7 @@ class Monitor:
         self._start_meta()
         guard.audit("monitor-start",
                     f"id={self.job_id} target={self.config.get('target')} "
-                    f"regex={self.config.get('name_regex')}")
+                    f"rules={rules.rules_summary(self.config)}")
         try:
             while True:
                 self.tick()
@@ -412,6 +784,15 @@ class Monitor:
             self._finish_meta("error", self.clock())
             print(f"monitor: {exc}", file=sys.stderr, flush=True)
             return 1
+
+
+def _pid_matches(runner: Runner, pid: int | None, pattern: str) -> bool:
+    if pid is None:
+        return False
+    proc = runner.run(["ps", "-p", str(pid), "-o", "args="])
+    if proc.returncode != 0:
+        return False
+    return bool(pattern) and pattern in _text(proc)
 
 
 def _wall_clock() -> float:
@@ -441,7 +822,7 @@ def active_monitors() -> list[dict[str, Any]]:
 
 
 def monitor_status() -> str:
-    """Human-readable status: running/stopped monitors, GPU mapping unknown notes."""
+    """Human-readable status: running/stopped monitors, per-rule wake counts."""
     rows = []
     for meta in active_monitors():
         status = meta.get("status")
@@ -452,15 +833,19 @@ def monitor_status() -> str:
         if unknown:
             note = ("  gpu mapping unknown for " + ", ".join(unknown)
                     + ": stall events disabled for it")
+        wakes = data.get("rule_wakes") or {}
+        fired = ", ".join(f"{name}={len(stamps)}" for name, stamps in sorted(wakes.items())
+                          if stamps)
         rows.append(f"monitor {meta['id']} status={status} "
-                    f"target={meta.get('target', '')} regex={meta.get('params', {}).get('name_regex', '')} "
-                    f"containers={len(data.get('containers') or [])}{note}")
+                    f"target={meta.get('target', '')} "
+                    f"regex={(meta.get('params') or {}).get('name_regex', '')} "
+                    f"rules={(meta.get('params') or {}).get('rules', '')} "
+                    f"containers={len(data.get('containers') or [])}"
+                    + (f" wakes[{fired}]" if fired else "") + note)
     return "\n".join(rows) if rows else "no monitors"
 
 
 def find_running_monitor(target: str, name_regex: str) -> dict[str, Any] | None:
-    from wakey.util import pid_alive
-
     for meta in active_monitors():
         if meta.get("status") != "running":
             continue
@@ -473,17 +858,24 @@ def find_running_monitor(target: str, name_regex: str) -> dict[str, Any] | None:
     return None
 
 
-def run(monitor_ref: str, *, name_regex: str, exclude: list[str] | None = None,
+def run(monitor_ref: str, *, name_regex: str = "", exclude: list[str] | None = None,
         empty_min: float = 10.0, stall_min: float = 30.0, poll: float = 60.0,
-        target: str = "", project: str = "") -> int:
+        target: str = "", project: str = "", rules_path: str = "") -> int:
     """Entry point used by ``wakey monitor`` on the server."""
-    existing = find_running_monitor(target, name_regex)
+    if rules_path:
+        try:
+            config = rules.load_rules_file(rules_path)
+        except rules.RulesError as err:
+            print(f"monitor: {err}", file=sys.stderr)
+            return 3
+    else:
+        config = {"name_regex": name_regex, "exclude": list(exclude or []),
+                  "empty_min": float(empty_min), "stall_min": float(stall_min),
+                  "poll": float(poll), "target": target, "project": project}
+    existing = find_running_monitor(config.get("target", ""), config.get("name_regex", ""))
     if existing is not None and existing.get("id") != monitor_ref:
-        print(f"monitor: a monitor for target={target} regex={name_regex} already "
-              f"runs as {existing.get('id')}; only one monitor per project is allowed",
-              file=sys.stderr)
+        print(f"monitor: a monitor for target={config.get('target')} "
+              f"regex={config.get('name_regex')} already runs as {existing.get('id')}; "
+              f"only one monitor per project is allowed", file=sys.stderr)
         return 3
-    config = {"name_regex": name_regex, "exclude": list(exclude or []),
-              "empty_min": float(empty_min), "stall_min": float(stall_min),
-              "poll": float(poll), "target": target, "project": project}
     return Monitor(config, monitor_ref).run()

@@ -174,6 +174,50 @@ def set_remote_feed(feed: RemoteFeed | None) -> None:
     _REMOTE_FEED = feed
 
 
+def _stdin_payload() -> dict[str, Any]:
+    """Read the agent-hook event JSON from stdin (empty when a human runs it)."""
+    if sys.stdin.isatty():
+        return {}
+    try:
+        raw = sys.stdin.read()
+    except (OSError, ValueError):
+        return {}
+    try:
+        payload = json.loads(raw or "{}")
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def hook_stop(remote_name: str, consumer: str, wait_s: float,
+              fmt: str = "copilot") -> int:
+    """Stop-hook body: hold the turn for an event, or exit 0 immediately.
+
+    The Copilot agentStop contract blocks and continues the agent by returning
+    ``{"decision": "block", "reason": ...}`` on stdout, so that is the default
+    (``--format copilot``).  ``--format exit2`` instead exits 2 with the digest
+    on stderr, the format the Claude-style Stop hooks use.  ``stop_hook_active``
+    in the payload means the agent is already continuing, so never hold twice in
+    a row.
+    """
+    payload = _stdin_payload()
+    if payload.get("stop_hook_active"):
+        return 0
+    feed = RemoteFeed(remote_name, consumer)
+    timeout = max(1.0, min(float(wait_s), 600.0))
+    event = feed.wait(timeout)
+    if event is None:
+        return 0
+    digest = digest_mod.render_monitor_event(event)
+    if fmt == "exit2":
+        sys.stderr.write(digest + "\n")
+        sys.stderr.flush()
+        return 2
+    sys.stdout.write(json.dumps({"decision": "block", "reason": digest}) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
 def _text(proc: Any) -> str:
     return _feed_text(proc)
 

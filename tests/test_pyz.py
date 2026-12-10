@@ -99,11 +99,13 @@ def test_pyz_accepts_the_exact_laptop_argv(tmp_path):
                                session="s1", cwd="/tmp")
     watch_argv = ["watch", *remote.watch_server_args("wakey-michael-x", "w"),
                   "--session", "s1"]
+    monitor_argv = remote.monitor_args(
+        "m-20261210-120000-abcd", name_regex="^da_", exclude=["ejpark_cl"],
+        empty_min=10, stall_min=30, poll=60, target="da_orchestrator", project="dense",
+        rules_path="/data/michael/wakeywakey/state/rules/dense.json")
     cases = [run_argv, watch_argv, remote.stream_once_args(3),
              ["docker", "rm", "--name", "wakey-michael-x"],
-             remote.monitor_args("m-20261210-120000-abcd", name_regex="^da_",
-                                 exclude=["ejpark_cl"], empty_min=10, stall_min=30,
-                                 poll=60, target="da_orchestrator", project="dense")]
+             monitor_argv]
     (tmp_path / "home").mkdir()
     env = {"WAKEY_HOME": str(tmp_path / "home"), "DSH_SESSION_ID": "s1",
            # the parser is under test, not the server guard: keep it inactive
@@ -148,4 +150,5 @@ def test_pyz_accepts_the_exact_laptop_argv(tmp_path):
     assert monitor["calls"][0]["kw"] == {"name_regex": "^da_", "exclude": ["ejpark_cl"],
                                          "empty_min": 10.0, "stall_min": 30.0,
                                          "poll": 60.0, "target": "da_orchestrator",
-                                         "project": "dense"}
+                                         "project": "dense", "rules_path":
+                                         "/data/michael/wakeywakey/state/rules/dense.json"}

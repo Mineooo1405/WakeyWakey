@@ -131,12 +131,15 @@ def cmd_monitor(argv: list[str]) -> int:
     parser.add_argument("--poll", type=float, default=60.0)
     parser.add_argument("--target", required=True)
     parser.add_argument("--project", default="")
+    parser.add_argument("--rules", default="",
+                        help="rules JSON file (state/rules/<project>.json)")
     args = parser.parse_args(argv)
     from wakey import monitor
 
     return monitor.run(args.id, name_regex=args.name_regex, exclude=args.exclude,
                        empty_min=args.empty_min, stall_min=args.stall_min,
-                       poll=args.poll, target=args.target, project=args.project)
+                       poll=args.poll, target=args.target, project=args.project,
+                       rules_path=args.rules)
 
 
 def cmd_monitor_status(argv: list[str]) -> int:
@@ -147,6 +150,23 @@ def cmd_monitor_status(argv: list[str]) -> int:
 
     print(monitor.monitor_status())
     return 0
+
+
+def cmd_hook(argv: list[str]) -> int:
+    if not argv or argv[0] != "stop":
+        print("usage: wakey hook stop --wait S --remote HOST --consumer C", file=sys.stderr)
+        return 2
+    parser = argparse.ArgumentParser(prog="wakey hook stop")
+    parser.add_argument("--wait", type=float, default=50.0,
+                        help="seconds to hold the turn waiting for an event")
+    parser.add_argument("--remote", required=True)
+    parser.add_argument("--consumer", required=True)
+    parser.add_argument("--format", choices=("copilot", "exit2"), default="copilot",
+                        help="copilot: block via stdout JSON (default); "
+                             "exit2: exit 2 with the digest on stderr")
+    args = parser.parse_args(argv[1:])
+    return mcp_server.hook_stop(args.remote, args.consumer, args.wait,
+                                args.format)
 
 
 def cmd_supervise(argv: list[str]) -> int:
@@ -384,6 +404,8 @@ def cmd_remote(argv: list[str]) -> int:
         parser.add_argument("--poll", type=float, default=60.0)
         parser.add_argument("--target", required=True)
         parser.add_argument("--project", default="")
+        parser.add_argument("--rules", default="",
+                            help="local rules JSON to upload and use (state/rules/<project>.json)")
         parser.add_argument("--status", action="store_true")
         parser.add_argument("--dry-run", action="store_true")
         args = parser.parse_args(rest)
@@ -400,7 +422,11 @@ def cmd_remote(argv: list[str]) -> int:
             plan = remote_mod.monitor_dry_run(
                 args.remote, name_regex=args.name_regex, exclude=args.exclude,
                 empty_min=args.empty_min, stall_min=args.stall_min, poll=args.poll,
-                target=args.target, project=args.project)
+                target=args.target, project=args.project, rules_path=args.rules)
+            if plan["rules_upload"]:
+                print("rules upload argv:")
+                print(f"  {remote_mod.ssh_argv(remote_mod.get(args.remote)) + [plan['rules_upload']]!r}")
+                print(f"rules path: {plan['rules_path']}")
             print("server argv:")
             print("  " + " ".join(shlex_mod.quote(str(part))
                                  for part in [plan["python"], plan["pyz"], *plan["args"]]))
@@ -413,7 +439,7 @@ def cmd_remote(argv: list[str]) -> int:
             info = remote_mod.start_monitor(
                 args.remote, name_regex=args.name_regex, exclude=args.exclude,
                 empty_min=args.empty_min, stall_min=args.stall_min, poll=args.poll,
-                target=args.target, project=args.project)
+                target=args.target, project=args.project, rules_path=args.rules)
         except remote_mod.RemoteError as err:
             print(f"wakey: {err}", file=sys.stderr)
             return 1
@@ -449,10 +475,12 @@ HELP = """usage: wakey <command> [options]
   remote watch <HOST> --cmd-file F                        watch with server argv from F
   remote stream <HOST> --after N                          follow a server's stream
   remote monitor <HOST> --name-regex R --target T        start a project monitor on the server
+  remote monitor <HOST> ... [--rules F]                  with a rules file (uploaded first)
   remote monitor <HOST> --status                         monitor status on the server
   remote monitor <HOST> ... --dry-run                    print the exact launch argv
   remote list                                            configured remotes
-  monitor --id ID --name-regex R --target T              project monitor (server side)
+  monitor --id ID --name-regex R --target T [--rules F]   project monitor (server side)
+  hook stop --wait S --remote HOST --consumer C [--format copilot|exit2]  Stop hook body
   mcp [--remote HOST --consumer C]                        MCP stdio server
   install [--dry-run] [--profile DIR]                     add the MCP row + plugin bundle
   install --remote HOST [--dry-run]                       install on an ssh server
@@ -478,6 +506,7 @@ def main(argv: list[str] | None = None) -> int:
         "mcp": cmd_mcp,
         "monitor": cmd_monitor,
         "monitor-status": cmd_monitor_status,
+        "hook": cmd_hook,
         "_supervise": cmd_supervise,
         "digest": cmd_digest,
         "jobs": cmd_jobs,

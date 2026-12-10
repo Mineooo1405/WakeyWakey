@@ -1,0 +1,177 @@
+"""Project-monitor rules: defaults, validation and loading of the JSON rules file.
+
+The laptop uploads a JSON file to ``<wakey dir>/state/rules/<project>.json``; the
+monitor reads it with ``--rules``.  Every rule can be switched off, and every rule
+emits at most once per episode (re-armed when the episode ends) and at most
+``cap_per_rule_per_hour`` wakes per hour.
+
+Schema::
+
+    {
+      "project": "denseanalysis",
+      "name_regex": "^da_",
+      "exclude": ["ejpark_cl"],
+      "poll": 60,
+      "target": "da_orchestrator",
+      "cap_per_rule_per_hour": 3,
+      "rules": {
+        "queue_empty": {"enabled": true, "empty_min": 10},
+        "stall": {"enabled": true, "stall_min": 30},
+        "log_silent": {"enabled": true, "silent_min": 60},
+        "watcher_dead": {"enabled": true, "pid_file": "/path/watcher.pid",
+                          "process_pattern": "watcher.py",
+                          "heartbeat_file": "/path/heartbeat",
+                          "max_age_min": 10},
+        "eta_exceeded": {"enabled": true, "expected_min": 120, "factor": 1.5},
+        "early_error": {"enabled": true, "patterns": ["Traceback", "loss.*nan"]},
+        "disk_low": {"enabled": true, "path": "/data", "min_free_gb": 50},
+        "oom_killed": {"enabled": true},
+        "restarting": {"enabled": true},
+        "results_ready": {"enabled": true, "globs": ["/path/results/*.json"]}
+      }
+    }
+
+Fields at the top level are optional; the monitor is started with the file and
+takes ``name_regex``/``exclude``/``poll``/``target``/``project`` from it.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+DEFAULT_PATTERNS = ["Traceback", "loss.*nan", "CUDA out of memory", "Killed"]
+
+RULE_DEFAULTS: dict[str, dict[str, Any]] = {
+    "queue_empty": {"enabled": True, "empty_min": 10.0},
+    "stall": {"enabled": True, "stall_min": 30.0},
+    "log_silent": {"enabled": False, "silent_min": 60.0},
+    "watcher_dead": {"enabled": False, "pid_file": "", "process_pattern": "",
+                     "heartbeat_file": "", "max_age_min": 10.0},
+    "eta_exceeded": {"enabled": False, "expected_min": 120.0, "factor": 1.5},
+    "early_error": {"enabled": False, "patterns": list(DEFAULT_PATTERNS)},
+    "disk_low": {"enabled": False, "path": "/", "min_free_gb": 50.0},
+    "oom_killed": {"enabled": False},
+    "restarting": {"enabled": False},
+    "results_ready": {"enabled": False, "globs": []},
+}
+
+RULE_ORDER = tuple(RULE_DEFAULTS)
+
+
+class RulesError(ValueError):
+    pass
+
+
+def _as_float(value: Any, name: str) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        raise RulesError(f"{name} must be a number, got {value!r}") from None
+
+
+def normalize_rules(config: dict[str, Any]) -> dict[str, Any]:
+    """Fill in defaults, validate types, and return a complete rules config.
+
+    ``config`` with a ``rules`` map is a rules file; without it the two legacy
+    top-level values (``empty_min``/``stall_min``) enable queue_empty and stall
+    and every other rule stays off.
+    """
+    if not isinstance(config, dict):
+        raise RulesError("rules config must be a JSON object")
+    given = config.get("rules")
+    legacy = given is None
+    given = given or {}
+    if not isinstance(given, dict):
+        raise RulesError("'rules' must be an object")
+
+    rules: dict[str, dict[str, Any]] = {}
+    for name in RULE_ORDER:
+        default = dict(RULE_DEFAULTS[name])
+        entry = given.get(name)
+        if entry is None:
+            if legacy and name in ("queue_empty", "stall"):
+                entry = {"enabled": True}
+            else:
+                entry = {"enabled": False}
+        if not isinstance(entry, dict):
+            raise RulesError(f"rule {name} must be an object")
+        merged = {**default, **entry}
+        if legacy:
+            # top-level empty_min/stall_min are the pre-rules-file spelling
+            if name == "queue_empty" and config.get("empty_min") is not None:
+                merged["empty_min"] = config.get("empty_min")
+            if name == "stall" and config.get("stall_min") is not None:
+                merged["stall_min"] = config.get("stall_min")
+        merged["enabled"] = bool(merged.get("enabled", False))
+        if name in ("queue_empty", "stall", "log_silent", "watcher_dead",
+                    "eta_exceeded", "disk_low"):
+            for key, value in list(merged.items()):
+                if key in ("enabled", "pid_file", "process_pattern", "heartbeat_file",
+                           "path", "globs", "patterns"):
+                    continue
+                merged[key] = _as_float(value, f"rule {name}.{key}")
+        if name == "early_error":
+            patterns = merged.get("patterns") or []
+            if not isinstance(patterns, list) or not all(isinstance(p, str) and p
+                                                         for p in patterns):
+                raise RulesError("rule early_error.patterns must be a list of strings")
+        if name == "results_ready":
+            globs = merged.get("globs") or []
+            if not isinstance(globs, list) or not all(isinstance(g, str) and g
+                                                      for g in globs):
+                raise RulesError("rule results_ready.globs must be a list of strings")
+        rules[name] = merged
+
+    out: dict[str, Any] = {
+        "name_regex": str(config.get("name_regex") or ""),
+        "exclude": [str(item) for item in (config.get("exclude") or [])],
+        "poll": _as_float(config.get("poll", 60.0), "poll"),
+        "target": str(config.get("target") or ""),
+        "project": str(config.get("project") or ""),
+        "cap_per_rule_per_hour": _as_float(config.get("cap_per_rule_per_hour", 3), "cap"),
+        "rules": rules,
+    }
+    if legacy:
+        out["name_regex"] = str(config.get("name_regex") or "")
+    return out
+
+
+def load_rules_file(path: str | Path) -> dict[str, Any]:
+    path = Path(path)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as err:
+        raise RulesError(f"cannot read rules file {path}: {err}") from err
+    except ValueError as err:
+        raise RulesError(f"rules file {path} is not valid JSON: {err}") from err
+    return normalize_rules(raw)
+
+
+def enabled_rule(config: dict[str, Any], name: str) -> dict[str, Any] | None:
+    entry = (config.get("rules") or {}).get(name)
+    if not entry or not entry.get("enabled"):
+        return None
+    return entry
+
+
+def rules_summary(config: dict[str, Any]) -> str:
+    return ", ".join(name for name in RULE_ORDER if enabled_rule(config, name))
+
+
+def _main(argv: list[str]) -> int:
+    if len(argv) != 3 or argv[1] not in ("show", "validate"):
+        print("usage: python -m wakey.rules <show|validate> <path>", file=sys.stderr)
+        return 2
+    try:
+        config = load_rules_file(argv[2])
+    except RulesError as err:
+        print(f"rules: {err}", file=sys.stderr)
+        return 1
+    print(json.dumps(config, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main(sys.argv))

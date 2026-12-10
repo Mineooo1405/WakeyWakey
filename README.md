@@ -44,6 +44,32 @@ for anything involving quotes, `$` or spaces, because a shell can split it diffe
 (`docs/known-issues.md`). Every event carries the launching session, so the wake goes to the
 session that started the job.
 
+## Project monitor (read-only)
+
+```
+wakey monitor --name-regex '^da_' --exclude ejpark_cl --empty-min 10 --stall-min 30 \
+    --rules rules.json --target da_orchestrator --project dense
+```
+
+One monitor per project, recorded in meta like a job (so it is ours), STOP-file aware and
+audit-logged. It reads only `docker ps` names first, then `docker inspect`/`docker logs` for the
+matching containers and `nvidia-smi` utilization for their GPUs; it never prints anything about
+another user's container. Rules are on/off, fire once per episode with re-arm, and are capped per
+hour: `queue_empty`, `stall`, `log_silent`, `watcher_dead`, `eta_exceeded`, `early_error`,
+`disk_low`, `oom_killed`, `restarting`, `results_ready`. The rules file lives at
+`<wakey dir>/state/rules/<project>.json` and is uploaded by `wakey remote monitor`; defaults are in
+`docs/copilot-delivery.md`.
+
+## Delivering to a non-dsh agent
+
+Events can target a consumer instead of a dsh session: `--target <consumer>` on the monitor, then
+`wakey mcp --remote lab --consumer <consumer>` as a stdio MCP server (serves `wait_for_event`,
+`list_jobs`, `job_digest` with a per-consumer cursor) and `wakey hook stop --wait 50 --remote lab
+--consumer <consumer>` as a Copilot Stop hook. The dsh plugin ignores events whose target is not a
+dsh session. Configuration examples, the rule list and the measured Copilot tool-call limit are in
+`docs/copilot-delivery.md`.
+
+
 ## Safety on a shared server
 
 `wakey` is built to be boring on a machine other people use: it writes only inside its own
