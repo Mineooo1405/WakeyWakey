@@ -34,6 +34,7 @@ class FakeDocker:
         self.calls: list[list[str]] = []
         self.names: list[str] = []
         self.inspect: dict[str, str] = {}
+        self.gone: set[str] = set()
         self.logs = lambda name, argv: ""
         self.util = "0, 0\n1, 0\n2, 0\n3, 0\n"
         self.df = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 1000000 500000 500000 50% /\n"
@@ -44,7 +45,11 @@ class FakeDocker:
         if argv[:2] == ["docker", "ps"]:
             return ok("\n".join(self.names))
         if argv[:2] == ["docker", "inspect"]:
-            return ok(self.inspect[argv[-1]])
+            name = argv[-1]
+            if name in self.gone:
+                return subprocess.CompletedProcess(argv, 1, "",
+                                                   f"Error: No such object: {name}")
+            return ok(self.inspect[name])
         if argv[:2] == ["docker", "logs"]:
             if "--tail" in argv:
                 return ok("tail line\n")
@@ -67,10 +72,14 @@ class FakeDocker:
 def inspect_line(requests: list[dict] | None = None, env: list[str] | None = None,
                  running: bool = True, log_path: str = "/var/log/x.log",
                  oom: bool = False, restarting: bool = False,
-                 started: str | None = STARTED) -> str:
-    return "|".join([log_path, "true" if running else "false",
+                 started: str | None = STARTED, status: str | None = None,
+                 exit_code: int = 0, finished: str = "0001-01-01T00:00:00Z") -> str:
+    if status is None:
+        status = "running" if running else "exited"
+    return "|".join([log_path, "true" if running else "false", json.dumps(status),
                      "true" if oom else "false", "true" if restarting else "false",
                      started if started is not None else "0001-01-01T00:00:00Z",
+                     json.dumps(exit_code), finished,
                      json.dumps(requests or []), json.dumps(env or [])])
 
 
@@ -386,6 +395,89 @@ def test_oom_and_restarting_fire_once_from_inspect() -> None:
     assert {event["rule"] for event in emitted} == {"oom_killed", "restarting"}
     mon.tick()
     assert len(emitted) == 2, "one event each per episode"
+
+
+def test_container_exited_reports_exit_code_and_log_tail() -> None:
+    """A matching container that stops running yields one exit event with evidence."""
+    docker = FakeDocker()
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(docker, clock, emitted)
+    docker.names = ["da_run"]
+    docker.inspect["da_run"] = inspect_line(requests=[{"DeviceIDs": ["0"]}], env=[])
+    docker.logs = lambda name, argv: line_at(BASE, "step")
+    clock.now = BASE
+    mon.tick()
+    assert emitted == []
+    docker.names = []
+    docker.inspect["da_run"] = inspect_line(running=False, status="exited", exit_code=0,
+                                            finished=started_at(BASE + 60.0))
+    clock.now = BASE + 60.0
+    mon.tick()
+    assert len(emitted) == 1
+    event = emitted[0]
+    assert event["rule"] == "container_exited"
+    assert event["evidence"]["container"] == "da_run"
+    assert event["evidence"]["exit_code"] == 0
+    assert event["evidence"]["status"] == "exited"
+    assert event["log_tail"] == ["tail line"]
+    assert "container_exited" in event["digest"]
+    mon.tick()
+    assert len(emitted) == 1, "one event per exit"
+
+
+def test_container_exited_reports_nonzero_exit_code() -> None:
+    docker = FakeDocker()
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(docker, clock, emitted)
+    docker.names = ["da_run"]
+    docker.inspect["da_run"] = inspect_line()
+    clock.now = BASE
+    mon.tick()
+    docker.names = []
+    docker.inspect["da_run"] = inspect_line(running=False, status="exited", exit_code=137,
+                                            finished=started_at(BASE + 60.0))
+    clock.now = BASE + 60.0
+    mon.tick()
+    assert len(emitted) == 1
+    assert emitted[0]["evidence"]["exit_code"] == 137
+
+
+def test_container_exited_reports_removed_container() -> None:
+    """--rm: the container is gone before inspect, so the exit code is unknown."""
+    docker = FakeDocker()
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(docker, clock, emitted)
+    docker.names = ["da_run"]
+    docker.inspect["da_run"] = inspect_line()
+    clock.now = BASE
+    mon.tick()
+    docker.names = []
+    docker.gone.add("da_run")
+    clock.now = BASE + 60.0
+    mon.tick()
+    assert len(emitted) == 1
+    evidence = emitted[0]["evidence"]
+    assert evidence["container"] == "da_run"
+    assert evidence["exit_code"] is None
+    assert evidence["status"] == "removed"
+    assert "exit code unknown (container removed)" in evidence["note"]
+    assert emitted[0]["log_tail"] == []
+
+
+def test_job_scoped_stop_file_ends_the_monitor() -> None:
+    """A monitor can be stopped alone with a STOP file in its own job dir."""
+    docker = FakeDocker()
+    clock = Clock()
+    mon = make_monitor(docker, clock, [])
+    mon._start_meta()
+    (mon.directory / "STOP").write_text("1", encoding="utf-8")
+    with pytest.raises(monitor.MonitorStopped):
+        mon.tick()
+    assert mon.run() == 0
+    assert json.loads((mon.directory / "meta.json").read_text(encoding="utf-8"))["status"] == "stopped"
 
 
 def test_per_rule_hourly_cap() -> None:

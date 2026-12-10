@@ -9,7 +9,7 @@ import pytest
 from wakey import rules
 
 
-def test_legacy_config_enables_only_queue_empty_and_stall() -> None:
+def test_legacy_config_enables_queue_empty_stall_and_container_exited() -> None:
     config = rules.normalize_rules({"name_regex": "^da_", "empty_min": 5, "stall_min": 20,
                                     "poll": 30, "target": "da", "project": "dense"})
     assert config["rules"]["queue_empty"]["enabled"] is True
@@ -17,7 +17,7 @@ def test_legacy_config_enables_only_queue_empty_and_stall() -> None:
     assert config["rules"]["stall"]["enabled"] is True
     assert config["rules"]["stall"]["stall_min"] == 20.0
     assert config["rules"]["early_error"]["enabled"] is False
-    assert rules.rules_summary(config) == "queue_empty, stall"
+    assert rules.rules_summary(config) == "queue_empty, stall, container_exited"
 
 
 def test_every_rule_can_be_switched_off_and_defaults_fill_in() -> None:
@@ -30,7 +30,16 @@ def test_every_rule_can_be_switched_off_and_defaults_fill_in() -> None:
     assert config["rules"]["queue_empty"]["enabled"] is False, "rules file disables by default"
     assert rules.enabled_rule(config, "early_error") is not None
     assert rules.enabled_rule(config, "queue_empty") is None
-    assert rules.rules_summary(config) == "watcher_dead, early_error"
+    assert rules.rules_summary(config) == "watcher_dead, early_error, container_exited"
+
+
+def test_container_exited_is_the_only_rule_on_by_default() -> None:
+    config = rules.normalize_rules({"project": "p", "rules": {}})
+    assert rules.enabled_rule(config, "container_exited") is not None
+    assert rules.enabled_rule(config, "queue_empty") is None
+    off = rules.normalize_rules({"project": "p", "rules": {
+        "container_exited": {"enabled": False}}})
+    assert rules.enabled_rule(off, "container_exited") is None
 
 
 def test_cap_per_rule_default_and_validation() -> None:

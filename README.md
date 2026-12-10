@@ -56,9 +56,9 @@ audit-logged. It reads only `docker ps` names first, then `docker inspect`/`dock
 matching containers and `nvidia-smi` utilization for their GPUs; it never prints anything about
 another user's container. Rules are on/off, fire once per episode with re-arm, and are capped per
 hour: `queue_empty`, `stall`, `log_silent`, `watcher_dead`, `eta_exceeded`, `early_error`,
-`disk_low`, `oom_killed`, `restarting`, `results_ready`. The rules file lives at
+`disk_low`, `oom_killed`, `restarting`, `container_exited`, `results_ready`. The rules file lives at
 `<wakey dir>/state/rules/<project>.json` and is uploaded by `wakey remote monitor`; defaults are in
-`docs/copilot-delivery.md`.
+`docs/copilot-delivery.md` (`container_exited` is the only rule on by default in a rules file).
 
 ## Delivering to a non-dsh agent
 

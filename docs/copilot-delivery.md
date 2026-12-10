@@ -9,7 +9,8 @@ ignores events whose `target` is not a dsh session, so both can run side by side
 
 `wakey monitor` takes `--rules rules.json`; the rules file is uploaded to
 `<wakey dir>/state/rules/<project>.json` before the monitor starts. Every rule has
-`enabled` (default off except `queue_empty` and `stall`), `once per episode` with re-arm, and a
+`enabled` (default off except `container_exited`; legacy `queue_empty`/`stall` stay on when there is
+no `rules` key), `once per episode` with re-arm, and a
 per-rule wake cap (`cap_per_rule_per_hour`, default 3). Legacy `--empty-min/--stall-min` flags
 keep working when the rules file has no `rules` key.
 
@@ -24,6 +25,7 @@ keep working when the rules file has no `rules` key.
 | disk_low | `path` "/", `min_free_gb` 50 | off | `df` free space below the threshold |
 | oom_killed | — | off | `docker inspect` shows OOMKilled on a matching container |
 | restarting | — | off | `docker inspect` shows Restarting on a matching container |
+| container_exited | — | on | a matching container stopped running: exit code + last 20 log lines; "exit code unknown (container removed)" when `--rm` made it vanish |
 | results_ready | `globs` | off | a glob under the listed paths matches (read-only `stat`) |
 
 Read-only inputs only: `docker ps` names are read first and used as the filter, `docker inspect`

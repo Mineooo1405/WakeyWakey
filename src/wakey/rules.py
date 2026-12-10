@@ -27,6 +27,7 @@ Schema::
         "disk_low": {"enabled": true, "path": "/data", "min_free_gb": 50},
         "oom_killed": {"enabled": true},
         "restarting": {"enabled": true},
+        "container_exited": {"enabled": true},
         "results_ready": {"enabled": true, "globs": ["/path/results/*.json"]}
       }
     }
@@ -54,6 +55,7 @@ RULE_DEFAULTS: dict[str, dict[str, Any]] = {
     "disk_low": {"enabled": False, "path": "/", "min_free_gb": 50.0},
     "oom_killed": {"enabled": False},
     "restarting": {"enabled": False},
+    "container_exited": {"enabled": True},
     "results_ready": {"enabled": False, "globs": []},
 }
 
@@ -75,8 +77,10 @@ def normalize_rules(config: dict[str, Any]) -> dict[str, Any]:
     """Fill in defaults, validate types, and return a complete rules config.
 
     ``config`` with a ``rules`` map is a rules file; without it the two legacy
-    top-level values (``empty_min``/``stall_min``) enable queue_empty and stall
-    and every other rule stays off.
+    top-level values (``empty_min``/``stall_min``) enable queue_empty and stall.
+    ``container_exited`` is the one rule that is on by default in both spellings
+    (an exit is easy to miss otherwise); a rules file can switch it off with
+    ``{"enabled": false}``.
     """
     if not isinstance(config, dict):
         raise RulesError("rules config must be a JSON object")
@@ -91,7 +95,10 @@ def normalize_rules(config: dict[str, Any]) -> dict[str, Any]:
         default = dict(RULE_DEFAULTS[name])
         entry = given.get(name)
         if entry is None:
-            if legacy and name in ("queue_empty", "stall"):
+            if name == "container_exited":
+                # default on in both spellings: a project rarely wants to miss an exit
+                entry = {"enabled": True}
+            elif legacy and name in ("queue_empty", "stall"):
                 entry = {"enabled": True}
             else:
                 entry = {"enabled": False}

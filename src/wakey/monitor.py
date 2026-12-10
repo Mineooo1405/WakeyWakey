@@ -91,8 +91,9 @@ def select_containers(names: list[str], name_regex: str, exclude: list[str]) -> 
             if pattern.search(name) and not any(item and item in name for item in exclude)]
 
 
-_INSPECT_FORMAT = ("{{.LogPath}}|{{json .State.Running}}|{{json .State.OOMKilled}}|"
-                   "{{json .State.Restarting}}|{{.State.StartedAt}}|"
+_INSPECT_FORMAT = ("{{.LogPath}}|{{json .State.Running}}|{{json .State.Status}}|"
+                   "{{json .State.OOMKilled}}|{{json .State.Restarting}}|"
+                   "{{.State.StartedAt}}|{{json .State.ExitCode}}|{{.State.FinishedAt}}|"
                    "{{json .HostConfig.DeviceRequests}}|{{json .Config.Env}}")
 
 
@@ -101,17 +102,31 @@ def inspect_container(runner: Runner, name: str) -> dict[str, Any]:
     proc = runner.run(["docker", "inspect", "-f", _INSPECT_FORMAT, name])
     if proc.returncode != 0:
         raise MonitorError(f"docker inspect {name} failed: {_text(proc).strip()[-300:]}")
-    parts = _text(proc).strip().split("|", 6)
-    if len(parts) != 7:
+    parts = _text(proc).strip().split("|", 9)
+    if len(parts) != 10:
         raise MonitorError(f"unexpected docker inspect output for {name}: {_text(proc)[:200]!r}")
-    log_path, running_raw, oom_raw, restart_raw, started_raw, requests_raw, env_raw = parts
+    (log_path, running_raw, status_raw, oom_raw, restart_raw, started_raw,
+     exit_raw, finished_raw, requests_raw, env_raw) = parts
     return {"log_path": log_path.strip(),
             "running": _json_bool(running_raw),
+            "status": status_raw.strip().strip('"'),
             "oom_killed": _json_bool(oom_raw),
             "restarting": _json_bool(restart_raw),
             "started_at": started_raw.strip(),
+            "exit_code": _json_int(exit_raw),
+            "finished_at": finished_raw.strip(),
             "device_requests": _json_list(requests_raw),
             "env": _json_list(env_raw)}
+
+
+def _json_int(raw: str) -> int | None:
+    try:
+        return int(json.loads(raw))
+    except (TypeError, ValueError):
+        try:
+            return int(raw.strip())
+        except (TypeError, ValueError):
+            return None
 
 
 def _json_bool(raw: str) -> bool:
@@ -237,7 +252,7 @@ class MonitorState:
         "empty_since", "armed_empty", "stall_armed", "silent_armed", "watcher_armed",
         "disk_armed", "results_armed", "eta_armed", "eta_started", "early_armed",
         "oom_armed", "restart_armed", "log_ts", "log_size", "unknown_gpus",
-        "containers", "rule_wakes",
+        "containers", "running", "rule_wakes",
     )
 
     def __init__(self) -> None:
@@ -257,6 +272,7 @@ class MonitorState:
         self.log_size: dict[str, int] = {}
         self.unknown_gpus: list[str] = []
         self.containers: list[str] = []
+        self.running: list[str] = []
         self.rule_wakes: dict[str, list[float]] = {}
 
     def as_dict(self, now: float) -> dict[str, Any]:
@@ -292,6 +308,8 @@ class MonitorState:
                 self.unknown_gpus = [str(v) for v in (value or [])]
             elif name == "containers":
                 self.containers = [str(v) for v in (value or [])]
+            elif name == "running":
+                self.running = [str(v) for v in (value or [])]
             elif name == "rule_wakes":
                 self.rule_wakes = {str(k): [float(t) for t in (v or [])]
                                    for k, v in (value or {}).items()}
@@ -396,13 +414,17 @@ class Monitor:
     # -- one poll ----------------------------------------------------------
 
     def tick(self) -> list[dict[str, Any]]:
-        if guard.stop_requested():
-            raise MonitorStopped(guard.STOP_FILE)
+        scoped_stop = self.directory / "STOP"
+        if guard.stop_requested() or scoped_stop.exists():
+            raise MonitorStopped(str(scoped_stop) if scoped_stop.exists()
+                                 else guard.STOP_FILE)
         now = self.clock()
         names = container_names(self.runner)
         matching = select_containers(names, self.config.get("name_regex", ""),
                                      list(self.config.get("exclude") or []))
         self.state.containers = matching
+        emitted: list[dict[str, Any]] = []
+        emitted.extend(self._check_container_exited(now, matching))
         infos: dict[str, dict[str, Any]] = {}
         for name in matching:
             try:
@@ -416,7 +438,6 @@ class Monitor:
         activity = {name: self._activity(name, info, now) for name, info in infos.items()}
         util = gpu_utilization(self.runner) if infos else {}
 
-        emitted: list[dict[str, Any]] = []
         for rule in ("queue_empty", "stall", "log_silent", "eta_exceeded", "oom_killed",
                      "restarting", "early_error"):
             check = getattr(self, f"_check_{rule}")
@@ -764,6 +785,50 @@ class Monitor:
                       "matched": matches[:TAIL_LINES],
                       "count": len(matches)})
         return [event] if event else []
+
+    def _check_container_exited(self, now: float,
+                                matching: list[str]) -> list[dict[str, Any]]:
+        """A matching container that stopped running since the last tick.
+
+        The exit is reported once, with ``docker inspect`` evidence when the
+        container still exists, and with ``exit code unknown (container removed)``
+        when it is gone (``--rm``).  A restarted container with the same name
+        counts as a new run, so its later exit is a new event.
+        """
+        previous = list(self.state.running)
+        self.state.running = list(matching)
+        if self._rule("container_exited") is None:
+            return []
+        emitted: list[dict[str, Any]] = []
+        for name in previous:
+            if name in matching:
+                continue
+            try:
+                info = inspect_container(self.runner, name)
+            except MonitorError:
+                event = self._emit_rule(
+                    "container_exited", now,
+                    evidence={"container": name, "exit_code": None,
+                              "status": "removed",
+                              "note": "exit code unknown (container removed)"})
+                if event:
+                    emitted.append(event)
+                continue
+            if info.get("running"):
+                # inspect raced docker ps: it is still up, keep tracking it
+                self.state.running.append(name)
+                continue
+            event = self._emit_rule(
+                "container_exited", now,
+                evidence={"container": name,
+                          "exit_code": info.get("exit_code"),
+                          "status": info.get("status") or "exited",
+                          "started_at": info.get("started_at"),
+                          "finished_at": info.get("finished_at")},
+                log_tail=self._tail(name))
+            if event:
+                emitted.append(event)
+        return emitted
 
     # -- loop --------------------------------------------------------------
 
