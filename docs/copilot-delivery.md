@@ -7,7 +7,7 @@ ignores events whose `target` is not a dsh session, so both can run side by side
 
 ## Monitor rules
 
-`wakey monitor` takes `--rules rules.json`; the the rules file is uploaded to
+`wakey monitor` takes `--rules rules.json`; the rules file is uploaded to
 `<wakey dir>/state/rules/<project>.json` before the monitor starts. Every rule has
 `enabled` (default off except `queue_empty` and `stall`), `once per episode` with re-arm, and a
 per-rule wake cap (`cap_per_rule_per_hour`, default 3). Legacy `--empty-min/--stall-min` flags
