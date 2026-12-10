@@ -133,19 +133,47 @@ def test_wait_for_event_returns_lost(wakey_home) -> None:
 
 
 @pytest.mark.skipif(not util.IS_WINDOWS, reason="Windows creation flags only")
-def test_spawn_detached_is_console_detached(monkeypatch) -> None:
-    seen: list[int] = []
+def test_spawn_detached_uses_a_hidden_console(monkeypatch) -> None:
+    seen: list[dict] = []
 
     class FakeProc:
         pid = 777
 
     def fake_popen(argv, **kwargs):
-        seen.append(int(kwargs.get("creationflags") or 0))
+        seen.append(kwargs)
         return FakeProc()
 
     monkeypatch.setattr(util.subprocess, "Popen", fake_popen)
     assert util.spawn_detached(["x"]) == 777
-    assert seen[0] & (util.DETACHED_PROCESS | util.CREATE_NEW_PROCESS_GROUP)
+    flags = int(seen[0].get("creationflags") or 0)
+    assert flags & util.CREATE_NO_WINDOW
+    assert flags & util.CREATE_NEW_PROCESS_GROUP
+    # DETACHED_PROCESS makes the uv trampoline console-less, and the real
+    # interpreter then allocates a new visible console.
+    assert not flags & 0x00000008
+    assert seen[0]["stdin"] is util.subprocess.DEVNULL
+    assert seen[0]["stdout"] is util.subprocess.DEVNULL
+    assert seen[0]["stderr"] is util.subprocess.DEVNULL
+
+
+@pytest.mark.skipif(not util.IS_WINDOWS, reason="Windows creation flags only")
+def test_spawn_detached_log_file_still_uses_a_hidden_console(monkeypatch, tmp_path) -> None:
+    seen: list[dict] = []
+
+    class FakeProc:
+        pid = 778
+
+    def fake_popen(argv, **kwargs):
+        seen.append(kwargs)
+        return FakeProc()
+
+    monkeypatch.setattr(util.subprocess, "Popen", fake_popen)
+    log = tmp_path / "out.log"
+    assert util.spawn_detached(["x"], out_path=log) == 778
+    assert int(seen[0]["creationflags"]) & util.CREATE_NO_WINDOW
+    assert not int(seen[0]["creationflags"]) & 0x00000008
+    assert seen[0]["stdout"] is seen[0]["stderr"]
+    assert seen[0]["stdout"] is not util.subprocess.DEVNULL
 
 
 def test_lost_wake_falls_back_to_the_spec_session(wakey_home) -> None:

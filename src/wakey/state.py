@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import time
 from pathlib import Path
@@ -55,6 +56,16 @@ def stream_path() -> Path:
 
 def stream_lock_path() -> Path:
     return home() / ".events-stream.lock"
+
+
+def streams_dir() -> Path:
+    """Server-side stream leases: at most one live stream per laptop."""
+    return home() / "streams"
+
+
+def lease_path(client_host: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", (client_host or "").strip()) or "unknown"
+    return streams_dir() / f"{safe}.lease"
 
 
 def stream_seq_path() -> Path:

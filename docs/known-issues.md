@@ -55,3 +55,24 @@ no cap). Fixed by carrying `loop_key` on every event (`--name`, else a hash of t
 command + cwd) and counting the cap per `loop_key`, plus a per-session backstop
 (`sessionCapPerHour`, default 20). A repeated identical failure also adds
 `same failure as the previous N run(s)` to the digest.
+
+## Known issue: plugin lock files accumulate in the wakey home (`wakey-plugin.lock.*`)
+
+Since deletion is Recycle-Bin-only (AGENTS.md), `plugin/wakey-bridge.js` never removes the
+delivery lock. `acquireLockFile()` renames an existing `wakey-plugin.lock` aside when it looks
+stale (holder dead, unparsable, or older than 60 s), and `releaseLockFile()` renames it aside on
+every clean release:
+
+- `wakey-plugin.lock.stale` - a lock judged stale (Windows falls back to
+  `wakey-plugin.lock.stale-<pid>-<ms>` when the plain name already exists)
+- `wakey-plugin.lock.released` / `.released-<pid>-<ms>` - normal release
+
+So each Host start/quit leaves one or two small JSON side files next to the lock in the wakey
+home (default `D:\WakeyWakey\.wakey\`, or the plugin's configured `home`). They are harmless:
+`acquireLockFile()` only ever opens the exact `wakey-plugin.lock` name, `wakey doctor` ignores
+them, and a rename collision just adds a unique suffix. Growth is roughly two ~60-byte files per
+plugin load; an installation that restarts many times a day will collect them.
+
+No fix yet (2026-12-09, user decision: note it, do not build a cleaner): a future `wakey gc-locks`
+command should send names older than N days to the Recycle Bin via `tools\recycle.ps1`, never
+delete them itself.

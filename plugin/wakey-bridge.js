@@ -64,23 +64,32 @@ export function acquireLockFile(directory, { staleMs = 60_000, now = Date.now } 
         || now() - holder.ts > staleMs
         || !processAlive(holder.pid)
       if (!stale) return null
-      try {
-        fs.unlinkSync(file)
-      } catch {
-        return null
-      }
+      if (!moveAside(file, 'stale')) return null
     }
   }
   return null
 }
 
+/** Move *file* aside without deleting it (AGENTS.md); Windows refuses to
+ * overwrite on rename, so fall back to a unique side name. */
+function moveAside(file, suffix) {
+  try {
+    fs.renameSync(file, `${file}.${suffix}`)
+    return true
+  } catch {
+    try {
+      fs.renameSync(file, `${file}.${suffix}-${process.pid}-${Date.now()}`)
+      return true
+    } catch {
+      return false
+    }
+  }
+}
+
 export function releaseLockFile(file) {
   if (!file) return
-  try {
-    fs.unlinkSync(file)
-  } catch {
-    // already gone
-  }
+  // Move, do not delete (AGENTS.md); a stale .released name is harmless.
+  moveAside(file, 'released')
 }
 
 export function buildUserMessage({ text, session }) {
@@ -123,6 +132,8 @@ export class WakeyBridge {
     this.pollTimer = null
     this.pumping = false
     this.closed = false
+    this.remoteInbox = []
+    this.onDelivered = null
   }
 
   setMessageFactory(factory) {
@@ -198,6 +209,7 @@ export class WakeyBridge {
       }
       this.loadState()
       this._readNewEvents()
+      this._drainInbox()
       this.saveState()
     } catch (err) {
       this.log(`wakey-dsh: poll failed: ${err.message}`)
@@ -253,6 +265,55 @@ export class WakeyBridge {
       this.lastEventAt = this.lastEventAt || new Map()
       this.lastEventAt.set(session, this.now())
     }
+  }
+
+  // -- remote ingest -------------------------------------------------------
+
+  /**
+   * Queue an event that arrived from a remote ssh stream. It is merged into
+   * state.pending by the next pump(), under the same state lock as local
+   * events, so a remote event never needs its own locking path.
+   */
+  ingest(event) {
+    if (!event || typeof event !== 'object') return false
+    this.remoteInbox.push(event)
+    return true
+  }
+
+  _drainInbox() {
+    if (this.remoteInbox.length === 0) return
+    const inbox = this.remoteInbox
+    this.remoteInbox = []
+    const consumed = []
+    for (const raw of inbox) {
+      const event = { ...raw }
+      const remote = typeof event.remote === 'string' ? event.remote : ''
+      const session = typeof event.session === 'string' ? event.session : ''
+      // dedupe key per remote stream: the remote namespace plus its seq
+      if (remote) {
+        event.id = event.id || `r:${remote}:${event.seq ?? '?'}`
+      } else if (!event.id) {
+        event.id = `${event.job || 'job'}:${event.type || 'event'}:${event.ts || this.now()}`
+      }
+      if (!session) {
+        this.state.orphans += 1
+        if (remote) consumed.push(event) // nothing to route to: let the cursor move
+        continue
+      }
+      if (this.state.delivered.includes(event.id)) {
+        if (remote) consumed.push(event)
+        continue
+      }
+      const queue = this.state.pending[session] || []
+      if (queue.some((item) => item.id === event.id)) {
+        continue // same event is already pending; it will be acked once, don't double-count
+      }
+      queue.push(event)
+      this.state.pending[session] = queue
+      this.lastEventAt = this.lastEventAt || new Map()
+      this.lastEventAt.set(session, this.now())
+    }
+    if (this.onDelivered && consumed.length) this.onDelivered(consumed)
   }
 
   // -- delivery ------------------------------------------------------------
@@ -433,6 +494,7 @@ export class WakeyBridge {
       this.state.sessionWakes[session] = sessionWakes
     }
     this.retry.delete(session)
+    if (this.onDelivered && batch.length) this.onDelivered(batch)
   }
 
   _log(message) {

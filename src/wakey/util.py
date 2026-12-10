@@ -10,6 +10,7 @@ import os
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -17,7 +18,18 @@ from typing import Any
 
 IS_WINDOWS = os.name == "nt"
 
-DETACHED_PROCESS = 0x00000008
+# Paths already locked by the current thread.  The OS lock is per file handle,
+# so re-entering the same lock from the same thread (reap() -> finalize())
+# would deadlock against itself.  Tracking it per thread keeps the OS lock for
+# cross-thread and cross-process exclusion while making nested use a no-op.
+_LOCAL = threading.local()
+
+DETACHED_PROCESS = 0x00000008  # NOT used for spawns: see CREATE_NO_WINDOW
+# Hide the console window for detached spawns.  DETACHED_PROCESS alone is wrong
+# here: the uv python.exe trampoline is console-less, so the real interpreter it
+# launches allocates a new *visible* console.  A hidden console created at spawn
+# time is inherited all the way down.
+CREATE_NO_WINDOW = 0x08000000
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_TERMINATE = 0x0001
@@ -35,29 +47,22 @@ def write_json(path: Path, obj: Any) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(obj, fh, indent=2, ensure_ascii=False)
-            fh.flush()
-            os.fsync(fh.fileno())
-        # On Windows os.replace fails with WinError 5 while another process has
-        # the destination open (plain readers do not share delete), so retry
-        # briefly instead of losing the write.
-        deadline = time.monotonic() + 2.0
-        while True:
-            try:
-                os.replace(tmp, path)
-                break
-            except PermissionError:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.02)
-    except BaseException:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, indent=2, ensure_ascii=False)
+        fh.flush()
+        os.fsync(fh.fileno())
+    # On Windows os.replace fails with WinError 5 while another process has
+    # the destination open (plain readers do not share delete), so retry
+    # briefly instead of losing the write.
+    deadline = time.monotonic() + 2.0
+    while True:
         try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+            os.replace(tmp, path)
+            break
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
 
 
 def read_json(path: Path, default: Any = None) -> Any:
@@ -73,10 +78,25 @@ class FileLock:
 
     def __init__(self, path: Path, timeout: float = 10.0):
         self.path = Path(path)
+        self._key = self.path.resolve()
         self.timeout = timeout
         self._fh = None
+        self._nested = False
+
+    @staticmethod
+    def _held() -> set[Path]:
+        held = getattr(_LOCAL, "paths", None)
+        if held is None:
+            held = set()
+            _LOCAL.paths = held
+        return held
 
     def __enter__(self) -> "FileLock":
+        held = self._held()
+        if self._key in held:
+            # Same thread already owns this lock (reap() -> finalize()).
+            self._nested = True
+            return self
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._fh = open(self.path, "a+b")
         deadline = time.monotonic() + self.timeout
@@ -91,6 +111,7 @@ class FileLock:
                     import fcntl
 
                     fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.add(self._key)
                 return self
             except OSError:
                 if time.monotonic() > deadline:
@@ -100,32 +121,36 @@ class FileLock:
                 time.sleep(0.02)
 
     def __exit__(self, *exc: object) -> None:
-        if self._fh is None:
+        if self._nested:
+            self._nested = False
             return
-        try:
-            if IS_WINDOWS:
-                import msvcrt
+        if self._fh is not None:
+            try:
+                if IS_WINDOWS:
+                    import msvcrt
 
-                self._fh.seek(0)
-                msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
+                    self._fh.seek(0)
+                    msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
 
-                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
-        finally:
-            self._fh.close()
-            self._fh = None
+                    fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                self._fh.close()
+                self._fh = None
+        self._held().discard(self._key)
 
 
 def spawn_detached(argv: list[str], cwd: str | None = None, env: dict | None = None,
                    out_path: Path | None = None) -> int:
     """Start a detached process and return its pid.
 
-    On Windows the process is detached from the console, but it does **not**
-    survive the Host quitting: the app cleans up every process spawned from
-    its shell tool (measured 2026-12-09: python, a renamed python copy and a
-    cmd loop all died on tray-Quit). That is why the supervisor heartbeats and
-    the reaper publishes a ``lost`` wake after the app restarts.
+    On Windows the process gets a hidden console (``CREATE_NO_WINDOW``) so no
+    black window flashes for supervisors, workers or the commands they spawn.
+    It does **not** survive the Host quitting: the app cleans up every process
+    spawned from its shell tool (measured 2026-12-09: python, a renamed python
+    copy and a cmd loop all died on tray-Quit). That is why the supervisor
+    heartbeats and the reaper publishes a ``lost`` wake after the app restarts.
     """
     kwargs: dict[str, Any] = dict(cwd=cwd, env=env, stdin=subprocess.DEVNULL, close_fds=True)
     out = None
@@ -142,7 +167,7 @@ def spawn_detached(argv: list[str], cwd: str | None = None, env: dict | None = N
         if not IS_WINDOWS:
             kwargs["start_new_session"] = True
             return subprocess.Popen(argv, **kwargs).pid
-        flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
         return subprocess.Popen(argv, creationflags=flags, **kwargs).pid
     finally:
         if out is not None:
@@ -179,7 +204,41 @@ def pid_state(pid: int) -> tuple[bool, int | None]:
         return False, None
     except PermissionError:
         return True, None
+    try:  # a zombie has a pid entry but can never make progress again
+        tail = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8", errors="replace")
+        if tail.rsplit(")", 1)[1].split()[0] == "Z":
+            return False, None
+    except (OSError, IndexError):
+        pass
     return True, None
+
+
+def proc_start(pid: int) -> int | None:
+    """Kernel start time (jiffies) of a pid on Linux, None elsewhere/unknown.
+
+    Stored next to a pid at spawn so the reaper can tell the job's process from
+    a recycled pid that merely reused the number.
+    """
+    if IS_WINDOWS or pid <= 0:
+        return None
+    try:
+        stat = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8", errors="replace")
+        fields = stat.rsplit(")", 1)[1].split()
+        return int(fields[19])  # field 22 of /proc/pid/stat, after state/ppid/...
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def pid_alive(pid: int | None, start: int | None = None) -> bool:
+    """Alive now, and (when recorded) the same process that was spawned."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if not pid_state(pid)[0]:
+        return False
+    if start is not None:
+        actual = proc_start(pid)
+        return actual is None or actual == int(start)
+    return True
 
 
 def pid_exit_code(pid: int) -> int | None:

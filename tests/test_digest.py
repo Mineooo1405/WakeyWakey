@@ -78,3 +78,19 @@ def test_running_job_has_duration(wakey_home) -> None:
     digest = build_digest(directory, with_gpu=False)
     assert digest["status"] == "running"
     assert digest["duration_s"] >= 2.5
+
+
+def test_gpu_line_only_for_gpu_signals(wakey_home, monkeypatch) -> None:
+    monkeypatch.setattr("wakey.digest.gpu_snapshot", lambda: ["gpu0 fake 1/2 MiB util=3%"])
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    directory = state.make_job_dir()
+    _seed(directory, ["x"])  # label oom
+    assert build_digest(directory)["gpu"] == ["gpu0 fake 1/2 MiB util=3%"]
+    meta = state.load_meta(directory)
+    meta["label"] = "unknown_failure"
+    state.save_meta(directory, meta)
+    assert build_digest(directory)["gpu"] == []
+    spec = state.load_spec(directory)
+    spec["env"] = {"CUDA_VISIBLE_DEVICES": "0"}
+    state.save_spec(directory, spec)
+    assert build_digest(directory)["gpu"] == ["gpu0 fake 1/2 MiB util=3%"]

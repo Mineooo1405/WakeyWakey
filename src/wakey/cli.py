@@ -6,8 +6,9 @@ import sys
 import time
 from pathlib import Path
 
-from wakey import __version__, digest as digest_mod, mcp_server, reap, state, supervisor
-from wakey.util import pid_state, terminate_pid
+from wakey import (__version__, digest as digest_mod, guard, installer, mcp_server, reap,
+                   state, stream as stream_mod, supervisor)
+from wakey.util import pid_state
 
 
 def _split_dash(argv: list[str]) -> tuple[list[str], list[str]]:
@@ -23,32 +24,89 @@ def cmd_run(argv: list[str]) -> int:
     parser.add_argument("--name", default="")
     parser.add_argument("--stall-min", type=float, default=10.0)
     parser.add_argument("--timeout", type=float, default=0.0, help="seconds; 0 disables")
+    parser.add_argument("--test", action="store_true",
+                        help="mark as a test job (server-side concurrency cap)")
+    parser.add_argument("--session", default=None,
+                        help="harness session id (default: $DSH_SESSION_ID)")
+    parser.add_argument("--cwd", default=None)
+    parser.add_argument("--cmd-file", default=None,
+                        help="file with the server command (JSON list or one argv per line)")
     args = parser.parse_args(options)
+    if args.cmd_file:
+        if command:
+            parser.error("use either --cmd-file or a command after --, not both")
+        from wakey import remote as remote_mod
+
+        try:
+            command = remote_mod.read_cmd_file(args.cmd_file)
+        except (OSError, remote_mod.RemoteError) as err:
+            parser.error(str(err))
     if not command:
         parser.error("missing command after --")
     reap.reap_all()
     info = supervisor.start_job(command, name=args.name, stall_min=args.stall_min,
-                                timeout_s=args.timeout)
-    print(f"started {info['job_id']}" + (f" ({args.name})" if args.name else ""))
+                                timeout_s=args.timeout, session=args.session, cwd=args.cwd,
+                                test=args.test)
+    print(f"job: {info['job_id']}")
+    if args.name:
+        print(f"  name: {args.name}")
     print(f"  log: {info['log']}")
-    print(f"  supervisor pid: {info['supervisor_pid']}")
     print("  events: wakey mcp -> wait_for_event")
     return 0
 
 
 def cmd_watch(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="wakey watch")
-    parser.add_argument("--pid", type=int, required=True)
-    parser.add_argument("--log", required=True)
+    parser.add_argument("--pid", type=int, default=None)
+    parser.add_argument("--log", default=None)
+    parser.add_argument("--container", default=None)
     parser.add_argument("--name", default="")
     parser.add_argument("--stall-min", type=float, default=10.0)
     parser.add_argument("--timeout", type=float, default=0.0)
+    parser.add_argument("--session", default=None)
+    parser.add_argument("--cmd-file", default=None,
+                        help="file with watch argv (JSON list or one argv per line)")
     args = parser.parse_args(argv)
+    if args.cmd_file:
+        from wakey import remote as remote_mod
+
+        try:
+            extra = remote_mod.read_cmd_file(args.cmd_file)
+        except (OSError, remote_mod.RemoteError) as err:
+            parser.error(str(err))
+        # The file is the complete server-side argv; parse it as such.
+        return cmd_watch(extra)
+    if args.container:
+        directory = supervisor.make_container_job(args.container, name=args.name,
+                                                  stall_min=args.stall_min,
+                                                  timeout_s=args.timeout,
+                                                  session=args.session)
+        code = supervisor.supervise_container(directory)
+        print(digest_mod.render_digest(digest_mod.build_digest(directory)))
+        return code
+    if args.pid is None or not args.log:
+        parser.error("watch needs --pid and --log, or --container NAME")
     directory = supervisor.start_watch(args.pid, args.log, name=args.name,
-                                       stall_min=args.stall_min, timeout_s=args.timeout)
+                                       stall_min=args.stall_min, timeout_s=args.timeout,
+                                       session=args.session)
     code = supervisor.supervise(directory)
     print(digest_mod.render_digest(digest_mod.build_digest(directory)))
     return code
+
+
+def cmd_stream(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="wakey stream")
+    parser.add_argument("--after", type=int, default=0)
+    parser.add_argument("--once", action="store_true")
+    parser.add_argument("--poll", type=float, default=1.0)
+    parser.add_argument("--keepalive", type=float, default=15.0)
+    parser.add_argument("--path", default=None)
+    parser.add_argument("--client-host", default="",
+                        help="laptop hostname for the audit line")
+    args = parser.parse_args(argv)
+    return 0 if stream_mod.follow(args.after, once=args.once, poll=args.poll,
+                                  keepalive=args.keepalive, path=args.path,
+                                  client_host=args.client_host) >= 0 else 1
 
 
 def cmd_mcp(argv: list[str]) -> int:
@@ -70,11 +128,8 @@ def cmd_digest(argv: list[str]) -> int:
     parser.add_argument("job_id")
     args = parser.parse_args(argv)
     directory = Path(args.job_id)
-    if not directory.is_absolute():
-        from wakey import state
-
-        if directory.name == args.job_id and not directory.is_dir():
-            directory = state.job_dir(args.job_id)
+    if not directory.is_absolute() and not directory.is_dir():
+        directory = state.job_dir(args.job_id)
     if not directory.is_dir():
         print(f"unknown job: {args.job_id}", file=sys.stderr)
         return 2
@@ -97,7 +152,11 @@ def cmd_reap(argv: list[str]) -> int:
         print("no stale jobs")
         return 0
     for meta in reaped:
-        print(f"lost {meta.get('id')} (no result from supervisor)")
+        status = meta.get("status")
+        if status == "lost":
+            print(f"lost {meta.get('id')} (no result from supervisor)")
+        else:
+            print(f"finished {meta.get('id')} ({status}, result recovered from the container)")
     return 0
 
 
@@ -111,19 +170,24 @@ def cmd_kill(argv: list[str]) -> int:
         return 2
     meta = state.load_meta(directory)
     status = str(meta.get("status") or "")
-    pid = meta.get("pid")
     if status not in ("starting", "running", "stalled"):
         print(f"job {args.job_id} is already {status or 'unknown'}; nothing to kill")
         return 0
+    if meta.get("container"):
+        from wakey import docker
+
+        stopped = docker.stop(str(meta["container"]))
+        print(f"{'stopped' if stopped else 'could not stop'} container {meta['container']}")
+        return 0 if stopped else 1
+    pid = meta.get("pid")
     if not pid:
         print("job has no worker pid yet; try again in a moment", file=sys.stderr)
         return 1
-    terminate_pid(int(pid))
+    guard.signal_pid(int(pid), meta)
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline and pid_state(int(pid))[0]:
         time.sleep(0.1)
-    alive = pid_state(int(pid))[0]
-    if alive:
+    if pid_state(int(pid))[0]:
         print(f"worker pid {pid} of {args.job_id} is still alive", file=sys.stderr)
         return 1
     print(f"killed worker pid {pid} of {args.job_id}")
@@ -131,15 +195,186 @@ def cmd_kill(argv: list[str]) -> int:
     return 0
 
 
+def _profile_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--profile", default=None,
+                        help="dsh profile directory (default: $DSH_PROFILE_DIR or the desktop profile)")
+
+
+def _profile_path(raw: str | None) -> Path:
+    return Path(raw) if raw else installer.default_profile()
+
+
+def cmd_install(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="wakey install")
+    _profile_arg(parser)
+    parser.add_argument("--dry-run", action="store_true",
+                        help="print the diff; touch nothing")
+    parser.add_argument("--remote", metavar="HOST", default=None,
+                        help="ssh alias or user@host[:port]: install wakey on that server")
+    args = parser.parse_args(argv)
+    if args.remote:
+        if args.profile:
+            parser.error("--profile does not apply to --remote (the remote is the target)")
+        from wakey import remote_install  # lazy: the core never imports the transport
+        return remote_install.install(args.remote, dry_run=args.dry_run)
+    return installer.install(_profile_path(args.profile), dry_run=args.dry_run)
+
+
+def cmd_uninstall(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="wakey uninstall")
+    _profile_arg(parser)
+    parser.add_argument("--dry-run", action="store_true",
+                        help="print the diff; touch nothing")
+    parser.add_argument("--remote", metavar="HOST", default=None,
+                        help="ssh alias or user@host[:port]: remove that server's install")
+    args = parser.parse_args(argv)
+    if args.remote:
+        if args.profile:
+            parser.error("--profile does not apply to --remote (the remote is the target)")
+        from wakey import remote_install  # lazy
+        return remote_install.uninstall(args.remote, dry_run=args.dry_run)
+    return installer.uninstall(_profile_path(args.profile), dry_run=args.dry_run)
+
+
+def cmd_doctor(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="wakey doctor")
+    _profile_arg(parser)
+    args = parser.parse_args(argv)
+    code = installer.doctor(_profile_path(args.profile))
+    from wakey import remote_install  # lazy
+    failures = remote_install.doctor_remotes()
+    return code or (1 if failures else 0)
+
+
+def cmd_docker(argv: list[str]) -> int:
+    """Guarded docker helpers for test containers (server side): run and rm."""
+    from wakey import docker  # lazy: only the server runs containers
+
+    options, command = _split_dash(argv)
+    if not options:
+        raise SystemExit("usage: wakey docker run|rm ...")
+    action, rest = options[0], options[1:]
+    if action == "run":
+        parser = argparse.ArgumentParser(prog="wakey docker run")
+        parser.add_argument("--image", required=True)
+        parser.add_argument("--name", required=True)
+        parser.add_argument("--mount", action="append", default=[], metavar="HOST:TARGET")
+        args = parser.parse_args(rest)
+        if not command:
+            parser.error("missing command after --")
+        mounts = []
+        for raw in args.mount:
+            host, sep, target = raw.partition(":")
+            if not sep or not host or not target:
+                parser.error(f"--mount wants HOST:TARGET, got {raw!r}")
+            mounts.append((host, target))
+        print(docker.launch(args.image, command, name=args.name, mounts=mounts))
+        return 0
+    if action == "rm":
+        parser = argparse.ArgumentParser(prog="wakey docker rm")
+        parser.add_argument("--name", required=True)
+        args = parser.parse_args(rest)
+        removed = docker.remove(args.name)
+        print(f"{'removed' if removed else 'could not remove'} container {args.name}")
+        return 0 if removed else 1
+    raise SystemExit(f"unknown docker action: {action}")
+
+
+def cmd_remote(argv: list[str]) -> int:
+    from wakey import remote as remote_mod  # lazy: the core never imports the transport
+
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print("usage: wakey remote run|watch|stream|list <name> [options]")
+        return 0
+    action, rest = argv[0], argv[1:]
+    if action in ("list", "ls"):
+        remotes = remote_mod.load_remotes()
+        if not remotes:
+            print("no remotes in remotes.json")
+            return 0
+        for name, item in remotes.items():
+            print(f"{name}: ssh {item.get('ssh')} dir {item.get('dir')} "
+                  f"home {item.get('home')} pyz {item.get('pyz')}")
+        return 0
+    if action == "run":
+        options, command = _split_dash(rest)
+        parser = argparse.ArgumentParser(prog="wakey remote run")
+        parser.add_argument("remote")
+        parser.add_argument("--name", default="")
+        parser.add_argument("--cwd", default=None)
+        parser.add_argument("--test", action="store_true",
+                            help="mark the remote job as a test job (concurrency cap)")
+        parser.add_argument("--cmd-file", default=None,
+                            help="file with the server command (JSON list or one argv per line)")
+        args = parser.parse_args(options)
+        if args.cmd_file:
+            if command:
+                parser.error("use either --cmd-file or a command after --, not both")
+            try:
+                command = remote_mod.read_cmd_file(args.cmd_file)
+            except (OSError, remote_mod.RemoteError) as err:
+                parser.error(str(err))
+        if not command:
+            parser.error("missing command after --")
+        info = remote_mod.run_command(args.remote, command, job_name=args.name,
+                                      cwd=args.cwd, test=args.test)
+        print(f"job: {info['job_id']}")
+        print(f"  remote: {info['remote']}")
+        return 0
+    if action == "watch":
+        parser = argparse.ArgumentParser(prog="wakey remote watch")
+        parser.add_argument("remote")
+        parser.add_argument("--container", default=None)
+        parser.add_argument("--name", default="")
+        parser.add_argument("--cmd-file", default=None,
+                            help="file with the watch argv (JSON list or one argv per line)")
+        args = parser.parse_args(rest)
+        if args.cmd_file:
+            try:
+                server_args = remote_mod.read_cmd_file(args.cmd_file)
+            except (OSError, remote_mod.RemoteError) as err:
+                parser.error(str(err))
+        elif args.container:
+            server_args = remote_mod.watch_server_args(args.container, args.name)
+        else:
+            parser.error("watch needs --container or --cmd-file")
+        info = remote_mod.watch_command(args.remote, server_args)
+        print(info["stdout"].rstrip())
+        return 0 if info["job_id"] else 1
+    if action == "stream":
+        parser = argparse.ArgumentParser(prog="wakey remote stream")
+        parser.add_argument("remote")
+        parser.add_argument("--after", type=int, default=0)
+        parser.add_argument("--keepalive", type=float, default=15.0)
+        args = parser.parse_args(rest)
+        return remote_mod.stream_foreground(args.remote, args.after, args.keepalive)
+    print(f"unknown remote action: {action}", file=sys.stderr)
+    return 2
+
+
 HELP = """usage: wakey <command> [options]
 
-  run   [--name N] [--stall-min M] [--timeout S] -- CMD   detached supervisor
+  run   [--name N] [--stall-min M] [--timeout S] [--cmd-file F] -- CMD
+                                                          detached supervisor
+  run   --cmd-file F                                    CMD from a JSON list / one argv per line
   watch --pid P --log FILE [--stall-min M] [--timeout S]  watch an existing process
+  watch --container NAME [--name N] [--timeout S]         watch a docker container
   digest JOB_ID                                           print one digest
   jobs                                                    list jobs
   kill JOB_ID                                             stop a running job's worker
-  reap                                                    mark jobs whose supervisor died as lost
+  reap                                                    recover lost/missed jobs
+  stream --after N [--once] [--keepalive S]               follow the event stream
+  remote run <HOST> [--name N] [--cmd-file F] -- CMD      launch on the server
+  remote watch <HOST> --container NAME                    watch a server container
+  remote watch <HOST> --cmd-file F                        watch with server argv from F
+  remote stream <HOST> --after N                          follow a server's stream
+  remote list                                            configured remotes
   mcp                                                     MCP stdio server
+  install [--dry-run] [--profile DIR]                     add the MCP row + plugin bundle
+  install --remote HOST [--dry-run]                       install on an ssh server
+  uninstall [--dry-run] [--profile DIR]                   remove the MCP row + plugin bundle
+  uninstall --remote HOST [--dry-run]                     remove a server install
+  doctor [--profile DIR]                                  check env, profile rows, paths, remotes
 """
 
 
@@ -152,21 +387,29 @@ def main(argv: list[str] | None = None) -> int:
         print(__version__)
         return 0
     command, rest = argv[0], argv[1:]
-    if command == "run":
-        return cmd_run(rest)
-    if command == "watch":
-        return cmd_watch(rest)
-    if command == "mcp":
-        return cmd_mcp(rest)
-    if command == "_supervise":
-        return cmd_supervise(rest)
-    if command == "digest":
-        return cmd_digest(rest)
-    if command == "jobs":
-        return cmd_jobs(rest)
-    if command == "reap":
-        return cmd_reap(rest)
-    if command == "kill":
-        return cmd_kill(rest)
-    print(f"unknown command: {command}\n{HELP}", file=sys.stderr)
-    return 2
+    table = {
+        "run": cmd_run,
+        "watch": cmd_watch,
+        "stream": cmd_stream,
+        "mcp": cmd_mcp,
+        "_supervise": cmd_supervise,
+        "digest": cmd_digest,
+        "jobs": cmd_jobs,
+        "reap": cmd_reap,
+        "kill": cmd_kill,
+        "docker": cmd_docker,
+        "remote": cmd_remote,
+        "install": cmd_install,
+        "uninstall": cmd_uninstall,
+        "doctor": cmd_doctor,
+    }
+    handler = table.get(command)
+    if handler is None:
+        print(f"unknown command: {command}\n{HELP}", file=sys.stderr)
+        return 2
+    try:
+        guard.enter()
+        return handler(rest)
+    except guard.Refused as exc:
+        print(f"wakey: refused: {exc}", file=sys.stderr)
+        return 3
