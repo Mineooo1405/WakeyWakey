@@ -4,11 +4,12 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 from datetime import datetime, timezone
 
 import pytest
 
-from wakey import monitor
+from wakey import monitor, state
 
 BASE = 1_790_000_000.0  # synthetic wall clock (2026-09); log stamps derive from it
 STARTED = "2026-09-01T00:00:00.000000000Z"
@@ -531,3 +532,121 @@ def test_run_refuses_a_second_monitor_for_the_same_project(monkeypatch, capsys) 
     err = capsys.readouterr().err
     assert "already runs as m-old" in err
     assert "one monitor per project" in err
+
+
+def _write_at(path, epoch: float, text: str = "1") -> None:
+    path.write_text(text, encoding="utf-8")
+    os.utime(path, (epoch, epoch))
+
+
+def _drained_rules(tmp_path, *, drained: bool = True, marker_age_s: float = 5.0,
+                   queue_tail: str = "QUEUE_EMPTY") -> dict:
+    pid_file = tmp_path / "watcher.pid"
+    pid_file.write_text("489331", encoding="utf-8")
+    now_real = time.time()
+    heartbeat = tmp_path / "watcher_heartbeat"
+    _write_at(heartbeat, now_real - 5.0)
+    drained_file = tmp_path / "watcher.drained"
+    if drained:
+        _write_at(drained_file, now_real - marker_age_s)
+    queue_log = tmp_path / "queue.log"
+    lines = ["2026-12-10T04:40:00Z starting job 12",
+             "2026-12-10T04:44:00Z job 12 done",
+             "2026-12-10T04:49:51Z queue complete", queue_tail]
+    queue_log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"queue_empty": {"enabled": True, "empty_min": 10},
+            "watcher_dead": {"enabled": True, "pid_file": str(pid_file),
+                             "heartbeat_file": str(heartbeat),
+                             "drained_file": str(drained_file),
+                             "queue_log_file": str(queue_log),
+                             "max_age_min": 30.0}}
+
+
+def test_watcher_dead_drained_exit_does_not_fire(tmp_path, monkeypatch) -> None:
+    """Lab state D-232: dead watcher + consistent drained marker -> no watcher_dead."""
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(FakeDocker(), clock, emitted, rules=_drained_rules(tmp_path))
+    monkeypatch.setattr(monitor, "pid_alive", lambda *_a: False)
+    clock.now = BASE
+    mon.tick()
+    assert emitted == [], "a drained exit is not watcher_dead"
+    clock.now = BASE + 60.0
+    mon.tick()
+    assert [event["rule"] for event in emitted] == ["queue_empty"]
+    clock.now = BASE + 120.0
+    mon.tick()
+    assert len(emitted) == 1, "queue_empty fires once per drained transition"
+
+
+def test_watcher_dead_without_drained_marker(tmp_path, monkeypatch) -> None:
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(FakeDocker(), clock, emitted,
+                       rules=_drained_rules(tmp_path, drained=False,
+                                            queue_tail="starting job 13"))
+    monkeypatch.setattr(monitor, "pid_alive", lambda *_a: False)
+    clock.now = BASE
+    mon.tick()
+    assert len(emitted) == 1 and emitted[0]["rule"] == "watcher_dead"
+    evidence = emitted[0]["evidence"]
+    assert evidence["drained_marker"]["present"] is False
+    assert evidence["queue_log_tail"][-1] == "starting job 13"
+    assert evidence["heartbeat_age_min"] is not None
+
+
+def test_watcher_dead_inconsistent_marker_shows_marker_and_log(tmp_path, monkeypatch) -> None:
+    """Marker present but old and the queue log does not say QUEUE_EMPTY: real death."""
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(FakeDocker(), clock, emitted,
+                       rules=_drained_rules(tmp_path, marker_age_s=3600.0,
+                                            queue_tail="starting job 13"))
+    monkeypatch.setattr(monitor, "pid_alive", lambda *_a: False)
+    clock.now = BASE
+    mon.tick()
+    assert len(emitted) == 1 and emitted[0]["rule"] == "watcher_dead"
+    marker = emitted[0]["evidence"]["drained_marker"]
+    assert marker["present"] is True
+    assert marker["consistent"] is False
+    assert marker["mtime"]
+    assert emitted[0]["evidence"]["queue_log_tail"][-1] == "starting job 13"
+
+
+def test_drained_by_queue_log_alone(tmp_path, monkeypatch) -> None:
+    """No marker file but the queue log ends with QUEUE_EMPTY: a drained exit."""
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(FakeDocker(), clock, emitted,
+                       rules=_drained_rules(tmp_path, drained=False))
+    monkeypatch.setattr(monitor, "pid_alive", lambda *_a: False)
+    clock.now = BASE
+    mon.tick()
+    assert emitted == [], "QUEUE_EMPTY in the queue log feeds queue_empty instead"
+
+
+def test_sigterm_handler_raises_monitor_stopped() -> None:
+    with pytest.raises(monitor.MonitorStopped):
+        monitor._handle_sigterm(15, None)
+
+
+def test_finalize_marks_stale_monitor_stopped(monkeypatch) -> None:
+    directory = state.job_dir("m-stale-0001")
+    directory.mkdir(parents=True, exist_ok=True)
+    state.save_meta(directory, {"id": "m-stale-0001", "kind": "monitor",
+                                "status": "running", "pid": 12345, "pid_start": 1.0})
+    monkeypatch.setattr(monitor, "pid_alive", lambda *_a: False)
+    meta = monitor.finalize("m-stale-0001", reason="test")
+    assert meta["status"] == "stopped"
+    assert meta["ended_at"]
+    assert state.load_meta(directory)["status"] == "stopped"
+
+
+def test_finalize_refuses_a_live_monitor(monkeypatch) -> None:
+    directory = state.job_dir("m-live-0001")
+    directory.mkdir(parents=True, exist_ok=True)
+    state.save_meta(directory, {"id": "m-live-0001", "kind": "monitor",
+                                "status": "running", "pid": 4321, "pid_start": 1.0})
+    monkeypatch.setattr(monitor, "pid_alive", lambda *_a: True)
+    with pytest.raises(monitor.MonitorError):
+        monitor.finalize("m-live-0001")

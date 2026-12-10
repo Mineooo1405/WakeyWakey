@@ -630,6 +630,18 @@ def monitor_status_remote(name: str) -> str:
     return out.strip()
 
 
+def finalize_monitor(name: str, job_id: str, *, reason: str = "stale meta") -> str:
+    """Mark a stale monitor meta stopped through wakey's own finalize path."""
+    remote = get(name)
+    proc = ssh_exec(remote, ["monitor", "--finalize", job_id, "--reason", reason],
+                    timeout=60.0)
+    out = proc.stdout if isinstance(proc.stdout, str) else proc.stdout.decode(errors="replace")
+    if proc.returncode != 0:
+        err = proc.stderr if isinstance(proc.stderr, str) else proc.stderr.decode(errors="replace")
+        raise RemoteError(f"remote monitor finalize failed: {(err or out).strip()[-400:]}")
+    return out.strip()
+
+
 def poll_event(remote: dict[str, Any], *, after: int, job_id: str,
                timeout: float = 40.0) -> dict[str, Any] | None:
     """Poll the remote stream until *job_id*'s event shows up (or timeout)."""

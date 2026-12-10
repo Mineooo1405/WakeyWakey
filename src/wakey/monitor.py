@@ -26,8 +26,10 @@ import glob as globmod
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -252,7 +254,7 @@ class MonitorState:
         "empty_since", "armed_empty", "stall_armed", "silent_armed", "watcher_armed",
         "disk_armed", "results_armed", "eta_armed", "eta_started", "early_armed",
         "oom_armed", "restart_armed", "log_ts", "log_size", "unknown_gpus",
-        "containers", "running", "rule_wakes",
+        "containers", "running", "drained_seen", "rule_wakes",
     )
 
     def __init__(self) -> None:
@@ -273,6 +275,7 @@ class MonitorState:
         self.unknown_gpus: list[str] = []
         self.containers: list[str] = []
         self.running: list[str] = []
+        self.drained_seen = False
         self.rule_wakes: dict[str, list[float]] = {}
 
     def as_dict(self, now: float) -> dict[str, Any]:
@@ -288,7 +291,8 @@ class MonitorState:
             value = raw[name]
             if name in ("empty_since",):
                 self.empty_since = float(value) if value is not None else None
-            elif name in ("armed_empty", "watcher_armed", "disk_armed", "results_armed"):
+            elif name in ("armed_empty", "watcher_armed", "disk_armed", "results_armed",
+                          "drained_seen"):
                 setattr(self, name, bool(value))
             elif name in ("stall_armed", "silent_armed", "oom_armed", "restart_armed"):
                 setattr(self, name, {str(k): bool(v) for k, v in (value or {}).items()})
@@ -715,21 +719,33 @@ class Monitor:
         except (OSError, ValueError):
             pid = None
         alive = pid is not None and pid_alive(pid)
-        heartbeat_age_min = 0.0
+        heartbeat_age_min: float | None = None
         heartbeat_file = str(cfg.get("heartbeat_file") or "")
-        if alive and heartbeat_file:
+        if heartbeat_file:
             try:
                 heartbeat_age_min = (now - os.path.getmtime(heartbeat_file)) / 60.0
             except OSError:
-                heartbeat_age_min = float("inf")
-            if heartbeat_age_min > float(cfg.get("max_age_min") or 10.0):
-                alive = False
+                heartbeat_age_min = None
+        if (alive and heartbeat_age_min is not None
+                and heartbeat_age_min > float(cfg.get("max_age_min") or 10.0)):
+            alive = False
         pattern = str(cfg.get("process_pattern") or "")
         if alive and pattern and not _pid_matches(self.runner, pid, pattern):
             alive = False
+        marker = self._drained_marker(cfg)
         if alive:
             self.state.watcher_armed = True
+            self.state.drained_seen = False
             return []
+        if marker.get("consistent"):
+            # D-232: the queue watcher exited after draining the queue.  That is a
+            # normal end, not a failure: it feeds queue_empty once per transition.
+            self.state.watcher_armed = True
+            if not self.state.drained_seen:
+                self.state.drained_seen = True
+                self._feed_queue_empty(now)
+            return []
+        self.state.drained_seen = False
         if not self.state.watcher_armed:
             return []
         self.state.watcher_armed = False
@@ -737,10 +753,69 @@ class Monitor:
             "watcher_dead", now,
             evidence={"pid_file": pid_file, "pid": pid, "alive": False,
                       "heartbeat_age_min": (round(heartbeat_age_min, 1)
-                                            if heartbeat_age_min != float("inf") else None),
+                                            if heartbeat_age_min is not None else None),
                       "max_age_min": cfg.get("max_age_min"),
-                      "process_pattern": pattern})
+                      "process_pattern": pattern,
+                      "drained_marker": marker,
+                      "queue_log_tail": self._tail_lines(
+                          str(cfg.get("queue_log_file") or ""), 5)})
         return [event] if event else []
+
+    def _drained_marker(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        """README D-232: a drained-exit marker, consistent with heartbeat/queue log.
+
+        The marker alone is not enough: it must match the last heartbeat
+        (``marker mtime >= heartbeat mtime - 60 s``) or the last non-empty line of
+        the queue log must be ``QUEUE_EMPTY``.  Anything else is reported as an
+        arbitrary watcher death.
+        """
+        info: dict[str, Any] = {"present": False, "mtime": None, "consistent": False}
+        path = str(cfg.get("drained_file") or "")
+        marker_mtime: float | None = None
+        if path and Path(path).exists():
+            info["present"] = True
+            try:
+                marker_mtime = os.path.getmtime(path)
+            except OSError:
+                marker_mtime = None
+            if marker_mtime is not None:
+                info["mtime"] = iso_utc(marker_mtime)
+        heartbeat_file = str(cfg.get("heartbeat_file") or "")
+        if marker_mtime is not None and heartbeat_file:
+            try:
+                if marker_mtime >= os.path.getmtime(heartbeat_file) - 60.0:
+                    info["consistent"] = True
+                    info["consistent_by"] = "heartbeat"
+            except OSError:
+                pass
+        if not info["consistent"]:
+            tail = self._tail_lines(str(cfg.get("queue_log_file") or ""), 1)
+            if tail and tail[-1].strip() == "QUEUE_EMPTY":
+                info["consistent"] = True
+                info["consistent_by"] = "queue_log"
+        return info
+
+    def _tail_lines(self, path: str, count: int) -> list[str]:
+        """Read-only tail of a log path named by the rules file."""
+        if not path:
+            return []
+        try:
+            size = os.path.getsize(path)
+            with open(path, "rb") as handle:
+                handle.seek(max(0, size - 64 * 1024))
+                data = handle.read().decode("utf-8", errors="replace")
+        except OSError:
+            return []
+        lines = [line.strip() for line in data.splitlines() if line.strip()]
+        return lines[-count:]
+
+    def _feed_queue_empty(self, now: float) -> None:
+        """A drained watcher proves the queue is empty: let queue_empty fire once."""
+        cfg = self._rule("queue_empty")
+        if cfg is None or self.state.containers or not self.state.armed_empty:
+            return
+        span = float(cfg.get("empty_min") or 10.0)
+        self.state.empty_since = now - span * 60.0
 
     def _check_disk(self, now, *unused) -> list[dict[str, Any]]:
         cfg = self._rule("disk_low")
@@ -833,24 +908,39 @@ class Monitor:
     # -- loop --------------------------------------------------------------
 
     def run(self) -> int:
-        self._start_meta()
-        guard.audit("monitor-start",
-                    f"id={self.job_id} target={self.config.get('target')} "
-                    f"rules={rules.rules_summary(self.config)}")
+        previous: Any = None
+        if threading.current_thread() is threading.main_thread():
+            try:
+                previous = signal.signal(signal.SIGTERM, _handle_sigterm)
+            except (ValueError, OSError):
+                previous = None
         try:
-            while True:
-                self.tick()
-                self.sleep(float(self.config.get("poll") or DEFAULT_POLL))
-        except MonitorStopped:
-            self._finish_meta("stopped", self.clock())
-            return 0
-        except KeyboardInterrupt:
-            self._finish_meta("stopped", self.clock())
-            return 0
-        except Exception as exc:  # noqa: BLE001 - record why, then exit non-zero
-            self._finish_meta("error", self.clock())
-            print(f"monitor: {exc}", file=sys.stderr, flush=True)
-            return 1
+            self._start_meta()
+            guard.audit("monitor-start",
+                        f"id={self.job_id} target={self.config.get('target')} "
+                        f"rules={rules.rules_summary(self.config)}")
+            try:
+                while True:
+                    self.tick()
+                    self.sleep(float(self.config.get("poll") or DEFAULT_POLL))
+            except MonitorStopped:
+                self._finish_meta("stopped", self.clock())
+                return 0
+            except KeyboardInterrupt:
+                self._finish_meta("stopped", self.clock())
+                return 0
+            except Exception as exc:  # noqa: BLE001 - record why, then exit non-zero
+                self._finish_meta("error", self.clock())
+                print(f"monitor: {exc}", file=sys.stderr, flush=True)
+                return 1
+        finally:
+            if previous is not None:
+                signal.signal(signal.SIGTERM, previous)
+
+
+def _handle_sigterm(signum: int, frame: Any) -> None:  # noqa: ARG001
+    """Turn SIGTERM into a clean exit so the monitor meta is finalised."""
+    raise MonitorStopped("SIGTERM")
 
 
 def _pid_matches(runner: Runner, pid: int | None, pattern: str) -> bool:
@@ -910,6 +1000,28 @@ def monitor_status() -> str:
                     f"containers={len(data.get('containers') or [])}"
                     + (f" wakes[{fired}]" if fired else "") + note)
     return "\n".join(rows) if rows else "no monitors"
+
+
+def finalize(job_id: str, status: str = "stopped", reason: str = "") -> dict[str, Any]:
+    """Mark a monitor's meta final after its process is gone.
+
+    Used by ``wakey monitor --finalize`` (and the remote form) to repair a meta
+    left at ``status=running`` by a hard exit.  It appends no wake event: a stale
+    meta is bookkeeping, not a result.  Refuses when the process still lives.
+    """
+    directory = state.job_dir(job_id)
+    meta = state.load_meta(directory)
+    if not meta:
+        raise MonitorError(f"unknown monitor {job_id}")
+    if meta.get("kind") != "monitor":
+        raise MonitorError(f"{job_id} is not a monitor")
+    if pid_alive(meta.get("pid"), meta.get("pid_start")):
+        raise MonitorError(f"monitor {job_id} is still running (pid {meta.get('pid')})")
+    now = _wall_clock()
+    meta.update({"status": status, "heartbeat_at": now, "ended_at": now})
+    state.save_meta(directory, meta)
+    guard.audit("monitor-stop", f"id={job_id} status={status} reason={reason or 'finalize'}")
+    return meta
 
 
 def find_running_monitor(target: str, name_regex: str) -> dict[str, Any] | None:

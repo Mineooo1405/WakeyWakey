@@ -122,6 +122,22 @@ def cmd_mcp(argv: list[str]) -> int:
 
 
 def cmd_monitor(argv: list[str]) -> int:
+    if argv and argv[0] == "--finalize":
+        parser = argparse.ArgumentParser(prog="wakey monitor")
+        parser.add_argument("--finalize", required=True, metavar="ID",
+                            help="mark a monitor's stale meta stopped (process already gone)")
+        parser.add_argument("--reason", default="stale meta")
+        args = parser.parse_args(argv)
+        from wakey import monitor
+
+        try:
+            meta = monitor.finalize(args.finalize, reason=args.reason)
+        except monitor.MonitorError as err:
+            print(f"monitor: {err}", file=sys.stderr)
+            return 3
+        print(f"monitor {args.finalize} status={meta.get('status')} "
+              f"ended_at={meta.get('ended_at')}")
+        return 0
     parser = argparse.ArgumentParser(prog="wakey monitor")
     parser.add_argument("--id", required=True, help="monitor job id (assigned by the laptop side)")
     parser.add_argument("--name-regex", required=True)
@@ -413,8 +429,17 @@ def cmd_remote(argv: list[str]) -> int:
         parser.add_argument("--rules", default="",
                             help="local rules JSON to upload and use (state/rules/<project>.json)")
         parser.add_argument("--status", action="store_true")
+        parser.add_argument("--finalize", default="", metavar="ID",
+                            help="mark a stale monitor meta stopped (process already gone)")
         parser.add_argument("--dry-run", action="store_true")
         args = parser.parse_args(rest)
+        if args.finalize:
+            try:
+                print(remote_mod.finalize_monitor(args.remote, args.finalize))
+            except remote_mod.RemoteError as err:
+                print(f"wakey: {err}", file=sys.stderr)
+                return 1
+            return 0
         if args.status:
             try:
                 print(remote_mod.monitor_status_remote(args.remote))
@@ -485,6 +510,7 @@ HELP = """usage: wakey <command> [options]
   remote monitor <HOST> --name-regex R --target T        start a project monitor on the server
   remote monitor <HOST> ... [--rules F]                  with a rules file (uploaded first)
   remote monitor <HOST> --status                         monitor status on the server
+  remote monitor <HOST> --finalize ID                    mark a stale monitor meta stopped
   remote monitor <HOST> ... --dry-run                    print the exact launch argv
   remote list                                            configured remotes
   monitor --id ID --name-regex R --target T [--rules F]   project monitor (server side)

@@ -21,6 +21,8 @@ Schema::
         "watcher_dead": {"enabled": true, "pid_file": "/path/watcher.pid",
                           "process_pattern": "watcher.py",
                           "heartbeat_file": "/path/heartbeat",
+                          "drained_file": "/path/watcher.drained",
+                          "queue_log_file": "/path/queue.log",
                           "max_age_min": 10},
         "eta_exceeded": {"enabled": true, "expected_min": 120, "factor": 1.5},
         "early_error": {"enabled": true, "patterns": ["Traceback", "loss.*nan"]},
@@ -49,7 +51,8 @@ RULE_DEFAULTS: dict[str, dict[str, Any]] = {
     "stall": {"enabled": True, "stall_min": 30.0},
     "log_silent": {"enabled": False, "silent_min": 60.0},
     "watcher_dead": {"enabled": False, "pid_file": "", "process_pattern": "",
-                     "heartbeat_file": "", "max_age_min": 10.0},
+                     "heartbeat_file": "", "drained_file": "", "queue_log_file": "",
+                     "max_age_min": 10.0},
     "eta_exceeded": {"enabled": False, "expected_min": 120.0, "factor": 1.5},
     "early_error": {"enabled": False, "patterns": list(DEFAULT_PATTERNS)},
     "disk_low": {"enabled": False, "path": "/", "min_free_gb": 50.0},
@@ -116,6 +119,7 @@ def normalize_rules(config: dict[str, Any]) -> dict[str, Any]:
                     "eta_exceeded", "disk_low"):
             for key, value in list(merged.items()):
                 if key in ("enabled", "pid_file", "process_pattern", "heartbeat_file",
+                           "drained_file", "queue_log_file",
                            "path", "globs", "patterns"):
                     continue
                 merged[key] = _as_float(value, f"rule {name}.{key}")
