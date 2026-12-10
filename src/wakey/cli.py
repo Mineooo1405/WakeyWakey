@@ -264,12 +264,18 @@ def cmd_install(argv: list[str]) -> int:
                         help="print the diff; touch nothing")
     parser.add_argument("--remote", metavar="HOST", default=None,
                         help="ssh alias or user@host[:port]: install wakey on that server")
+    parser.add_argument("--upload-only", action="store_true",
+                        help="with --remote: upload the pyz (sha256-checked) and stop; "
+                             "no smoke job, remotes.json untouched")
     args = parser.parse_args(argv)
+    if args.upload_only and not args.remote:
+        parser.error("--upload-only requires --remote")
     if args.remote:
         if args.profile:
             parser.error("--profile does not apply to --remote (the remote is the target)")
         from wakey import remote_install  # lazy: the core never imports the transport
-        return remote_install.install(args.remote, dry_run=args.dry_run)
+        return remote_install.install(args.remote, dry_run=args.dry_run,
+                                      upload_only=args.upload_only)
     return installer.install(_profile_path(args.profile), dry_run=args.dry_run)
 
 
@@ -483,7 +489,7 @@ HELP = """usage: wakey <command> [options]
   hook stop --wait S --remote HOST --consumer C [--format copilot|exit2]  Stop hook body
   mcp [--remote HOST --consumer C]                        MCP stdio server
   install [--dry-run] [--profile DIR]                     add the MCP row + plugin bundle
-  install --remote HOST [--dry-run]                       install on an ssh server
+  install --remote HOST [--dry-run] [--upload-only]        install on an ssh server
   uninstall [--dry-run] [--profile DIR]                   remove the MCP row + plugin bundle
   uninstall --remote HOST [--dry-run]                     remove a server install
   doctor [--profile DIR]                                  check env, profile rows, paths, remotes

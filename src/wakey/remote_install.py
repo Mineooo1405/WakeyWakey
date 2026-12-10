@@ -16,6 +16,9 @@ step:
 
 ``--dry-run`` performs only the read-only probes (1-3), then prints the exact
 upload command, config diff and smoke command without changing anything.
+``--upload-only`` stops after step 4 (sha256-verified upload; the replaced copy
+is moved to ``.trash/``): it leaves ``remotes.json`` untouched and runs no
+smoke job.
 """
 from __future__ import annotations
 
@@ -54,7 +57,7 @@ def _json_diff(before: dict[str, Any], after: dict[str, Any], path: Path) -> str
         old, new, fromfile=f"{path} (current)", tofile=f"{path} (after)", lineterm=""))
 
 
-def install(host: str, *, dry_run: bool, log=print) -> int:
+def install(host: str, *, dry_run: bool, upload_only: bool = False, log=print) -> int:
     """Install wakey on *host*; returns a shell exit code."""
     name = remotes(host)
     mode = " [dry-run]" if dry_run else ""
@@ -104,6 +107,12 @@ def install(host: str, *, dry_run: bool, log=print) -> int:
             log(f"  OK: {directory}/{remote.PYZ_NAME} ({len(data)} bytes)")
             for line in remote.check_permissions(remote.parse_host(host), directory, owner):
                 log(f"  perms: {line}")
+
+        if upload_only:
+            log("[5/6] skipped: --upload-only leaves the local remote config untouched")
+            log("[6/6] skipped: --upload-only runs no smoke job")
+            log(f"upload complete: {directory}/{remote.PYZ_NAME} in place (sha256 verified)")
+            return 0
 
         step = 5
         log("[5/6] add the remote to the plugin config")

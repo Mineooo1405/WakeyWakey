@@ -202,6 +202,23 @@ def test_install_happy_path(fake, fake_pyz, capsys):
     assert len(fake.smoke_calls) == 1
 
 
+def test_install_upload_only_skips_smoke_and_config(fake, fake_pyz, capsys):
+    remote.add_remote(None, {"name": "lab", "ssh": "lab", "port": None,
+                             "dir": str(fake.dir), "pyz": str(fake.dir / "wakey.pyz"),
+                             "home": str(fake.dir / "state"), "python": "python3",
+                             "added_at": "2026-01-01T00:00:00"})
+    before = Path(remote.remotes_file()).read_text(encoding="utf-8")
+    code = remote_install.install("lab", dry_run=False, upload_only=True)
+    out = capsys.readouterr().out
+    assert code == 0, out
+    assert "--upload-only leaves the local remote config untouched" in out
+    assert "--upload-only runs no smoke job" in out
+    assert "upload complete" in out
+    assert (fake.dir / "wakey.pyz").read_bytes() == b"PK-fake-zipapp"
+    assert fake.smoke_calls == []
+    assert Path(remote.remotes_file()).read_text(encoding="utf-8") == before
+
+
 def test_install_stops_when_ssh_unreachable(fake, fake_pyz, tmp_path):
     fake.reachable = False
     code = remote_install.install("lab", dry_run=False)
