@@ -24,6 +24,8 @@ def cmd_run(argv: list[str]) -> int:
     parser.add_argument("--name", default="")
     parser.add_argument("--stall-min", type=float, default=10.0)
     parser.add_argument("--timeout", type=float, default=0.0, help="seconds; 0 disables")
+    parser.add_argument("--test", action="store_true",
+                        help="mark as a test job (server-side concurrency cap)")
     parser.add_argument("--session", default=None,
                         help="harness session id (default: $DSH_SESSION_ID)")
     parser.add_argument("--cwd", default=None)
@@ -32,7 +34,8 @@ def cmd_run(argv: list[str]) -> int:
         parser.error("missing command after --")
     reap.reap_all()
     info = supervisor.start_job(command, name=args.name, stall_min=args.stall_min,
-                                timeout_s=args.timeout, session=args.session, cwd=args.cwd)
+                                timeout_s=args.timeout, session=args.session, cwd=args.cwd,
+                                test=args.test)
     print(f"job: {info['job_id']}")
     if args.name:
         print(f"  name: {args.name}")
@@ -76,9 +79,12 @@ def cmd_stream(argv: list[str]) -> int:
     parser.add_argument("--poll", type=float, default=1.0)
     parser.add_argument("--keepalive", type=float, default=15.0)
     parser.add_argument("--path", default=None)
+    parser.add_argument("--client-host", default="",
+                        help="laptop hostname for the audit line")
     args = parser.parse_args(argv)
     return 0 if stream_mod.follow(args.after, once=args.once, poll=args.poll,
-                                  keepalive=args.keepalive, path=args.path) >= 0 else 1
+                                  keepalive=args.keepalive, path=args.path,
+                                  client_host=args.client_host) >= 0 else 1
 
 
 def cmd_mcp(argv: list[str]) -> int:

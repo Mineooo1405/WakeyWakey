@@ -55,7 +55,7 @@ def build_spec(argv: list[str], name: str, cwd: str, stall_min: float, timeout_s
 
 def start_job(argv: list[str], name: str = "", cwd: str | None = None,
               stall_min: float = 10.0, timeout_s: float = 0.0,
-              session: str | None = None) -> dict[str, Any]:
+              session: str | None = None, test: bool = False) -> dict[str, Any]:
     """Create the job and spawn its detached supervisor; returns immediately."""
     if not argv:
         raise ValueError("empty command")
@@ -79,6 +79,7 @@ def start_job(argv: list[str], name: str = "", cwd: str | None = None,
         "pid": None,
         "log": str(state.log_path(directory)),
         "mode": "spawn",
+        "test": bool(test) or name.startswith("smoke-"),
         "loop_key": spec["loop_key"],
         "session": spec["session"],
     }

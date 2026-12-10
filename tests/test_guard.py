@@ -198,7 +198,8 @@ def test_concurrency_cap_refuses_fifth_job(server, monkeypatch):
     for n in range(4):
         directory = server / "state" / "jobs" / f"j{n}"
         directory.mkdir(parents=True)
-        (directory / "meta.json").write_text(json.dumps({"status": "running", "pid": 10 + n}))
+        (directory / "meta.json").write_text(json.dumps(
+            {"status": "running", "pid": 10 + n, "name": "smoke-1", "test": True}))
     monkeypatch.setattr(guard, "pid_alive", lambda pid, start=None: True)
     with pytest.raises(guard.Refused, match="already running"):
         guard.check_concurrency()
@@ -207,6 +208,47 @@ def test_concurrency_cap_refuses_fifth_job(server, monkeypatch):
 def test_concurrency_allows_under_cap(server, monkeypatch):
     monkeypatch.setattr(guard, "pid_alive", lambda pid, start=None: False)
     guard.check_concurrency()  # no running jobs: fine
+
+
+def test_concurrency_ignores_real_jobs(server, monkeypatch):
+    for n in range(6):
+        directory = server / "state" / "jobs" / f"real{n}"
+        directory.mkdir(parents=True)
+        (directory / "meta.json").write_text(json.dumps(
+            {"status": "running", "pid": 20 + n, "name": "train", "test": False}))
+    monkeypatch.setattr(guard, "pid_alive", lambda pid, start=None: True)
+    guard.check_concurrency()  # real jobs are never capped
+
+
+def test_concurrency_counts_smoke_names(server, monkeypatch):
+    for n in range(4):
+        directory = server / "state" / "jobs" / f"s{n}"
+        directory.mkdir(parents=True)
+        (directory / "meta.json").write_text(json.dumps(
+            {"status": "running", "pid": 30 + n, "name": f"smoke-{n}"}))
+    monkeypatch.setattr(guard, "pid_alive", lambda pid, start=None: True)
+    with pytest.raises(guard.Refused):
+        guard.check_concurrency()
+
+
+def test_built_pyz_defaults_to_guarded(monkeypatch):
+    import types
+    fake = types.ModuleType("wakey._build")
+    fake.DEFAULT_SERVER_GUARD = True
+    monkeypatch.setitem(__import__("sys").modules, "wakey._build", fake)
+    monkeypatch.delenv(guard.ENV_SERVER, raising=False)
+    assert guard.active() is True
+    monkeypatch.setenv(guard.ENV_SERVER, "0")
+    assert guard.active() is False
+
+
+def test_stream_audit_carries_laptop_hostname(server):
+    out = io.StringIO()
+    stream.follow(0, out=out, once=True, client_host="MINH-LAPTOP",
+                  path=server / "state" / "events.jsonl")
+    text = (server / "audit.log").read_text()
+    assert "session=MINH-LAPTOP action=stream-start" in text
+    assert "session=sess-guard action=stream-start" not in text
 
 
 # -- audit / umask / no-rm --------------------------------------------------

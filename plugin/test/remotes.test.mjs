@@ -114,9 +114,12 @@ test('streamArgv carries ssh options, port and the remote command', () => {
   assert.equal(argv[portAt + 1], '2222')
   assert.equal(argv.at(-2), 'lab')
   const command = argv.at(-1)
+  assert.match(command, /^umask 077; /)
   assert.match(command, /WAKEY_HOME='\/data\/michael\/wakeywakey\/state'/)
   assert.match(command, /stream --after 12 --keepalive 15/)
   assert.match(streamCommand(remoteRecord(), 0), /--after 0/)
+  const withHost = streamArgv(remoteRecord(), 0, 15, 'MINH-LAPTOP').at(-1)
+  assert.match(withHost, /--client-host 'MINH-LAPTOP'/)
 })
 
 test('start opens one ssh stream per remote at its persisted cursor', () => {
@@ -219,10 +222,18 @@ test('stop kills children and prevents reconnects', () => {
 
 test('streamCommand exports the server guard environment', () => {
   const command = streamCommand(remoteRecord({ owner: 'michael' }), 0)
+  assert.match(command, /^umask 077; WAKEY_HOME=/)
   assert.match(command, /WAKEY_SERVER=1/)
   assert.match(command, /WAKEY_DIR='\/data\/michael\/wakeywakey'/)
   assert.match(command, /WAKEY_OWNER='michael'/)
   assert.match(streamCommand(remoteRecord(), 0), /WAKEY_OWNER=\$\(id -un\)/)
+})
+
+test('RemoteStreams passes the laptop hostname to each stream', () => {
+  const { streams, children } = makeStreams({ lab: remoteRecord() }, { clientHost: 'MINH-LAPTOP' })
+  streams.start()
+  assert.equal(children.length, 1)
+  assert.match(children[0].args.at(-1), /--client-host 'MINH-LAPTOP'/)
 })
 
 test('sync applies remotes.json changes without touching unchanged streams', () => {

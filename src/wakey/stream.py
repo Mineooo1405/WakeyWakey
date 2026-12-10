@@ -66,7 +66,7 @@ def _max_seq(path: Path) -> int:
 def follow(after: int, out: TextIO | None = None, once: bool = False,
            poll: float = 1.0, keepalive: float = 15.0,
            path: Path | None = None, sleep=time.sleep,
-           clock=time.time) -> int:
+           clock=time.time, client_host: str = "") -> int:
     """Stream events after ``after``; return the number of events written."""
     out = out or sys.stdout
     path = Path(path or state.stream_path())
@@ -74,7 +74,8 @@ def follow(after: int, out: TextIO | None = None, once: bool = False,
     emitted = 0
     if guard.active():
         guard.enter()
-        guard.audit("stream-start", f"after={after}")
+        guard.audit("stream-start", f"after={after}",
+                    session=client_host or None)
     max_seq = _max_seq(path)
     if after > max_seq and max_seq > 0:
         _emit(out, {"type": "cursor-reset", "after": after, "max_seq": max_seq, "ts": iso()})

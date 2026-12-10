@@ -30,20 +30,21 @@ export function shellQuote(value) {
   return `'${String(value).replace(/'/g, `'\\''`)}'`
 }
 
-export function streamCommand(record, cursor, keepaliveSeconds = KEEPALIVE_S) {
+export function streamCommand(record, cursor, keepaliveSeconds = KEEPALIVE_S, clientHost = '') {
   const python = record.python || 'python3'
   const owner = record.owner ? shellQuote(record.owner) : '$(id -un)'
-  return `WAKEY_HOME=${shellQuote(record.home)} WAKEY_SERVER=1 `
+  const host = clientHost ? ` --client-host ${shellQuote(clientHost)}` : ''
+  return `umask 077; WAKEY_HOME=${shellQuote(record.home)} WAKEY_SERVER=1 `
     + `WAKEY_DIR=${shellQuote(record.dir)} WAKEY_OWNER=${owner} ${shellQuote(python)} `
     + `${shellQuote(record.pyz)} stream --after ${Math.max(0, Number(cursor) || 0)} `
-    + `--keepalive ${keepaliveSeconds}`
+    + `--keepalive ${keepaliveSeconds}${host}`
 }
 
-export function streamArgv(record, cursor, keepaliveSeconds = KEEPALIVE_S) {
+export function streamArgv(record, cursor, keepaliveSeconds = KEEPALIVE_S, clientHost = '') {
   const argv = ['ssh', '-o', 'BatchMode=yes', '-o', 'ControlPath=none',
     '-o', `ConnectTimeout=${CONNECT_TIMEOUT_S}`]
   if (record.port) argv.push('-p', String(record.port))
-  argv.push(String(record.ssh), streamCommand(record, cursor, keepaliveSeconds))
+  argv.push(String(record.ssh), streamCommand(record, cursor, keepaliveSeconds, clientHost))
   return argv
 }
 
@@ -51,7 +52,8 @@ export class RemoteStreams {
   constructor({ home, remotes, onEvent, onDelivered, spawn = nodeSpawn, now = Date.now,
                 setTimer = (fn, ms) => setTimeout(fn, ms),
                 clearTimer = (handle) => clearTimeout(handle),
-                log = () => {}, keepaliveSeconds = KEEPALIVE_S, random = Math.random }) {
+                log = () => {}, keepaliveSeconds = KEEPALIVE_S, random = Math.random,
+                clientHost = '' }) {
     this.home = home
     this.remotes = remotes || {}
     this.onEvent = onEvent || (() => {})
@@ -63,6 +65,7 @@ export class RemoteStreams {
     this.log = log
     this.keepaliveSeconds = keepaliveSeconds
     this.random = random
+    this.clientHost = clientHost
     this.cursorPath = path.join(home, CURSOR_FILE)
     this.cursors = this._readCursors()
     this.children = new Map()
@@ -181,7 +184,7 @@ export class RemoteStreams {
       this.log(`wakey-dsh: remote ${name} has no ssh target; skipped`)
       return
     }
-    const argv = streamArgv(record, this.cursorOf(name), this.keepaliveSeconds)
+    const argv = streamArgv(record, this.cursorOf(name), this.keepaliveSeconds, this.clientHost)
     this.log(`wakey-dsh: remote ${name}: ${argv.slice(0, -1).join(' ')} "<stream>"`)
     let child
     try {

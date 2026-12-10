@@ -93,12 +93,16 @@ def install(host: str, *, dry_run: bool, log=print) -> int:
         log("[4/6] upload wakey.pyz")
         pyz = remote.build_pyz()
         data = pyz.read_bytes()
-        log(f"  upload: {remote.upload_command(remote.parse_host(host), directory)}")
+        log(f"  clear a leftover STOP first, then upload: "
+            f"{remote.upload_command(remote.parse_host(host), directory)}")
         if dry_run:
             log(f"  would upload {len(data)} bytes from {pyz}")
+            log(f"  would verify: {remote.permissions_command(directory)}")
         else:
             remote.upload_pyz(remote.parse_host(host), directory, data)
             log(f"  OK: {directory}/{remote.PYZ_NAME} ({len(data)} bytes)")
+            for line in remote.check_permissions(remote.parse_host(host), directory, owner):
+                log(f"  perms: {line}")
 
         step = 5
         log("[5/6] add the remote to the plugin config")

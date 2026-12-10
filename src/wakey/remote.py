@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import socket
 import subprocess
 import sys
 import time
@@ -44,6 +45,12 @@ ENV_REMOTES_FILE = "WAKEY_REMOTES_FILE"
 MIN_PYTHON = (3, 10)
 TRASH = ".trash"
 PYZ_NAME = "wakey.pyz"
+STATE_NAME = "state"
+STOP_NAME = "STOP"
+AUDIT_NAME = "audit.log"
+# every shell line sent to the server starts with this (AGENTS.md 6.1/6.6)
+UMASK = "umask 077; "
+CLIENT_HOST = socket.gethostname()
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -143,6 +150,11 @@ def ssh_argv(remote: dict[str, Any]) -> list[str]:
     return argv
 
 
+def _umask(script: str) -> str:
+    """Server shell lines never rely on the login umask."""
+    return script if script.startswith(UMASK) else UMASK + script
+
+
 def remote_command(remote: dict[str, Any], args: list[str]) -> str:
     """Shell-safe env + ``python pyz args...`` for the remote shell.
 
@@ -158,13 +170,14 @@ def remote_command(remote: dict[str, Any], args: list[str]) -> str:
              shlex.quote(str(remote.get("python") or "python3")),
              shlex.quote(str(remote["pyz"]))]
     parts.extend(shlex.quote(str(item)) for item in args)
-    return " ".join(parts)
+    return _umask(" ".join(parts))
 
 
 def stream_argv(remote: dict[str, Any], after: int, keepalive: float = 15.0) -> list[str]:
     return [*ssh_argv(remote),
             remote_command(remote, ["stream", "--after", str(int(after)),
-                                    "--keepalive", str(int(keepalive))])]
+                                    "--keepalive", str(int(keepalive)),
+                                    "--client-host", CLIENT_HOST])]
 
 
 def job_id_from(stdout: str) -> str | None:
@@ -182,7 +195,7 @@ def job_id_from(stdout: str) -> str | None:
 def ssh_shell(remote: dict[str, Any], script: str, *, data: bytes | None = None,
               timeout: float = 120.0) -> subprocess.CompletedProcess:
     """Run *script* on the remote login shell; stdin is *data* when given."""
-    return subprocess.run([*ssh_argv(remote), script],
+    return subprocess.run([*ssh_argv(remote), _umask(script)],
                           input=data if data is not None else None,
                           capture_output=True, text=data is None, timeout=timeout)
 
@@ -246,8 +259,28 @@ def resolve_dir(remote: dict[str, Any]) -> str:
     return path
 
 
+def _clear_stop_script(directory: str) -> str:
+    """If ``<dir>/STOP`` exists, move it into ``.trash/<ts>/`` and audit it.
+
+    An install owns the directory from this point, so an old STOP (left by an
+    uninstall) must not make the first run refuse. Runs before every other
+    action, both in ``make_dir`` and at the top of the upload.
+    """
+    stop = shlex.quote(_join(directory, STOP_NAME))
+    trash = _join(directory, TRASH)
+    audit = shlex.quote(_join(directory, AUDIT_NAME))
+    mv_target = '"' + _join(directory, TRASH, STOP_NAME + ".$(date +%s)") + '"'
+    return (f"if [ -e {stop} ]; then "
+            f"mkdir -p {shlex.quote(trash)}; "
+            f"printf '%s session=install action=clear-stop target=%s\\n' "
+            f"\"$(date -u +%FT%TZ)\" {stop} >> {audit}; "
+            f"mv {stop} {mv_target}; fi; ")
+
+
 def make_dir(remote: dict[str, Any], directory: str) -> None:
-    script = f"mkdir -p {shlex.quote(directory)} {shlex.quote(directory + '/' + TRASH)}"
+    script = (_clear_stop_script(directory)
+              + f"mkdir -p {shlex.quote(directory)} {shlex.quote(_join(directory, TRASH))} "
+                f"{shlex.quote(_join(directory, STATE_NAME))}")
     proc = ssh_shell(remote, script, timeout=30.0)
     if proc.returncode != 0:
         raise RemoteError(f"mkdir {directory} on {remote['ssh']!r} failed")
@@ -272,22 +305,59 @@ def _join(directory: str, *parts: str) -> str:
 def _upload_script(directory: str) -> str:
     target = _join(directory, PYZ_NAME)
     tmp = _join(directory, PYZ_NAME + ".tmp")
-    audit = _join(directory, "audit.log")
+    audit = _join(directory, AUDIT_NAME)
     # double quotes so the remote shell expands $(date +%s); never single-quote it
     trash = '"' + _join(directory, TRASH, PYZ_NAME + ".$(date +%s)") + '"'
-    return (f"mkdir -p {shlex.quote(_join(directory, TRASH))}; "
-            f"printf '%s session=install action=upload target=%s\\n' "
-            f"\"$(date -u +%FT%TZ)\" {shlex.quote(target)} >> {shlex.quote(audit)}; "
-            f"if [ -f {shlex.quote(target)} ]; then "
-            f"mv {shlex.quote(target)} {trash}; "
-            f"fi; "
-            f"cat > {shlex.quote(tmp)} && mv {shlex.quote(tmp)} {shlex.quote(target)}")
+    return (_clear_stop_script(directory)
+            + f"mkdir -p {shlex.quote(_join(directory, TRASH))}; "
+              f"printf '%s session=install action=upload target=%s\\n' "
+              f"\"$(date -u +%FT%TZ)\" {shlex.quote(target)} >> {shlex.quote(audit)}; "
+              f"if [ -f {shlex.quote(target)} ]; then "
+              f"mv {shlex.quote(target)} {trash}; "
+              f"fi; "
+              f"cat > {shlex.quote(tmp)} && mv {shlex.quote(tmp)} {shlex.quote(target)}")
 
 
 def upload_command(remote: dict[str, Any], directory: str) -> str:
     """Display form of the upload (``local | ssh ... cat > ...``)."""
-    script = _upload_script(directory)
+    script = _umask(_upload_script(directory))
     return f"cat <local>/{PYZ_NAME} | " + " ".join(shlex.quote(part) for part in [*ssh_argv(remote), script])
+
+
+def permissions_command(directory: str) -> str:
+    paths = [directory] + [_join(directory, name) for name in (AUDIT_NAME, STATE_NAME, PYZ_NAME)]
+    return "stat -c '%a %U %n' " + " ".join(shlex.quote(path) for path in paths)
+
+
+def check_permissions(remote: dict[str, Any], directory: str, owner: str) -> list[str]:
+    """Verify the wakey dir and its files are michael-only (700/600)."""
+    expected = [0o700, 0o600, 0o700, 0o600]
+    names = [directory] + [_join(directory, name) for name in (AUDIT_NAME, STATE_NAME, PYZ_NAME)]
+    proc = ssh_shell(remote, permissions_command(directory), timeout=30.0)
+    out = proc.stdout if isinstance(proc.stdout, str) else proc.stdout.decode(errors="replace")
+    if proc.returncode != 0:
+        raise RemoteError(f"cannot stat {directory} on {remote['ssh']!r}: {out.strip()[-300:]}")
+    lines = [line for line in out.splitlines() if line.strip()]
+    problems: list[str] = []
+    if len(lines) < len(names):
+        problems.append(f"stat returned {len(lines)} lines, expected {len(names)}")
+    for line, mode, name in zip(lines, expected, names):
+        parts = line.split()
+        if len(parts) < 3:
+            problems.append(f"unparsable stat line {line!r}")
+            continue
+        try:
+            actual = int(parts[0], 8)
+        except ValueError:
+            problems.append(f"unparsable mode {parts[0]!r} for {name}")
+            continue
+        if actual != mode:
+            problems.append(f"{name} is {actual:03o}, expected {mode:03o}")
+        if parts[1] != owner:
+            problems.append(f"{name} owned by {parts[1]}, expected {owner}")
+    if problems:
+        raise RemoteError("unsafe permissions after install: " + "; ".join(problems))
+    return lines
 
 
 def _uninstall_script(directory: str) -> str:
@@ -311,7 +381,7 @@ def _uninstall_script(directory: str) -> str:
 
 def uninstall_command(remote: dict[str, Any]) -> str:
     return " ".join(shlex.quote(part) for part in
-                    [*ssh_argv(remote), _uninstall_script(str(remote["dir"]))])
+                    [*ssh_argv(remote), _umask(_uninstall_script(str(remote["dir"])))])
 
 
 def upload_pyz(remote: dict[str, Any], directory: str, data: bytes) -> None:
@@ -373,7 +443,8 @@ def poll_event(remote: dict[str, Any], *, after: int, job_id: str,
     """Poll the remote stream until *job_id*'s event shows up (or timeout)."""
     deadline = time.time() + timeout
     while time.time() < deadline:
-        proc = ssh_exec(remote, ["stream", "--once", "--after", str(int(after))],
+        proc = ssh_exec(remote, ["stream", "--once", "--after", str(int(after)),
+                                 "--client-host", CLIENT_HOST],
                         timeout=30.0)
         for line in (proc.stdout or "").splitlines():
             try:
@@ -412,7 +483,8 @@ def smoke(remote: dict[str, Any], *, session: str = "", timeout: float = 90.0,
           log=print) -> dict[str, Any]:
     """Launch a CPU smoke job and wait until its event is readable locally."""
     name = "smoke-" + time.strftime("%H%M%S")
-    proc = ssh_exec(remote, ["stream", "--once", "--after", "999999999"], timeout=30.0)
+    proc = ssh_exec(remote, ["stream", "--once", "--after", "999999999",
+                             "--client-host", CLIENT_HOST], timeout=30.0)
     cursor = 0
     for line in (proc.stdout or "").splitlines():
         try:

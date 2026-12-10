@@ -11,6 +11,7 @@
  */
 import path from 'node:path'
 import fs from 'node:fs'
+import os from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
@@ -109,6 +110,7 @@ export function apply(ctx, config = {}) {
         streams = new RemoteStreams({
           home,
           remotes,
+          clientHost: os.hostname(),
           onEvent: (event) => bridge.ingest(event),
           onDelivered: (batch) => streams?.acknowledge(batch),
           log: (message) => logLine(logFile, message),

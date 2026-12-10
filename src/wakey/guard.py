@@ -64,8 +64,26 @@ class Refused(RuntimeError):
 # identity and mode
 # ---------------------------------------------------------------------------
 
+def _build_default_server_guard() -> bool:
+    """True for a zipapp built normally (``scripts/build_pyz.py`` defaults to on).
+
+    The flag lives in a generated ``wakey/_build.py`` inside the archive; a
+    source checkout has no such module, so the laptop stays unguarded unless the
+    transport sets ``WAKEY_SERVER=1``. Building with ``--no-server-guard`` is an
+    explicit opt-out and is never used for the lab artifact.
+    """
+    try:
+        from wakey import _build  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001 - absent in a source checkout
+        return False
+    return bool(getattr(_build, "DEFAULT_SERVER_GUARD", False))
+
+
 def active() -> bool:
-    return os.environ.get(ENV_SERVER) == "1"
+    value = os.environ.get(ENV_SERVER)
+    if value is None or value == "":
+        return _build_default_server_guard()
+    return value == "1"
 
 
 def euid() -> int:
@@ -130,12 +148,17 @@ def _apply_umask() -> None:
 # audit
 # ---------------------------------------------------------------------------
 
-def audit(action: str, target: str = "") -> None:
-    """Append one line to ``<dir>/audit.log`` (mode 0600); never raises."""
+def audit(action: str, target: str = "", session: str | None = None) -> None:
+    """Append one line to ``<dir>/audit.log`` (mode 0600); never raises.
+
+    ``session`` overrides the ``DSH_SESSION_ID`` field; a stream passes the
+    laptop hostname here because one ssh stream is not tied to one session.
+    """
     if not active():
         return
     path = root() / AUDIT_FILE
-    line = f"{iso()} session={session_id() or '-'} action={action} target={target}\n"
+    who = session or session_id() or "-"
+    line = f"{iso()} session={who} action={action} target={target}\n"
     try:
         fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
@@ -332,6 +355,11 @@ def docker_run_args(*, image: str, command: list[str], name: str,
 # concurrency cap
 # ---------------------------------------------------------------------------
 
+def is_test_job(meta: dict[str, Any]) -> bool:
+    """A test job is ``--test`` or a ``smoke-*`` job; real jobs are never capped."""
+    return bool(meta.get("test")) or str(meta.get("name") or "").startswith("smoke-")
+
+
 def running_jobs() -> list[Path]:
     """Job dirs whose meta says running and whose recorded process is alive."""
     out: list[Path] = []
@@ -349,10 +377,23 @@ def running_jobs() -> list[Path]:
     return out
 
 
+def running_test_jobs() -> list[Path]:
+    out: list[Path] = []
+    for directory in running_jobs():
+        try:
+            meta = state.load_meta(directory)
+        except OSError:
+            continue
+        if is_test_job(meta):
+            out.append(directory)
+    return out
+
+
 def check_concurrency(limit: int = MAX_RUNNING_JOBS) -> None:
+    """Cap only test jobs (``--test`` / ``smoke-*``); real jobs are not limited."""
     if not active():
         return
-    running = running_jobs()
+    running = running_test_jobs()
     if len(running) >= limit:
         names = ", ".join(path.name for path in running)
         raise Refused(f"refusing to start a test job: {len(running)} already running "
