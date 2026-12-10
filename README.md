@@ -62,7 +62,10 @@ hour: `queue_empty`, `stall`, `log_silent`, `watcher_dead`, `eta_exceeded`, `ear
 
 ## Delivering to a non-dsh agent
 
-Events can target a consumer instead of a dsh session: `--target <consumer>` on the monitor, then
+A dsh session can be named directly: `--target session:<session-id>`, or by workspace with
+`--target workspace:<path>` (the plugin delivers to the newest live session whose cwd is that
+path, and holds the event until one opens). Events can also target a non-dsh consumer:
+`--target <consumer>` on the monitor, then
 `wakey mcp --remote lab --consumer <consumer>` as a stdio MCP server (serves `wait_for_event`,
 `list_jobs`, `job_digest` with a per-consumer cursor) and `wakey hook stop --wait 50 --remote lab
 --consumer <consumer>` as a Copilot Stop hook. The dsh plugin ignores events whose target is not a

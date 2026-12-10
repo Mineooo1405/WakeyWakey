@@ -425,6 +425,101 @@ test('ignores events targeted at a non-dsh consumer (no wake, no orphan)', async
   }
 })
 
+test('workspace target goes to the newest live session in that cwd (case/slash-insensitive)', async () => {
+  const home = tmpHome()
+  const oldAgent = new FakeAgent()
+  const newAgent = new FakeAgent()
+  const agents = new Map([['session-old', oldAgent], ['session-new', newAgent]])
+  const sessions = [
+    { id: 'session-old', cwd: 'D:\\workspace\\CD-QueryPredict' },
+    { id: 'session-new', cwd: 'd:/workspace/cd-querypredict/' },
+  ]
+  const bridge = makeBridge(home, agents, { listSessions: () => sessions })
+  bridge.start()
+  try {
+    bridge.ingest({ id: 'r:lab:10', remote: 'lab', seq: 10, type: 'monitor',
+      target: 'workspace:D:\\workspace\\CD-QueryPredict', label: 'stall', job: 'm10' })
+    bridge.pump()
+    await waitFor(() => newAgent.received.length === 1)
+    assert.equal(oldAgent.received.length, 0)
+    assert.match(textOf(newAgent.received[0].message), /m10/)
+    assert.equal(bridge.state.workspacePending.length, 0)
+    assert.equal(bridge.state.orphans, 0)
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('handoff: a workspace event after the new session opens goes to the new session', async () => {
+  const home = tmpHome()
+  const oldAgent = new FakeAgent()
+  const newAgent = new FakeAgent()
+  const agents = new Map([['session-old', oldAgent], ['session-new', newAgent]])
+  const sessions = [{ id: 'session-old', cwd: 'D:\\workspace\\CD-QueryPredict' }]
+  const bridge = makeBridge(home, agents, { listSessions: () => sessions })
+  bridge.start()
+  try {
+    bridge.ingest({ id: 'r:lab:11', remote: 'lab', seq: 11, type: 'monitor',
+      target: 'workspace:D:\\workspace\\CD-QueryPredict', label: 'stall', job: 'm11' })
+    bridge.pump()
+    await waitFor(() => oldAgent.received.length === 1)
+    sessions.push({ id: 'session-new', cwd: 'D:\\workspace\\CD-QueryPredict' })
+    bridge.ingest({ id: 'r:lab:12', remote: 'lab', seq: 12, type: 'monitor',
+      target: 'workspace:D:\\workspace\\CD-QueryPredict', label: 'stall', job: 'm12' })
+    bridge.pump()
+    await waitFor(() => newAgent.received.length === 1)
+    assert.equal(oldAgent.received.length, 1, 'the idle old session gets nothing new')
+    assert.match(textOf(newAgent.received[0].message), /m12/)
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('workspace target with no live session stays pending until one opens there', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const agents = new Map([['session-a', agent]])
+  const sessions = []
+  const bridge = makeBridge(home, agents, { listSessions: () => sessions })
+  const consumed = []
+  bridge.onDelivered = (events) => consumed.push(...events)
+  bridge.start()
+  try {
+    bridge.ingest({ id: 'r:lab:13', remote: 'lab', seq: 13, type: 'monitor',
+      target: 'workspace:D:\\workspace\\CD-QueryPredict', label: 'queue_empty', job: 'm13' })
+    bridge.pump()
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    assert.equal(agent.received.length, 0)
+    assert.equal(bridge.state.workspacePending.length, 1, 'event is held, not dropped')
+    assert.equal(consumed.filter((event) => event.id === 'r:lab:13').length, 1,
+      'the remote cursor may move even while the event is held')
+    sessions.push({ id: 'session-a', cwd: 'D:\\workspace\\CD-QueryPredict' })
+    bridge.pump()
+    await waitFor(() => agent.received.length === 1)
+    assert.equal(bridge.state.workspacePending.length, 0)
+    assert.match(textOf(agent.received[0].message), /m13/)
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('session: target delivers to that session (unknown id stays pending)', async () => {
+  const home = tmpHome()
+  const a = new FakeAgent()
+  const agents = new Map([['session-a', a]])
+  const bridge = makeBridge(home, agents)
+  bridge.start()
+  try {
+    bridge.ingest({ id: 'r:lab:14', remote: 'lab', seq: 14, type: 'monitor',
+      target: 'session:session-a', label: 'stall', job: 'm14' })
+    bridge.pump()
+    await waitFor(() => a.received.length === 1)
+    assert.match(textOf(a.received[0].message), /m14/)
+  } finally {
+    bridge.stop()
+  }
+})
+
 test('session backstop caps wakes even when every job is new', async () => {
   const home = tmpHome()
   const agent = new FakeAgent()

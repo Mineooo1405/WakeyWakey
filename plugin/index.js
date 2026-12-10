@@ -71,6 +71,8 @@ export function apply(ctx, config = {}) {
   const bridge = new WakeyBridge({
     home,
     getAgent: (sessionId) => ctx.agents.get(sessionId),
+    listSessions: () => ctx.sessions.list()
+      .map((session) => ({ id: session.id, cwd: session.header && session.header.cwd })),
     wakeOnSuccess: config.wakeOnSuccess !== false,
     coalesceSeconds: config.coalesceSeconds ?? DEFAULT_COALESCE_SECONDS,
     capPerHour: config.capPerHour ?? DEFAULT_CAP_PER_HOUR,

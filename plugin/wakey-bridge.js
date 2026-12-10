@@ -22,6 +22,20 @@ const LOCK_NAME = 'wakey-plugin.lock'
 const DELIVERED_KEEP = 200
 const CAP_WINDOW_MS = 60 * 60 * 1000
 const MAX_BACKOFF_MS = 30 * 1000
+const SESSION_TARGET_PREFIX = 'session:'
+const WORKSPACE_TARGET_PREFIX = 'workspace:'
+
+/** Compare Windows workspaces case-insensitively, with either slash style. */
+function normalizeWorkspacePath(value) {
+  if (typeof value !== 'string' || !value.trim()) return ''
+  let normalized = value.trim().replace(/\//g, '\\')
+  try {
+    normalized = path.win32.normalize(normalized)
+  } catch {
+    // keep the raw string; a weird path simply never matches a session
+  }
+  return normalized.replace(/\\+$/, '').toLowerCase()
+}
 
 export function logLine(file, message) {
   if (!file) return
@@ -105,12 +119,14 @@ export class WakeyBridge {
   constructor({ home, getAgent, makeMessage, wakeOnSuccess = true, coalesceSeconds = 5,
                 capPerHour = 3, sessionCapPerHour = 20, pollMs = 1000, dryRun = false, logFile = null,
                 log = () => {}, now = () => Date.now(), afterFollowup = null,
+                listSessions = () => [],
                 setTimer = (fn, ms) => setTimeout(fn, ms),
                 clearTimer = (handle) => clearTimeout(handle) }) {
     this.home = home
     this.streamPath = path.join(home, 'events.jsonl')
     this.statePath = path.join(home, STATE_NAME)
     this.getAgent = getAgent
+    this.listSessions = listSessions
     this.makeMessage = makeMessage || buildUserMessage
     this.wakeOnSuccess = wakeOnSuccess
     this.coalesceMs = Math.max(0, coalesceSeconds * 1000)
@@ -160,7 +176,7 @@ export class WakeyBridge {
 
   _fresh() {
     return { offset: 0, pending: {}, wakes: {}, capped: {}, sessionWakes: {}, sessionCapped: {},
-      delivered: [], orphans: 0 }
+      delivered: [], orphans: 0, workspacePending: [] }
   }
 
   loadState() {
@@ -175,6 +191,7 @@ export class WakeyBridge {
         sessionWakes: raw.sessionWakes && typeof raw.sessionWakes === 'object' ? raw.sessionWakes : {},
         sessionCapped: raw.sessionCapped && typeof raw.sessionCapped === 'object' ? raw.sessionCapped : {},
         delivered: Array.isArray(raw.delivered) ? raw.delivered : [],
+        workspacePending: Array.isArray(raw.workspacePending) ? raw.workspacePending : [],
       }
     } catch {
       this.state = this._fresh()
@@ -210,6 +227,7 @@ export class WakeyBridge {
       this.loadState()
       this._readNewEvents()
       this._drainInbox()
+      this._retryWorkspacePending()
       this.saveState()
     } catch (err) {
       this.log(`wakey-dsh: poll failed: ${err.message}`)
@@ -288,7 +306,7 @@ export class WakeyBridge {
     for (const raw of inbox) {
       const event = { ...raw }
       const remote = typeof event.remote === 'string' ? event.remote : ''
-      const session = typeof event.session === 'string' ? event.session : ''
+      let session = typeof event.session === 'string' ? event.session : ''
       const target = typeof event.target === 'string' ? event.target : ''
       // dedupe key per remote stream: the remote namespace plus its seq
       if (remote) {
@@ -296,13 +314,27 @@ export class WakeyBridge {
       } else if (!event.id) {
         event.id = `${event.job || 'job'}:${event.type || 'event'}:${event.ts || this.now()}`
       }
-      if (!session) {
-        // Events carrying a target belong to a non-dsh consumer (e.g. an MCP
-        // server reading the lab stream): never a wake for us, never an orphan.
-        if (target) {
+      if (!session && target) {
+        const resolved = this._resolveTarget(target)
+        if (resolved) {
+          session = resolved
+          event.session = resolved
+        } else if (target.trim().startsWith(WORKSPACE_TARGET_PREFIX)) {
+          // No live dsh session at that cwd yet: hold the event until one opens
+          // there (mirrors the unknown-session behaviour for jobs).
+          if (!this.state.workspacePending.some((item) => item.id === event.id)) {
+            this.state.workspacePending.push(event)
+          }
+          if (remote) consumed.push(event) // the event is held here, cursor may move
+          continue
+        } else {
+          // A bare target is an MCP consumer (e.g. reading the lab stream): never
+          // a wake for us, never an orphan.
           if (remote) consumed.push(event)
           continue
         }
+      }
+      if (!session) {
         this.state.orphans += 1
         if (remote) consumed.push(event) // nothing to route to: let the cursor move
         continue
@@ -321,6 +353,57 @@ export class WakeyBridge {
       this.lastEventAt.set(session, this.now())
     }
     if (this.onDelivered && consumed.length) this.onDelivered(consumed)
+  }
+
+  /**
+   * Resolve a monitor event target to a dsh session id.
+   *
+   * `session:<id>` is literal. `workspace:<path>` picks the newest live dsh
+   * session whose cwd is that path (case/slash-insensitive on Windows). A
+   * workspace with no live session resolves to null so the caller can keep the
+   * event pending; bare targets are MCP consumers and never resolve here.
+   */
+  _resolveTarget(target) {
+    if (typeof target !== 'string') return null
+    const value = target.trim()
+    if (value.startsWith(SESSION_TARGET_PREFIX)) {
+      const id = value.slice(SESSION_TARGET_PREFIX.length).trim()
+      return id || null
+    }
+    if (!value.startsWith(WORKSPACE_TARGET_PREFIX)) return null
+    const wanted = normalizeWorkspacePath(value.slice(WORKSPACE_TARGET_PREFIX.length))
+    if (!wanted) return null
+    const sessions = typeof this.listSessions === 'function' ? this.listSessions() : []
+    // creation order: the newest live session at that cwd comes last
+    for (let index = sessions.length - 1; index >= 0; index -= 1) {
+      const session = sessions[index]
+      if (!session || typeof session.cwd !== 'string') continue
+      if (normalizeWorkspacePath(session.cwd) === wanted) return session.id
+    }
+    return null
+  }
+
+  /** Retry workspace-targeted events held while no session was live there. */
+  _retryWorkspacePending() {
+    const queue = this.state.workspacePending
+    if (!Array.isArray(queue) || queue.length === 0) return
+    const rest = []
+    for (const event of queue) {
+      const resolved = this._resolveTarget(event.target || '')
+      if (!resolved) {
+        rest.push(event)
+        continue
+      }
+      event.session = resolved
+      if (this.state.delivered.includes(event.id)) continue
+      const pendingQueue = this.state.pending[resolved] || []
+      if (pendingQueue.some((item) => item.id === event.id)) continue
+      pendingQueue.push(event)
+      this.state.pending[resolved] = pendingQueue
+      this.lastEventAt = this.lastEventAt || new Map()
+      this.lastEventAt.set(resolved, this.now())
+    }
+    this.state.workspacePending = rest
   }
 
   // -- delivery ------------------------------------------------------------

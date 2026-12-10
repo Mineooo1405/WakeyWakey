@@ -98,6 +98,18 @@ def only(rule: str, **opts) -> dict:
     return {rule: {"enabled": True, **opts}}
 
 
+def test_default_digest_is_attached_to_emitted_events() -> None:
+    """dsh delivery uses the digest text, so every emitted monitor event carries one."""
+    emitted: list = []
+    mon = make_monitor(FakeDocker(), Clock(), emitted)
+    mon._emit({"rule": "queue_empty", "label": "queue_empty", "idle_min": 10.0,
+               "containers": [], "gpus": {}, "util": {}})
+    assert len(emitted) == 1
+    text = emitted[0]["digest"]
+    assert "queue_empty" in text
+    assert "da_orchestrator" in text
+
+
 def test_colbert_cpu_phase_makes_no_stall_and_no_log_silent() -> None:
     """GPU pinned at 0% but the log grows: activity, no stall, no log_silent."""
     docker = FakeDocker()

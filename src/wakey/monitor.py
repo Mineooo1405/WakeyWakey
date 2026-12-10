@@ -32,7 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from wakey import events, guard, rules, state
+from wakey import digest, events, guard, rules, state
 from wakey.util import iso, pid_alive, proc_start, read_json, write_json
 
 DEFAULT_POLL = 60.0
@@ -365,6 +365,8 @@ class Monitor:
         event.setdefault("target", self.config.get("target", ""))
         event.setdefault("project", self.config.get("project", ""))
         event.setdefault("monitor_id", self.job_id)
+        # dsh delivery uses the digest text; the MCP consumer renders its own.
+        event.setdefault("digest", digest.render_monitor_event(event))
         self.emit(event)
 
     def _rule(self, name: str) -> dict[str, Any] | None:
