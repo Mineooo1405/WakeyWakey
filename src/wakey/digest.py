@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import time as _time
@@ -117,14 +118,86 @@ def _fmt_evidence(value: Any) -> str:
     return redact(str(value))[:240]
 
 
+ERROR_HINTS = re.compile(
+    r"(traceback|error|exception|fail|nan|oom|killed|denied|refused|abort)", re.I)
+
+
+def _one_line(value: Any, limit: int = 240) -> str:
+    text = " ".join(redact(str(value or "")).split())
+    return text[:limit]
+
+
+def _last_error_line(lines: list[Any] | None) -> str:
+    cleaned = [_one_line(line) for line in (lines or []) if str(line or "").strip()]
+    for line in reversed(cleaned):
+        if ERROR_HINTS.search(line):
+            return line
+    return cleaned[-1] if cleaned else ""
+
+
+def _monitor_headline(event: dict[str, Any]) -> str:
+    """First digest line: the rule and the numbers/lines that matter, at a glance."""
+    rule = str(event.get("rule") or event.get("label") or "?")
+    evidence = event.get("evidence") or {}
+    containers = [str(c) for c in (event.get("containers") or []) if c]
+    container = str(evidence.get("container") or (containers[0] if containers else ""))
+    if rule == "early_error":
+        matches = evidence.get("matches") or event.get("log_tail") or []
+        line = _one_line(matches[-1]) if matches else _one_line(evidence.get("pattern"))
+        return f"[wakey] early_error in {container or '?'}: {line or '(no line)'}"
+    if rule == "container_exited":
+        if str(evidence.get("status") or "") == "removed":
+            return f"[wakey] container_exited {container} (container removed)"
+        exit_code = evidence.get("exit_code")
+        line = _last_error_line(event.get("log_tail") or []) or _one_line(evidence.get("note"))
+        head = f"[wakey] container_exited {container} exit={exit_code if exit_code is not None else '?'}"
+        return f"{head}: {line}" if line else head
+    if rule == "queue_empty":
+        regex = event.get("name_regex") or "matching"
+        idle = event.get("idle_min", evidence.get("empty_min"))
+        drained = " (watcher drained)" if event.get("drained") else ""
+        return f"[wakey] queue_empty: no {regex} container for {idle} min{drained}"
+    if rule == "stall":
+        idle = evidence.get("idle_min", event.get("idle_min"))
+        return f"[wakey] stall {container or '?'}: gpus at 0% for {idle} min, no new log line"
+    if rule == "log_silent":
+        idle = evidence.get("idle_min", event.get("idle_min"))
+        return f"[wakey] log_silent {container or '?'}: no new log line for {idle} min"
+    if rule == "eta_exceeded":
+        return (f"[wakey] eta_exceeded {container or '?'}: running "
+                f"{evidence.get('running_min')} min (limit {evidence.get('limit_min')} min)")
+    if rule == "watcher_dead":
+        pid_file = evidence.get("pid_file") or "?"
+        age = evidence.get("heartbeat_age_min")
+        tail = f", heartbeat {age} min old" if age is not None else ", no heartbeat"
+        return f"[wakey] watcher_dead: {pid_file} pid {evidence.get('pid')} gone{tail}"
+    if rule == "disk_low":
+        return (f"[wakey] disk_low {evidence.get('path')}: {evidence.get('free_gb')} GB free "
+                f"(< {evidence.get('min_free_gb')} GB)")
+    if rule == "oom_killed":
+        return f"[wakey] oom_killed {container or '?'}"
+    if rule == "restarting":
+        return f"[wakey] restarting {container or '?'}"
+    if rule == "results_ready":
+        globs = ", ".join(_one_line(g, 80) for g in (evidence.get("globs") or []))
+        return f"[wakey] results_ready: {evidence.get('count')} new file(s) under {globs}"
+    return f"[wakey] {rule}: {_one_line(event.get('label') or '')}".rstrip()
+
+
 def render_monitor_event(event: dict[str, Any]) -> str:
-    """Digest for a project-monitor event: which rule fired and its evidence."""
+    """Digest for a project-monitor event: the rule and evidence, essentials first.
+
+    Line 1 is the wake itself (rule, container, the matched or last error line);
+    monitor id, project and target follow on line 2.
+    """
     monitor_id = event.get("monitor_id") or event.get("job_id") or "?"
     rule = event.get("rule") or event.get("label") or "?"
-    lines = [f"wakey monitor {monitor_id} [{event.get('project') or 'project'}]"
-             f"  target: {event.get('target') or '?'}",
-             f"rule: {rule}  label: {event.get('label')}"]
-    if event.get("idle_min") is not None:
+    lines = [_monitor_headline(event),
+             f"monitor: {monitor_id}  rule: {rule}"
+             f"  project: {event.get('project') or '-'}"
+             f"  target: {event.get('target') or '?'}"]
+    headline_used_idle = rule in ("queue_empty", "stall", "log_silent", "eta_exceeded")
+    if event.get("idle_min") is not None and not headline_used_idle:
         lines.append(f"idle: {event.get('idle_min')} min")
     containers = event.get("containers") or []
     lines.append("containers: " + (", ".join(str(c) for c in containers)

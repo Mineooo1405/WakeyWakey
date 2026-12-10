@@ -387,6 +387,7 @@ class Monitor:
         event.setdefault("target", self.config.get("target", ""))
         event.setdefault("project", self.config.get("project", ""))
         event.setdefault("monitor_id", self.job_id)
+        event.setdefault("name_regex", self.config.get("name_regex", ""))
         # dsh delivery uses the digest text; the MCP consumer renders its own.
         event.setdefault("digest", digest.render_monitor_event(event))
         self.emit(event)
@@ -533,7 +534,9 @@ class Monitor:
         if self.state.armed_empty and idle_min >= float(cfg.get("empty_min") or 10.0):
             self.state.armed_empty = False
             event = self._emit_rule("queue_empty", now, idle_min=round(idle_min, 1),
-                                    evidence={"empty_min": cfg.get("empty_min")})
+                                    drained=bool(self.state.drained_seen),
+                                    evidence={"empty_min": cfg.get("empty_min"),
+                                              "drained": bool(self.state.drained_seen)})
             return [event] if event else []
         return []
 

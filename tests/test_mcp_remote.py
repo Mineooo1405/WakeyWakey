@@ -97,7 +97,7 @@ def test_call_tool_uses_feed_and_renders_monitor_digest(tmp_path: Path) -> None:
     set_remote_feed(feed(tmp_path, ssh, "da_a"))
     try:
         text = call_tool("wait_for_event", {"timeout_s": 1})
-        assert "wakey monitor m1" in text and "label: stall" in text
+        assert "[wakey] stall da_x" in text and "monitor: m1" in text
         assert "da_x" in text and "line one" in text
         assert "digest of j9" in call_tool("job_digest", {"job_id": "j9"})
         assert "j1 running" in call_tool("list_jobs", {})

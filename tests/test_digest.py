@@ -3,7 +3,7 @@ import json
 import time
 
 from wakey import state
-from wakey.digest import build_digest, render_digest
+from wakey.digest import build_digest, render_digest, render_monitor_event
 
 
 def _seed(directory, log_lines, argv=None, env=None, status="failed", exit_code=1):
@@ -94,3 +94,47 @@ def test_gpu_line_only_for_gpu_signals(wakey_home, monkeypatch) -> None:
     spec["env"] = {"CUDA_VISIBLE_DEVICES": "0"}
     state.save_spec(directory, spec)
     assert build_digest(directory)["gpu"] == ["gpu0 fake 1/2 MiB util=3%"]
+
+def _monitor_event(**overrides):
+    event = {"rule": "queue_empty", "label": "queue_empty", "monitor_id": "m1",
+             "project": "dense", "target": "workspace:D:\\workspace\\CD-QueryPredict",
+             "name_regex": "^da_", "containers": [], "gpus": {}, "util": {},
+             "idle_min": 11.0, "drained": True, "evidence": {"empty_min": 10.0}}
+    event.update(overrides)
+    return event
+
+
+def test_monitor_digest_queue_empty_headline_first() -> None:
+    text = render_monitor_event(_monitor_event())
+    first = text.splitlines()[0]
+    assert first == ("[wakey] queue_empty: no ^da_ container for 11.0 min (watcher drained)"), text
+    assert "monitor: m1" in text.splitlines()[1]
+    assert "target: workspace:D:\\workspace\\CD-QueryPredict" in text.splitlines()[1]
+
+
+def test_monitor_digest_early_error_shows_matched_line() -> None:
+    event = _monitor_event(
+        rule="early_error", label="early_error", containers=["da_colbert_smoke"],
+        evidence={"container": "da_colbert_smoke", "pattern": "Traceback",
+                  "matches": ["Traceback (most recent call last):"]},
+        log_tail=["Traceback (most recent call last):"])
+    first = render_monitor_event(event).splitlines()[0]
+    assert first == "[wakey] early_error in da_colbert_smoke: Traceback (most recent call last):"
+
+
+def test_monitor_digest_container_exited_shows_exit_and_last_error() -> None:
+    event = _monitor_event(
+        rule="container_exited", label="container_exited", containers=["da_x"],
+        evidence={"container": "da_x", "exit_code": 1, "status": "exited"},
+        log_tail=["step 1", "RuntimeError: boom"])
+    first = render_monitor_event(event).splitlines()[0]
+    assert first == "[wakey] container_exited da_x exit=1: RuntimeError: boom"
+
+
+def test_monitor_digest_container_removed_has_no_exit_code() -> None:
+    event = _monitor_event(
+        rule="container_exited", label="container_exited", containers=["da_y"],
+        evidence={"container": "da_y", "exit_code": None, "status": "removed",
+                  "note": "exit code unknown (container removed)"})
+    first = render_monitor_event(event).splitlines()[0]
+    assert first == "[wakey] container_exited da_y (container removed)"

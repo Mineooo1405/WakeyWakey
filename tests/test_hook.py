@@ -55,7 +55,7 @@ def test_pending_event_blocks_with_copilot_decision(monkeypatch, capsys) -> None
     out = capsys.readouterr().out
     payload = json.loads(out)
     assert payload["decision"] == "block"
-    assert "wakey monitor m1" in payload["reason"]
+    assert "monitor: m1" in payload["reason"]
     assert "rule: stall" in payload["reason"]
     assert "evidence:" in payload["reason"]
     assert "container: da_x" in payload["reason"]
@@ -70,7 +70,7 @@ def test_exit2_format_uses_stderr(monkeypatch, capsys) -> None:
     assert code == 2
     out, err = capsys.readouterr()
     assert out == ""
-    assert "wakey monitor m1" in err
+    assert "monitor: m1" in err
 
 
 def test_wait_is_clamped(monkeypatch) -> None:
