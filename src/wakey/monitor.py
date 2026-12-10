@@ -96,7 +96,7 @@ def select_containers(names: list[str], name_regex: str, exclude: list[str]) -> 
 _INSPECT_FORMAT = ("{{.LogPath}}|{{json .State.Running}}|{{json .State.Status}}|"
                    "{{json .State.OOMKilled}}|{{json .State.Restarting}}|"
                    "{{.State.StartedAt}}|{{json .State.ExitCode}}|{{.State.FinishedAt}}|"
-                   "{{json .HostConfig.DeviceRequests}}|{{json .Config.Env}}")
+                   "{{json .HostConfig.DeviceRequests}}|{{json .Config.Env}}|{{.Id}}")
 
 
 def inspect_container(runner: Runner, name: str) -> dict[str, Any]:
@@ -104,11 +104,11 @@ def inspect_container(runner: Runner, name: str) -> dict[str, Any]:
     proc = runner.run(["docker", "inspect", "-f", _INSPECT_FORMAT, name])
     if proc.returncode != 0:
         raise MonitorError(f"docker inspect {name} failed: {_text(proc).strip()[-300:]}")
-    parts = _text(proc).strip().split("|", 9)
-    if len(parts) != 10:
+    parts = _text(proc).strip().split("|", 10)
+    if len(parts) != 11:
         raise MonitorError(f"unexpected docker inspect output for {name}: {_text(proc)[:200]!r}")
     (log_path, running_raw, status_raw, oom_raw, restart_raw, started_raw,
-     exit_raw, finished_raw, requests_raw, env_raw) = parts
+     exit_raw, finished_raw, requests_raw, env_raw, id_raw) = parts
     return {"log_path": log_path.strip(),
             "running": _json_bool(running_raw),
             "status": status_raw.strip().strip('"'),
@@ -118,7 +118,8 @@ def inspect_container(runner: Runner, name: str) -> dict[str, Any]:
             "exit_code": _json_int(exit_raw),
             "finished_at": finished_raw.strip(),
             "device_requests": _json_list(requests_raw),
-            "env": _json_list(env_raw)}
+            "env": _json_list(env_raw),
+            "id": id_raw.strip()}
 
 
 def _json_int(raw: str) -> int | None:
@@ -465,8 +466,9 @@ class Monitor:
             for key in list(mapping):
                 if key not in infos:
                     del mapping[key]
+        live_ids = {str(info.get("id") or "") for info in infos.values()}
         for key in list(self.state.early_armed):
-            if key not in infos:
+            if key not in live_ids and key not in infos:
                 del self.state.early_armed[key]
 
         self._save(now)
@@ -654,26 +656,30 @@ class Monitor:
             fresh = (activity.get(name) or {}).get("fresh") or []
             if not fresh:
                 continue
-            start_key = infos[name].get("started_at", "")
-            entry = self.state.early_armed.get(name)
-            if entry is None or entry.get("started_at") != start_key:
-                entry = {"started_at": start_key, "patterns": []}
-                self.state.early_armed[name] = entry
-            hit_pattern = None
+            cid = str(infos[name].get("id") or "") or f"name:{name}"
+            entry = self.state.early_armed.get(cid)
+            if entry is None:
+                entry = {"pattern": None, "count": 0}
+                self.state.early_armed[cid] = entry
+            first_hit = None
             hits: list[str] = []
             for pattern in patterns:
                 matched = [text for _, text in fresh if pattern.search(text)]
-                if matched and pattern.pattern not in entry["patterns"]:
-                    hit_pattern = pattern.pattern
+                if not matched:
+                    continue
+                entry["count"] = int(entry.get("count") or 0) + len(matched)
+                if entry.get("pattern") is None:
+                    entry["pattern"] = pattern.pattern
+                    first_hit = pattern.pattern
                     hits = matched
-                    break
-            if hit_pattern is None:
+            if first_hit is None:
                 continue
-            entry["patterns"].append(hit_pattern)
             event = self._emit_rule(
                 "early_error", now,
-                evidence={"container": name, "pattern": hit_pattern,
-                          "matches": hits[-TAIL_LINES:]},
+                evidence={"container": name, "pattern": first_hit,
+                          "matches": hits[-TAIL_LINES:],
+                          "container_id": cid,
+                          "match_count": int(entry.get("count") or 0)},
                 log_tail=hits[-TAIL_LINES:])
             if event:
                 emitted.append(event)
@@ -903,13 +909,17 @@ class Monitor:
                 # inspect raced docker ps: it is still up, keep tracking it
                 self.state.running.append(name)
                 continue
+            entry = self.state.early_armed.pop(str(info.get("id") or ""), None)
+            early_count = int((entry or {}).get("count") or 0)
+            evidence = {"container": name,
+                        "exit_code": info.get("exit_code"),
+                        "status": info.get("status") or "exited",
+                        "started_at": info.get("started_at"),
+                        "finished_at": info.get("finished_at")}
+            if early_count:
+                evidence["early_error_matches"] = early_count
             event = self._emit_rule(
-                "container_exited", now,
-                evidence={"container": name,
-                          "exit_code": info.get("exit_code"),
-                          "status": info.get("status") or "exited",
-                          "started_at": info.get("started_at"),
-                          "finished_at": info.get("finished_at")},
+                "container_exited", now, evidence=evidence,
                 log_tail=self._tail(name))
             if event:
                 emitted.append(event)

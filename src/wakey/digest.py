@@ -151,7 +151,14 @@ def _monitor_headline(event: dict[str, Any]) -> str:
         exit_code = evidence.get("exit_code")
         line = _last_error_line(event.get("log_tail") or []) or _one_line(evidence.get("note"))
         head = f"[wakey] container_exited {container} exit={exit_code if exit_code is not None else '?'}"
-        return f"{head}: {line}" if line else head
+        suffix = ""
+        try:
+            early_count = int(evidence.get("early_error_matches") or 0)
+        except (TypeError, ValueError):
+            early_count = 0
+        if early_count:
+            suffix = f"; early_error matched {early_count} times"
+        return f"{head}: {line}{suffix}" if line else f"{head}{suffix}"
     if rule == "queue_empty":
         regex = event.get("name_regex") or "matching"
         idle = event.get("idle_min", evidence.get("empty_min"))

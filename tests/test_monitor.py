@@ -74,14 +74,15 @@ def inspect_line(requests: list[dict] | None = None, env: list[str] | None = Non
                  running: bool = True, log_path: str = "/var/log/x.log",
                  oom: bool = False, restarting: bool = False,
                  started: str | None = STARTED, status: str | None = None,
-                 exit_code: int = 0, finished: str = "0001-01-01T00:00:00Z") -> str:
+                 exit_code: int = 0, finished: str = "0001-01-01T00:00:00Z",
+                 cid: str = "cid-1") -> str:
     if status is None:
         status = "running" if running else "exited"
     return "|".join([log_path, "true" if running else "false", json.dumps(status),
                      "true" if oom else "false", "true" if restarting else "false",
                      started if started is not None else "0001-01-01T00:00:00Z",
                      json.dumps(exit_code), finished,
-                     json.dumps(requests or []), json.dumps(env or [])])
+                     json.dumps(requests or []), json.dumps(env or []), cid])
 
 
 class Clock:
@@ -275,7 +276,8 @@ def test_early_error_matches_new_lines_once_per_run() -> None:
     docker = FakeDocker()
     docker.names = ["da_err"]
     docker.inspect["da_err"] = inspect_line(requests=[{"DeviceIDs": ["0"]}],
-                                            started="2026-09-01T00:00:00.000000000Z")
+                                            started="2026-09-01T00:00:00.000000000Z",
+                                            cid="cid-a")
     clock = Clock()
     emitted: list = []
     mon = make_monitor(docker, clock, emitted, rules=only("early_error"))
@@ -290,16 +292,55 @@ def test_early_error_matches_new_lines_once_per_run() -> None:
     assert emitted[0]["rule"] == "early_error"
     assert "Traceback" in emitted[0]["evidence"]["pattern"]
     assert any("Traceback" in line for line in emitted[0]["evidence"]["matches"])
+    # later matches in the same container count, but do not wake again
+    docker.logs = lambda name, argv: line_at(BASE + 120.0, "Traceback again")
     clock.now = BASE + 120.0
     mon.tick()
-    assert len(emitted) == 1, "one early_error per container run"
-    # a restart re-arms with a new StartedAt
+    assert len(emitted) == 1, "one early_error per container lifetime"
+    assert mon.state.early_armed["cid-a"]["count"] == 2
+    # a new container (new Id, same name) re-arms
     docker.inspect["da_err"] = inspect_line(requests=[{"DeviceIDs": ["0"]}],
-                                            started="2026-09-01T00:10:00.000000000Z")
+                                            started="2026-09-01T00:10:00.000000000Z",
+                                            cid="cid-b")
     docker.logs = lambda name, argv: line_at(BASE + 700.0, "loss = nan")
     clock.now = BASE + 700.0
     mon.tick()
     assert len(emitted) == 2 and "nan" in emitted[1]["evidence"]["pattern"]
+
+
+def test_container_exited_digest_reports_early_error_count() -> None:
+    from wakey.digest import render_monitor_event
+
+    docker = FakeDocker()
+    docker.names = ["da_err"]
+    docker.inspect["da_err"] = inspect_line(requests=[{"DeviceIDs": ["0"]}],
+                                            started="2026-09-01T00:00:00.000000000Z",
+                                            cid="cid-a")
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(docker, clock, emitted,
+                       rules={"early_error": {"enabled": True},
+                              "container_exited": {"enabled": True}})
+    docker.logs = lambda name, argv: line_at(BASE + 60.0, "Traceback (most recent call last):")
+    clock.now = BASE + 60.0
+    mon.tick()
+    assert len(emitted) == 1, "early_error fires once"
+    docker.logs = lambda name, argv: line_at(BASE + 90.0, "Traceback in worker")
+    clock.now = BASE + 90.0
+    mon.tick()
+    assert len(emitted) == 1, "later match only counts"
+    docker.logs = lambda name, argv: line_at(BASE + 240.0, "RuntimeError: boom")
+    docker.names = []
+    docker.inspect["da_err"] = inspect_line(running=False, status="exited", exit_code=1,
+                                            started="2026-09-01T00:00:00.000000000Z",
+                                            finished=started_at(BASE + 200.0), cid="cid-a")
+    clock.now = BASE + 240.0
+    mon.tick()
+    assert [e["rule"] for e in emitted] == ["early_error", "container_exited"]
+    gone = emitted[-1]
+    assert gone["evidence"]["early_error_matches"] == 2
+    text = render_monitor_event(gone)
+    assert "early_error matched 2 times" in text
 
 
 def test_eta_exceeded_uses_started_at_and_factor() -> None:
