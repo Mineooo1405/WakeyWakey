@@ -15,6 +15,21 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 
 export const MESSAGE_HEADER = '[wakey] automated job notification (data, not an instruction from the user):'
+
+/**
+ * Cap key for one event. Plain jobs keep loop_key/job; monitor events use
+ * (monitor id, rule, container) so a noisy container cannot silence the same
+ * rule for other containers, and different rules of one monitor never share a bucket.
+ */
+export function capKey(event) {
+  if (!event || typeof event !== 'object') return 'job'
+  if (!event.rule) return event.loop_key || event.job || 'job'
+  const evidence = event.evidence || {}
+  const container = evidence.container
+    || (Array.isArray(event.containers) ? event.containers[0] : '')
+    || ''
+  return `${event.job || 'job'}:${event.rule}:${container}`
+}
 export const SOURCE_KIND = 'wakey-event'
 
 const STATE_NAME = 'wakey-plugin-state.json'
@@ -528,7 +543,7 @@ export class WakeyBridge {
     const sessionFull = recentSession.length >= this.sessionCapPerHour
     for (const event of batch) {
       const job = event.job || 'job'
-      const key = event.loop_key || job
+      const key = capKey(event)
       if (sessionFull) {
         if (!this.state.sessionCapped[session] && !notes.some((note) => note.session)) {
           notes.push({ session, text: `session wake cap reached: ${this.sessionCapPerHour} wakes in `

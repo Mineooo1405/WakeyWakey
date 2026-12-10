@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { MESSAGE_HEADER, WakeyBridge, acquireLockFile, releaseLockFile } from '../wakey-bridge.js'
+import { MESSAGE_HEADER, WakeyBridge, acquireLockFile, capKey, releaseLockFile } from '../wakey-bridge.js'
 
 function tmpHome() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'wakey-dsh-'))
@@ -537,6 +537,69 @@ test('session backstop caps wakes even when every job is new', async () => {
     appendEvent(home, makeEvent('session-a', 's-4'))
     await new Promise((resolve) => setTimeout(resolve, 200))
     assert.equal(agent.received.length, 3, 'suppressed after the session cap')
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('capKey: monitor events split by rule and container', () => {
+  assert.equal(capKey({ job: 'm1', rule: 'queue_empty', containers: [] }), 'm1:queue_empty:')
+  assert.equal(capKey({ job: 'm1', rule: 'early_error', evidence: { container: 'da_x' } }),
+    'm1:early_error:da_x')
+  assert.equal(capKey({ job: 'm1', rule: 'container_exited', containers: ['da_x'] }),
+    'm1:container_exited:da_x')
+  assert.equal(capKey({ job: 'j1', loop_key: 'loop-x' }), 'loop-x')
+  assert.equal(capKey({ job: 'j1' }), 'j1')
+})
+
+test('monitor events with different rules/containers never share a cap bucket', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const bridge = makeBridge(home, new Map([['session-a', agent]]), { capPerHour: 3 })
+  bridge.start()
+  try {
+    const events = [
+      makeEvent('session-a', 'm1', { type: 'monitor', rule: 'queue_empty', containers: [],
+        evidence: { empty_min: 10 }, digest: 'wakey monitor m1\nqueue_empty' }),
+      makeEvent('session-a', 'm1', { type: 'monitor', rule: 'early_error', containers: ['da_x'],
+        evidence: { container: 'da_x', pattern: 'Traceback' },
+        digest: 'wakey monitor m1\nearly_error' }),
+      makeEvent('session-a', 'm1', { type: 'monitor', rule: 'container_exited', containers: ['da_x'],
+        evidence: { container: 'da_x', exit_code: 1 }, digest: 'wakey monitor m1\ncontainer_exited' }),
+    ]
+    for (let index = 0; index < events.length; index += 1) {
+      appendEvent(home, events[index])
+      await waitFor(() => agent.received.length === index + 1)
+    }
+    assert.deepEqual(agent.received.map((item) => item.via),
+      ['followup', 'followup', 'followup'], 'three separate keys, none capped')
+    assert.equal(bridge.state.wakes['m1:queue_empty:'].length, 1)
+    assert.equal(bridge.state.wakes['m1:early_error:da_x'].length, 1)
+    assert.equal(bridge.state.wakes['m1:container_exited:da_x'].length, 1)
+    assert.ok(!bridge.state.capped['m1:early_error:da_x'])
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('same monitor, rule and container is capped after capPerHour', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const bridge = makeBridge(home, new Map([['session-a', agent]]), { capPerHour: 3 })
+  bridge.start()
+  try {
+    for (let index = 1; index <= 3; index += 1) {
+      appendEvent(home, makeEvent('session-a', 'm1', { type: 'monitor', rule: 'early_error',
+        containers: ['da_x'], evidence: { container: 'da_x' },
+        digest: `wakey monitor m1\nearly_error ${index}` }))
+      await waitFor(() => agent.received.length === index)
+    }
+    appendEvent(home, makeEvent('session-a', 'm1', { type: 'monitor', rule: 'early_error',
+      containers: ['da_x'], evidence: { container: 'da_x' },
+      digest: 'wakey monitor m1\nearly_error 4' }))
+    await waitFor(() => agent.received.length === 4)
+    assert.match(textOf(agent.received[3].message), /wake cap reached for m1:early_error:da_x/)
+    assert.ok(!textOf(agent.received[3].message).includes('early_error 4'))
   } finally {
     bridge.stop()
   }

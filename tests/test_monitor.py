@@ -650,3 +650,22 @@ def test_finalize_refuses_a_live_monitor(monkeypatch) -> None:
     monkeypatch.setattr(monitor, "pid_alive", lambda *_a: True)
     with pytest.raises(monitor.MonitorError):
         monitor.finalize("m-live-0001")
+
+def test_cap_is_per_rule_and_per_container() -> None:
+    """One noisy container must not silence the same rule for other containers,
+    and different rules for one container must not share a bucket."""
+    emitted: list = []
+    mon = make_monitor(FakeDocker(), Clock(), emitted)
+    mon.config["cap_per_rule_per_hour"] = 3
+    for index in range(3):
+        assert mon._emit_rule("early_error", 1000.0 + index,
+                              evidence={"container": "da_a"}) is not None
+    assert mon._emit_rule("early_error", 1010.0, evidence={"container": "da_a"}) is None
+    assert mon._emit_rule("early_error", 1010.0, evidence={"container": "da_b"}) is not None
+    assert mon._emit_rule("container_exited", 1010.0,
+                          evidence={"container": "da_a", "exit_code": 1}) is not None
+    assert mon._emit_rule("queue_empty", 1010.0, evidence={"empty_min": 10}) is not None
+    assert "early_error|da_a" in mon.state.rule_wakes
+    assert "early_error|da_b" in mon.state.rule_wakes
+    assert "container_exited|da_a" in mon.state.rule_wakes
+    assert len(emitted) == 6

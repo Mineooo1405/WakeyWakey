@@ -395,16 +395,22 @@ class Monitor:
     def _rule(self, name: str) -> dict[str, Any] | None:
         return rules.enabled_rule(self.config, name)
 
-    def _cap_ok(self, rule: str, now: float) -> bool:
+    def _cap_ok(self, rule: str, now: float, container: str = "") -> bool:
+        """Cap is per rule and per container: one noisy container must not silence
+        the same rule for every other container in the project."""
         cap = int(float(self.config.get("cap_per_rule_per_hour") or 0))
         if cap <= 0:
             return True
-        stamps = [t for t in self.state.rule_wakes.get(rule, []) if t > now - CAP_WINDOW_S]
-        self.state.rule_wakes[rule] = stamps
+        key = f"{rule}|{container}" if container else rule
+        stamps = [t for t in self.state.rule_wakes.get(key, []) if t > now - CAP_WINDOW_S]
+        self.state.rule_wakes[key] = stamps
         return len(stamps) < cap
 
     def _emit_rule(self, rule: str, now: float, **fields: Any) -> dict[str, Any] | None:
-        if not self._cap_ok(rule, now):
+        evidence = fields.get("evidence") or {}
+        containers = fields.get("containers") or []
+        container = str(evidence.get("container") or (containers[0] if containers else ""))
+        if not self._cap_ok(rule, now, container):
             return None
         event: dict[str, Any] = {"label": rule, "rule": rule}
         event.update(fields)
@@ -413,7 +419,8 @@ class Monitor:
         event.setdefault("util", {})
         event.setdefault("log_tail", [])
         self._emit(event)
-        self.state.rule_wakes.setdefault(rule, []).append(now)
+        key = f"{rule}|{container}" if container else rule
+        self.state.rule_wakes.setdefault(key, []).append(now)
         return event
 
     # -- one poll ----------------------------------------------------------
@@ -994,8 +1001,11 @@ def monitor_status() -> str:
             note = ("  gpu mapping unknown for " + ", ".join(unknown)
                     + ": stall events disabled for it")
         wakes = data.get("rule_wakes") or {}
-        fired = ", ".join(f"{name}={len(stamps)}" for name, stamps in sorted(wakes.items())
-                          if stamps)
+        totals: dict[str, int] = {}
+        for name, stamps in wakes.items():
+            totals[name.split("|", 1)[0]] = totals.get(name.split("|", 1)[0], 0) + len(stamps or [])
+        fired = ", ".join(f"{name}={count}" for name, count in sorted(totals.items())
+                          if count)
         rows.append(f"monitor {meta['id']} status={status} "
                     f"target={meta.get('target', '')} "
                     f"regex={(meta.get('params') or {}).get('name_regex', '')} "
