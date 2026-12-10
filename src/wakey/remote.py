@@ -141,6 +141,50 @@ def remove_remote(home: Path | None, name: str) -> dict[str, dict[str, Any]]:
 # command construction
 # ---------------------------------------------------------------------------
 
+def read_cmd_file(path: str | Path) -> list[str]:
+    """Read server argv from a file: a JSON list or one argv per line.
+
+    This exists so a PowerShell-split string never reaches the server: the
+    laptop reads real argv tokens and :func:`ssh_exec` quotes them itself.
+    """
+    text = Path(path).read_text(encoding="utf-8")
+    stripped = text.strip()
+    if not stripped:
+        raise RemoteError(f"command file {path} is empty")
+    if stripped.startswith("["):
+        try:
+            data = json.loads(stripped)
+        except ValueError as err:
+            raise RemoteError(f"command file {path} is not valid JSON: {err}") from err
+        if not isinstance(data, list) or not all(isinstance(item, str) for item in data):
+            raise RemoteError(f"command file {path} must hold a JSON list of strings")
+        return list(data)
+    return [line.strip() for line in text.splitlines()
+            if line.strip() and not line.strip().startswith("#")]
+
+
+def run_args(command: list[str], job_name: str = "", cwd: str | None = None,
+             test: bool = False, session: str = "") -> list[str]:
+    """The exact ``wakey.pyz`` argv used for ``remote run`` (shared with tests)."""
+    args = ["run"]
+    if job_name:
+        args += ["--name", job_name]
+    if test:
+        args += ["--test"]
+    if session:
+        args += ["--session", session]
+    if cwd:
+        args += ["--cwd", cwd]
+    args += ["--", *command]
+    return args
+
+
+def stream_once_args(after: int) -> list[str]:
+    """The exact ``wakey.pyz`` argv used for one ``--once`` stream poll."""
+    return ["stream", "--once", "--after", str(int(after)),
+            "--client-host", CLIENT_HOST]
+
+
 def ssh_argv(remote: dict[str, Any]) -> list[str]:
     port = remote.get("port")
     argv = ["ssh", *[str(item) for item in DEFAULT_SSH_OPTIONS]]
@@ -409,16 +453,7 @@ def run_command(name: str, command: list[str], job_name: str = "",
                 cwd: str | None = None, test: bool = False) -> dict[str, Any]:
     remote = get(name)
     session = os.environ.get(state.ENV_SESSION) or ""
-    args = ["run"]
-    if job_name:
-        args += ["--name", job_name]
-    if test:
-        args += ["--test"]
-    if session:
-        args += ["--session", session]
-    if cwd:
-        args += ["--cwd", cwd]
-    args += ["--", *command]
+    args = run_args(command, job_name=job_name, cwd=cwd, test=test, session=session)
     proc = ssh_exec(remote, args)
     job_id = job_id_from(proc.stdout)
     if proc.returncode != 0 or job_id is None:
@@ -429,11 +464,20 @@ def run_command(name: str, command: list[str], job_name: str = "",
             "stdout": proc.stdout, "stderr": proc.stderr}
 
 
-def watch_command(name: str, container: str, job_name: str = "") -> dict[str, Any]:
-    remote = get(name)
-    args = ["watch", "--container", container]
+def watch_server_args(container: str = "", job_name: str = "") -> list[str]:
+    """Server-side argv for ``wakey watch`` on a container (no session)."""
+    args: list[str] = []
+    if container:
+        args += ["--container", container]
     if job_name:
         args += ["--name", job_name]
+    return args
+
+
+def watch_command(name: str, server_args: list[str]) -> dict[str, Any]:
+    """Run ``wakey watch`` on the server with *server_args* (session appended)."""
+    remote = get(name)
+    args = ["watch", *server_args]
     session = os.environ.get(state.ENV_SESSION) or ""
     if session:
         args += ["--session", session]
@@ -447,9 +491,7 @@ def poll_event(remote: dict[str, Any], *, after: int, job_id: str,
     """Poll the remote stream until *job_id*'s event shows up (or timeout)."""
     deadline = time.time() + timeout
     while time.time() < deadline:
-        proc = ssh_exec(remote, ["stream", "--once", "--after", str(int(after)),
-                                 "--client-host", CLIENT_HOST],
-                        timeout=30.0)
+        proc = ssh_exec(remote, stream_once_args(after), timeout=30.0)
         for line in (proc.stdout or "").splitlines():
             try:
                 event = json.loads(line)
@@ -487,8 +529,7 @@ def smoke(remote: dict[str, Any], *, session: str = "", timeout: float = 90.0,
           log=print) -> dict[str, Any]:
     """Launch a CPU smoke job and wait until its event is readable locally."""
     name = "smoke-" + time.strftime("%H%M%S")
-    proc = ssh_exec(remote, ["stream", "--once", "--after", "999999999",
-                             "--client-host", CLIENT_HOST], timeout=30.0)
+    proc = ssh_exec(remote, stream_once_args(999999999), timeout=30.0)
     cursor = 0
     for line in (proc.stdout or "").splitlines():
         try:

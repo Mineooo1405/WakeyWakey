@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import subprocess
@@ -5,7 +6,7 @@ import sys
 import time
 from pathlib import Path
 
-from wakey import events, state, supervisor
+from wakey import events, state, stream, supervisor
 
 
 def test_append_stream_writes_one_parseable_line(tmp_path, monkeypatch):
@@ -106,3 +107,52 @@ def test_stream_is_not_written_without_a_session(tmp_path, monkeypatch):
         time.sleep(0.1)
     assert lines, "expected the stream line even without a session (the plugin skips it)"
     assert json.loads(lines[-1])["session"] == ""
+
+
+# -- S5: one live stream per laptop, via a lease -----------------------------
+
+def test_lease_check_recognises_other_owners(tmp_path, monkeypatch):
+    monkeypatch.setenv("WAKEY_HOME", str(tmp_path))
+    stream._take_lease("HOST-A")
+    assert stream._holds_lease("HOST-A")
+    state.lease_path("HOST-A").write_text(
+        json.dumps({"pid": os.getpid() + 1, "start": 1}), encoding="utf-8")
+    assert not stream._holds_lease("HOST-A")
+    assert stream.lease_taken_by("HOST-A") is not None
+
+
+def test_once_stream_does_not_take_the_lease(tmp_path, monkeypatch):
+    monkeypatch.setenv("WAKEY_HOME", str(tmp_path))
+    stream.follow(0, out=io.StringIO(), once=True, client_host="HOST-B")
+    assert not state.lease_path("HOST-B").exists()
+
+
+def test_stream_exits_when_another_stream_takes_over(tmp_path, monkeypatch):
+    monkeypatch.setenv("WAKEY_HOME", str(tmp_path))
+    calls = {"n": 0}
+
+    def sleep(_seconds: float) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            state.lease_path("HOST-C").write_text(
+                json.dumps({"pid": os.getpid() + 5, "start": 1}), encoding="utf-8")
+
+    out = io.StringIO()
+    assert stream.follow(0, out=out, once=False, client_host="HOST-C",
+                         sleep=sleep, clock=lambda: 0.0) == 0
+
+
+def test_stream_stops_cleanly_when_stdout_closes(tmp_path, monkeypatch):
+    monkeypatch.setenv("WAKEY_HOME", str(tmp_path))
+    events_path = tmp_path / "events.jsonl"
+    events_path.write_text(json.dumps({"seq": 1, "type": "finished"}) + "\n",
+                           encoding="utf-8")
+
+    class Broken:
+        def write(self, _text: str) -> int:
+            raise BrokenPipeError()
+
+        def flush(self) -> None:
+            return None
+
+    assert stream.follow(0, out=Broken(), once=True, client_host="") == 0

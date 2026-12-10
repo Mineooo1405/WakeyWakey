@@ -69,6 +69,15 @@ def build_digest(directory: Path, with_gpu: bool = True) -> dict[str, Any]:
     command = " ".join(str(part) for part in argv) if argv else str(meta.get("command") or "")
     status = str(meta.get("status") or "running")
     exit_code = meta.get("exit_code")
+    label = str(meta.get("label") or last.get("label") or "")
+    # A GPU line is noise for a plain failure: keep it for GPU-signalling labels
+    # or when the job asked for GPUs explicitly, and never for unrelated jobs.
+    job_env = spec.get("env") or {}
+    want_gpu = bool(with_gpu) and (
+        label in ("oom", "cuda_error")
+        or bool(job_env.get("CUDA_VISIBLE_DEVICES"))
+        or bool(os.environ.get("CUDA_VISIBLE_DEVICES"))
+    )
 
     log = Path(str(spec["log"])) if spec.get("log") else state.log_path(directory)
     return {
@@ -81,12 +90,12 @@ def build_digest(directory: Path, with_gpu: bool = True) -> dict[str, Any]:
         "status": status,
         "exit_code": exit_code,
         "duration_s": round(max(0.0, duration), 1),
-        "label": str(meta.get("label") or last.get("label") or ""),
+        "label": label,
         "error_line": redact(str(meta.get("error_line") or last.get("error_line") or "")),
         "hint": redact(str(meta.get("hint") or last.get("hint") or "")),
         "env": {key: redact(str(value))
                 for key, value in whitelisted_env(spec.get("env") or {}).items()},
-        "gpu": gpu_snapshot() if with_gpu else [],
+        "gpu": gpu_snapshot() if want_gpu else [],
         "tail": [redact(line)[:LINE_MAX] for line in _log_tail(log)],
         "event_count": len(job_events),
         "pid": meta.get("pid"),

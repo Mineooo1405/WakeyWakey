@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from wakey import remote, remote_install
+from wakey import guard, remote, remote_install
 
 _REAL_SSH_SHELL = remote.ssh_shell
 
@@ -296,10 +296,33 @@ def test_watch_command_argv(fake, monkeypatch):
     monkeypatch.setattr(remote, "ssh_exec",
                         lambda spec, args, *, timeout=120.0: (calls.append(list(args)) or cp(0, "job: j3\n")))
     monkeypatch.setenv("DSH_SESSION_ID", "sess-9")
-    remote.watch_command("lab", "trainer", job_name="w")
+    server_args = remote.watch_server_args("trainer", "w")
+    remote.watch_command("lab", server_args)
     assert calls[0][:3] == ["watch", "--container", "trainer"]
     assert "--name" in calls[0]
     assert "sess-9" in calls[0]
+
+
+def test_run_args_and_stream_once_args_are_the_pyz_argv():
+    assert remote.run_args(["sleep", "1"], job_name="j", cwd="/tmp", test=True,
+                           session="s") == ["run", "--name", "j", "--test",
+                                            "--session", "s", "--cwd", "/tmp", "--",
+                                            "sleep", "1"]
+    assert remote.stream_once_args(4) == ["stream", "--once", "--after", "4",
+                                          "--client-host", remote.CLIENT_HOST]
+
+
+def test_read_cmd_file_json_and_lines(tmp_path):
+    as_json = tmp_path / "cmd.json"
+    as_json.write_text('["python3", "-c", "print(1)"]', encoding="utf-8")
+    assert remote.read_cmd_file(as_json) == ["python3", "-c", "print(1)"]
+    as_lines = tmp_path / "cmd.txt"
+    as_lines.write_text("# comment\n\npython3\n-c\nprint(2)\n", encoding="utf-8")
+    assert remote.read_cmd_file(as_lines) == ["python3", "-c", "print(2)"]
+    empty = tmp_path / "empty.txt"
+    empty.write_text("", encoding="utf-8")
+    with pytest.raises(remote.RemoteError):
+        remote.read_cmd_file(empty)
 
 
 def test_stream_argv_options():
@@ -408,3 +431,47 @@ def test_doctor_remotes_reports_failures(fake, monkeypatch, tmp_path):
     failures = remote_install.doctor_remotes()
     assert any("down" in line for line in failures)
     assert not any("remote ok:" in line for line in failures)
+
+
+def test_doctor_remotes_reports_orphans_and_stale_pyz(fake, monkeypatch, tmp_path):
+    fake.dir.mkdir(parents=True)
+    (fake.dir / "wakey.pyz").write_bytes(b"server")
+    remote.add_remote(None, {"name": "lab", "ssh": "lab", "port": None,
+                             "dir": str(fake.dir), "pyz": str(fake.dir / "wakey.pyz"),
+                             "home": str(fake.home), "python": "python3"})
+    repo = tmp_path / "repo"
+    (repo / "dist").mkdir(parents=True)
+    (repo / "dist" / "wakey.pyz").write_bytes(b"local")
+    monkeypatch.setattr(remote, "REPO_ROOT", repo)
+    monkeypatch.setattr(remote, "python_version", lambda spec, **kw: (3, 10, 0))
+    server_sha = "a" * 64
+
+    def shell(spec, script, *, data=None, timeout=120.0):
+        if script.startswith("test -f"):
+            return cp(0)
+        if script.startswith("sha256sum"):
+            return cp(0, f"{server_sha}  {fake.dir}/wakey.pyz\n")
+        if "grep -c" in script:
+            return cp(0, "2\n")
+        return cp(0)
+    monkeypatch.setattr(remote, "ssh_shell", shell)
+    lines: list[str] = []
+    failures = remote_install.doctor_remotes(log=lines.append)
+    assert not failures
+    text = "\n".join(lines)
+    assert "orphans 2" in text
+    assert "WARN server pyz differs" in text
+
+    # same sha, no orphans -> no warning
+    local_sha = guard.sha256_bytes((repo / "dist" / "wakey.pyz").read_bytes())
+
+    def shell_ok(spec, script, *, data=None, timeout=120.0):
+        if script.startswith("sha256sum"):
+            return cp(0, f"{local_sha}  {fake.dir}/wakey.pyz\n")
+        if "grep -c" in script:
+            return cp(0, "0\n")
+        return cp(0)
+    monkeypatch.setattr(remote, "ssh_shell", shell_ok)
+    lines = []
+    assert remote_install.doctor_remotes(log=lines.append) == []
+    assert "WARN" not in "\n".join(lines)

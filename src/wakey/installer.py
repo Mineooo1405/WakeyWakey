@@ -532,6 +532,7 @@ def doctor(profile: Path) -> int:
     else:
         report("WARN", "install", f"no manifest in {backup_root()} yet (run wakey install)")
 
+    last_start: float | None = None
     if not log.is_file():
         report("WARN", "load-line", f"{log} not found (the Host has not loaded the plugin yet)")
     elif action == "uninstall":
@@ -555,6 +556,14 @@ def doctor(profile: Path) -> int:
                    f"last start {_iso(last_start)} is not newer than install {install_iso}; restart the Host")
         else:
             report("OK", "load-line", f"started {_iso(last_start)} (install {install_iso})")
+
+    plugin_index = PLUGIN_DIR / "index.js"
+    if last_start is not None and plugin_index.is_file():
+        code_mtime = plugin_index.stat().st_mtime
+        if code_mtime > last_start + 1.0:
+            report("WARN", "restart",
+                   f"plugin code is newer ({_iso(code_mtime)}) than the last start "
+                   f"({_iso(last_start)}); restart the app")
 
     root = backup_root()
     report("OK" if root.is_dir() else "WARN", "backups",

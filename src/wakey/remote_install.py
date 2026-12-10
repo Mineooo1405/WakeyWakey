@@ -22,11 +22,12 @@ from __future__ import annotations
 import difflib
 import json
 import os
+import shlex
 import time
 from pathlib import Path
 from typing import Any
 
-from wakey import remote, state
+from wakey import guard, remote, state
 
 TOTAL_STEPS = 6
 
@@ -190,6 +191,13 @@ def doctor_remotes(log=print) -> list[str]:
     if not configured:
         log("remote: none configured (fine)")
         return failures
+    local_pyz = remote.REPO_ROOT / "dist" / "wakey.pyz"
+    local_sha = ""
+    if local_pyz.is_file():
+        try:
+            local_sha = guard.sha256_bytes(local_pyz.read_bytes())
+        except OSError:
+            local_sha = ""
     for name, record in sorted(configured.items()):
         try:
             spec = {"name": name, **{k: record[k] for k in ("ssh", "port") if k in record}}
@@ -198,8 +206,30 @@ def doctor_remotes(log=print) -> list[str]:
             proc = remote.ssh_shell(spec, f"test -f {record['pyz']}")
             if proc.returncode != 0:
                 raise remote.RemoteError(f"pyz missing at {record['pyz']}")
+            pyz_sha = ""
+            try:
+                sha_proc = remote.ssh_shell(spec, f"sha256sum {shlex.quote(str(record['pyz']))}")
+                pyz_sha = guard.parse_sha256sum((sha_proc.stdout or "").strip())
+            except Exception:  # noqa: BLE001 - sha is advisory
+                pyz_sha = ""
+            orphans = 0
+            home = str(record.get("home") or "")
+            if home:
+                try:
+                    grep_proc = remote.ssh_shell(
+                        spec,
+                        "grep -c '\"session\": \"\"' "
+                        f"{shlex.quote(home + '/events.jsonl')} 2>/dev/null || true")
+                    text = (grep_proc.stdout or "").strip()
+                    orphans = int(text) if text.isdigit() else 0
+                except Exception:  # noqa: BLE001
+                    orphans = 0
             log(f"remote {name}: OK ssh {record['ssh']} python "
-                f"{'.'.join(map(str, version))} pyz present")
+                f"{'.'.join(map(str, version))} pyz present "
+                f"sha {pyz_sha[:12] or '?'} orphans {orphans}")
+            if local_sha and pyz_sha and local_sha != pyz_sha:
+                log(f"remote {name}: WARN server pyz differs from "
+                    f"{local_pyz} (run wakey install --remote {name} to update)")
         except Exception as exc:  # noqa: BLE001
             line = f"remote {name}: FAIL {exc}"
             log(line)

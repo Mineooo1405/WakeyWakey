@@ -1,5 +1,6 @@
 """Installer tests: a fake dsh profile under tmp_path, never the real one."""
 import json
+import os
 from datetime import datetime, timezone
 
 from wakey import cli, installer
@@ -232,3 +233,26 @@ def test_doctor_fails_without_rows(tmp_path, monkeypatch, capsys):
 def test_install_refuses_a_missing_profile(tmp_path, capsys):
     code, out = _run(capsys, "install", "--profile", str(tmp_path / "nope"))
     assert code == 2
+
+
+def test_doctor_warns_when_plugin_code_is_newer_than_the_last_start(tmp_path, monkeypatch, capsys):
+    profile = _fake_profile(tmp_path, monkeypatch)
+    assert _run(capsys, "install", "--profile", str(profile))[0] == 0
+    installed = _installed_at(tmp_path)
+    home = tmp_path / "wakey-home"
+    plugin = tmp_path / "plugin"
+    plugin.mkdir()
+    (plugin / "index.js").write_text("// plugin\n", encoding="utf-8")
+    (plugin / "package.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(installer, "PLUGIN_DIR", plugin)
+    _write_started_log(home, installed + 30)
+
+    os.utime(plugin / "index.js", (installed - 100, installed - 100))
+    capsys.readouterr()
+    code, out = _run(capsys, "doctor", "--profile", str(profile))
+    assert "restart the app" not in out
+
+    os.utime(plugin / "index.js", (installed + 300, installed + 300))
+    capsys.readouterr()
+    code, out = _run(capsys, "doctor", "--profile", str(profile))
+    assert "WARN" in out and "restart the app" in out

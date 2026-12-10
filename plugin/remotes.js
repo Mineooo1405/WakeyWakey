@@ -179,6 +179,7 @@ export class RemoteStreams {
 
   connect(name) {
     if (this.stopped || this.stoppedRemotes.has(name)) return
+    if (this.children.has(name)) return // one live stream child per remote
     const record = this.remotes[name]
     if (!record || !record.ssh) {
       this.log(`wakey-dsh: remote ${name} has no ssh target; skipped`)
@@ -209,7 +210,7 @@ export class RemoteStreams {
     child.on?.('error', (err) => {
       this._logOnce(name, `remote ${name} stream error: ${err.message}`)
     })
-    child.on?.('exit', (code, signal) => this._onExit(name, code, signal))
+    child.on?.('exit', (code, signal) => this._onExit(name, child, code, signal))
   }
 
   _onData(name, chunk) {
@@ -256,15 +257,18 @@ export class RemoteStreams {
     this.onEvent({ ...event, remote: name })
   }
 
-  _onExit(name, code, signal) {
-    const child = this.children.get(name)
+  _onExit(name, child, code, signal) {
+    // An old child exiting after a restart must not touch the new one.
+    if (this.children.get(name) !== child) return
     this.children.delete(name)
-    const timer = this.timers.get(name)
-    if (timer) {
-      this.clearTimer(timer)
-      this.timers.delete(name)
+    for (const key of [name, `watchdog:${name}`]) {
+      const timer = this.timers.get(key)
+      if (timer) {
+        this.clearTimer(timer)
+        this.timers.delete(key)
+      }
     }
-    if (this.stopped || !child) return
+    if (this.stopped) return
     if (this.stoppedRemotes.has(name)) {
       this.log(`wakey-dsh: remote ${name}: stopped by STOP file; not reconnecting`)
       return

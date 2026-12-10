@@ -29,7 +29,18 @@ def cmd_run(argv: list[str]) -> int:
     parser.add_argument("--session", default=None,
                         help="harness session id (default: $DSH_SESSION_ID)")
     parser.add_argument("--cwd", default=None)
+    parser.add_argument("--cmd-file", default=None,
+                        help="file with the server command (JSON list or one argv per line)")
     args = parser.parse_args(options)
+    if args.cmd_file:
+        if command:
+            parser.error("use either --cmd-file or a command after --, not both")
+        from wakey import remote as remote_mod
+
+        try:
+            command = remote_mod.read_cmd_file(args.cmd_file)
+        except (OSError, remote_mod.RemoteError) as err:
+            parser.error(str(err))
     if not command:
         parser.error("missing command after --")
     reap.reap_all()
@@ -53,7 +64,18 @@ def cmd_watch(argv: list[str]) -> int:
     parser.add_argument("--stall-min", type=float, default=10.0)
     parser.add_argument("--timeout", type=float, default=0.0)
     parser.add_argument("--session", default=None)
+    parser.add_argument("--cmd-file", default=None,
+                        help="file with watch argv (JSON list or one argv per line)")
     args = parser.parse_args(argv)
+    if args.cmd_file:
+        from wakey import remote as remote_mod
+
+        try:
+            extra = remote_mod.read_cmd_file(args.cmd_file)
+        except (OSError, remote_mod.RemoteError) as err:
+            parser.error(str(err))
+        # The file is the complete server-side argv; parse it as such.
+        return cmd_watch(extra)
     if args.container:
         directory = supervisor.make_container_job(args.container, name=args.name,
                                                   stall_min=args.stall_min,
@@ -282,7 +304,16 @@ def cmd_remote(argv: list[str]) -> int:
         parser.add_argument("--cwd", default=None)
         parser.add_argument("--test", action="store_true",
                             help="mark the remote job as a test job (concurrency cap)")
+        parser.add_argument("--cmd-file", default=None,
+                            help="file with the server command (JSON list or one argv per line)")
         args = parser.parse_args(options)
+        if args.cmd_file:
+            if command:
+                parser.error("use either --cmd-file or a command after --, not both")
+            try:
+                command = remote_mod.read_cmd_file(args.cmd_file)
+            except (OSError, remote_mod.RemoteError) as err:
+                parser.error(str(err))
         if not command:
             parser.error("missing command after --")
         info = remote_mod.run_command(args.remote, command, job_name=args.name,
@@ -293,10 +324,21 @@ def cmd_remote(argv: list[str]) -> int:
     if action == "watch":
         parser = argparse.ArgumentParser(prog="wakey remote watch")
         parser.add_argument("remote")
-        parser.add_argument("--container", required=True)
+        parser.add_argument("--container", default=None)
         parser.add_argument("--name", default="")
+        parser.add_argument("--cmd-file", default=None,
+                            help="file with the watch argv (JSON list or one argv per line)")
         args = parser.parse_args(rest)
-        info = remote_mod.watch_command(args.remote, args.container, job_name=args.name)
+        if args.cmd_file:
+            try:
+                server_args = remote_mod.read_cmd_file(args.cmd_file)
+            except (OSError, remote_mod.RemoteError) as err:
+                parser.error(str(err))
+        elif args.container:
+            server_args = remote_mod.watch_server_args(args.container, args.name)
+        else:
+            parser.error("watch needs --container or --cmd-file")
+        info = remote_mod.watch_command(args.remote, server_args)
         print(info["stdout"].rstrip())
         return 0 if info["job_id"] else 1
     if action == "stream":
@@ -312,7 +354,9 @@ def cmd_remote(argv: list[str]) -> int:
 
 HELP = """usage: wakey <command> [options]
 
-  run   [--name N] [--stall-min M] [--timeout S] -- CMD   detached supervisor
+  run   [--name N] [--stall-min M] [--timeout S] [--cmd-file F] -- CMD
+                                                          detached supervisor
+  run   --cmd-file F                                    CMD from a JSON list / one argv per line
   watch --pid P --log FILE [--stall-min M] [--timeout S]  watch an existing process
   watch --container NAME [--name N] [--timeout S]         watch a docker container
   digest JOB_ID                                           print one digest
@@ -320,9 +364,10 @@ HELP = """usage: wakey <command> [options]
   kill JOB_ID                                             stop a running job's worker
   reap                                                    recover lost/missed jobs
   stream --after N [--once] [--keepalive S]               follow the event stream
-  remote run <HOST> [--name N] -- CMD                    launch on the server
-  remote watch <HOST> --container NAME                   watch a server container
-  remote stream <HOST> --after N                         follow a server's stream
+  remote run <HOST> [--name N] [--cmd-file F] -- CMD      launch on the server
+  remote watch <HOST> --container NAME                    watch a server container
+  remote watch <HOST> --cmd-file F                        watch with server argv from F
+  remote stream <HOST> --after N                          follow a server's stream
   remote list                                            configured remotes
   mcp                                                     MCP stdio server
   install [--dry-run] [--profile DIR]                     add the MCP row + plugin bundle

@@ -279,3 +279,58 @@ test('bridge ingest dedupes by (remote, seq) and ack advances the cursor hook', 
   bridge._ack('s', bridge.state.pending.s, { jobs: new Set(), notes: [], delivered: 1 })
   assert.deepEqual(acked.map((item) => item.id), ['r:lab:3'])
 })
+
+test('one remote never has two live child streams', () => {
+  const { streams, children } = makeStreams({ lab: remoteRecord() })
+  streams.start()
+  streams.connect('lab')
+  streams.connect('lab')
+  assert.equal(children.length, 1)
+})
+
+test('an old child exiting after a restart cannot disturb the new stream', () => {
+  const { streams, clock, children } = makeStreams({ lab: remoteRecord() })
+  streams.start()
+  const first = children[0]
+  streams.sync({ lab: remoteRecord({ dir: '/data/michael/other' }) })
+  assert.equal(first.killed, true, 'the changed record restarts the stream')
+  assert.equal(children.length, 2)
+  const second = children[1]
+  first.emit('exit', 1, null) // late exit from the child that was replaced
+  assert.equal(streams.children.get('lab'), second)
+  clock.advance(120_000)
+  assert.equal(children.length, 2, 'a stale exit must not schedule a reconnect')
+})
+
+test('two concurrent streams delivering the same (remote, seq) yield one delivery', () => {
+  const dir = workdir()
+  const clock = fakeClock()
+  const bridge = new WakeyBridge({
+    home: dir,
+    getAgent: () => undefined,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    now: clock.now,
+  })
+  const makeStream = () => {
+    const { spawn } = fakeSpawn()
+    return new RemoteStreams({
+      home: dir,
+      remotes: { lab: remoteRecord() },
+      onEvent: (event) => bridge.ingest(event),
+      spawn,
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      random: () => 0.5,
+    })
+  }
+  const first = makeStream()
+  const second = makeStream()
+  const line = JSON.stringify({ seq: 5, type: 'finished', job: 'j', session: 's' })
+  first._onLine('lab', line)
+  second._onLine('lab', line)
+  bridge.pump()
+  assert.equal(bridge.state.pending.s.length, 1)
+  assert.equal(bridge.state.pending.s[0].id, 'r:lab:5')
+})
