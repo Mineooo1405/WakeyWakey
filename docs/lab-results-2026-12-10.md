@@ -10,9 +10,9 @@ release: **148 passed / 1 skipped on Python 3.12.15 and 3.10.22**, node **34/34*
 
 ## How the measurements were taken
 
-- Every job was launched from the agent session with
-  `wakey remote run lab --test --cmd-file <json>` (L1–L11) or through the guarded container
-  path (L12), not by hand on the server.
+- Every job was launched from the agent session with `wakey remote run lab --test …` (L1–L10
+  with an inline argv, as the `--cmd-file` path was added later; L11 and later with `--cmd-file
+  <json>`) or through the guarded container path (L12), not by hand on the server.
 - The server writes `events.jsonl`; one plugin stream per remote (`ssh lab wakey stream --after
   <cursor>`) delivers events and advances `remote-cursors.json` only after delivery.
 - `server event ts` = `events.jsonl` timestamp (UTC); `delivery ts` = the plugin's `followup:` /
@@ -44,9 +44,9 @@ deliberately covered only the modes where the remote path differs.
 | L11 | App quit while a lab job runs | **pass** | 03:50:05 (#21, job 240.3 s) | 03:54:50 | app closed across the finish; job completed on the server (`failed`, exit 1, finalize 03:50:05Z); reopen 03:54:44Z, stream `--after 20` at 03:54:47Z took the lease 03:54:48Z, old stream gone, exactly one wake (#21), cursor 21 |
 | L12 | Docker container job | **pass after 3 attempts** | 03:19:32 (#18) | 03:19:35.512 | container `wakey-michael-l12`, `--pull=never`, `ncpus=1e9`, `mem=536870912`, no device requests, label `wakey.owner=michael`; exit 5; wake `failed exit: 5`, `cmd: <container> wakey-michael-l12`; removed via guarded `docker rm` |
 
-Sequence numbers are the server's monotonic `events.seq`. L11's seq 21 includes events created
-while the app was closed (the job's finish) and the earlier smoke/reap events; the delivery was
-one message carrying the L11 digest, not a replay of 21 events.
+Sequence numbers are the server's monotonic `events.seq`. L11's event is seq 21 (the job's
+finish, created while the app was closed); delivery on reopen was one message carrying that
+digest, not a replay of the earlier events.
 
 ## Defects found and fixed during the lab phase
 
