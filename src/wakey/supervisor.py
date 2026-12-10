@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from wakey import docker, events, state
+from wakey import docker, events, guard, state
 from wakey.classify import classify
 from wakey.digest import build_digest, capture_env, render_digest
 from wakey.util import (CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, FileLock,
@@ -59,6 +59,8 @@ def start_job(argv: list[str], name: str = "", cwd: str | None = None,
     """Create the job and spawn its detached supervisor; returns immediately."""
     if not argv:
         raise ValueError("empty command")
+    guard.enter()
+    guard.check_concurrency()
     cwd = str(Path(cwd).resolve()) if cwd else os.getcwd()
     directory = state.make_job_dir()
     spec = build_spec(argv, name, cwd, stall_min, timeout_s, mode="spawn")
@@ -127,6 +129,7 @@ def make_container_job(container: str, name: str = "", stall_min: float = 10.0,
     """Register a container job without spawning anything (used by watch)."""
     if not docker.valid_name(container):
         raise ValueError(f"invalid container name: {container!r}")
+    guard.check_docker(container)
     if docker.inspect(container) is None:
         raise ValueError(f"no such container: {container}")
     directory = state.make_job_dir()
@@ -184,6 +187,14 @@ def supervise(directory: Path) -> int:
     meta = state.load_meta(directory)
     mode = spec.get("mode", "spawn")
 
+    guard.enter()
+    if guard.stop_requested():
+        meta["status"] = "stopped"
+        meta["error_line"] = f"{guard.STOP_FILE} present; supervisor exited without touching the job"
+        state.save_meta(directory, meta)
+        guard.audit("stop", directory.name)
+        return 0
+
     log_path = state.log_path(directory)
     proc = None
     if mode == "spawn":
@@ -230,6 +241,14 @@ def supervise_container(directory: Path) -> int:
     spec = state.load_spec(directory)
     meta = state.load_meta(directory)
     container = str(spec.get("container") or meta.get("container") or "")
+    guard.enter()
+    guard.check_docker(container)
+    if guard.stop_requested():
+        meta["status"] = "stopped"
+        meta["error_line"] = f"{guard.STOP_FILE} present; supervisor exited without touching the job"
+        state.save_meta(directory, meta)
+        guard.audit("stop", directory.name)
+        return 0
     log_path = state.log_path(directory)
     started = float(meta.get("started_at") or time.time())
     timeout_s = float(spec.get("timeout_s") or 0.0)
@@ -247,6 +266,12 @@ def supervise_container(directory: Path) -> int:
     final_state: dict[str, Any] | None = None
     while True:
         now = time.time()
+        if guard.stop_requested():
+            meta["status"] = "stopped"
+            meta["error_line"] = f"{guard.STOP_FILE} present; supervisor exited, container untouched"
+            state.save_meta(directory, meta)
+            guard.audit("stop", directory.name)
+            return 0
         if now - last_beat >= 2.0:
             meta["heartbeat_at"] = now
             try:
@@ -308,6 +333,12 @@ def _monitor(directory: Path, spec: dict[str, Any], meta: dict[str, Any],
     exit_code: int | None = None
 
     while True:
+        if guard.stop_requested():
+            meta["status"] = "stopped"
+            meta["error_line"] = f"{guard.STOP_FILE} present; supervisor exited, job untouched"
+            state.save_meta(directory, meta)
+            guard.audit("stop", directory.name)
+            return 0
         if proc is not None:
             code = proc.poll()
             alive = code is None
@@ -348,7 +379,7 @@ def _monitor(directory: Path, spec: dict[str, Any], meta: dict[str, Any],
             if proc is not None:
                 kill_proc(proc)
             else:
-                terminate_pid(int(pid or 0))
+                guard.signal_pid(int(pid or 0), meta)
             break
         if not alive:
             break
@@ -402,6 +433,7 @@ def finalize(directory: Path, exit_code: int | None, label: str, line: str, hint
         state.save_meta(directory, target)
         events.append(directory, event_type, status=status, exit_code=exit_code, label=label,
                       error_line=line, hint=hint, duration_s=round(max(0.0, duration), 1))
+        guard.audit("finalize", directory.name)
     _stream(directory, spec or state.load_spec(directory), event_type, status=status, label=label,
             error_line=line, hint=hint, duration=duration)
 

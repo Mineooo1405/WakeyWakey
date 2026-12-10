@@ -83,3 +83,49 @@ command.
 2. Verify each is inside the allowed root (`D:\WakeyWakey`).
    Deletion goes through `tools\recycle.ps1` (section 2).
 3. Run the command. If either check fails or is ambiguous, stop and ask.
+
+## 6. Lab server (shared machine: other people's data, jobs and GPUs)
+
+The lab server is shared. A mistake there hurts labmates, not only us. These rules apply to
+every command sent over ssh and to every line of server-side wakey code.
+
+### 6.1 Where wakey may write
+- Only inside the wakey dir chosen at install (`/data/michael/wakeywakey/**`) and `/tmp/wakey-michael-*`.
+- Never write to another user's home or data dir, `/data` itself, `/etc`, `/opt`, `/usr`, shared
+  dataset or model folders, or our own `~/.bashrc`, `~/.profile`, `~/.ssh`, crontab, systemd units.
+- No `sudo`, no package installs (`apt`, system `pip`, `conda` base), no changes to docker or
+  ssh configuration on the server.
+
+### 6.2 Deleting on the server
+- Never `rm`, `rmdir`, `find -delete`, `shred`, `truncate` on the server.
+- To discard something wakey created, `mv` it into `<wakey dir>/.trash/<timestamp>/`. Only paths
+  whose `realpath` is inside the wakey dir. The user empties `.trash` by hand.
+
+### 6.3 Processes
+- Only signal processes wakey started itself, and only after checking all three: the pid is in
+  our job meta, the process owner is `michael`, and its start time matches the recorded one.
+- Never `kill` by name, never `pkill`, `killall`, `kill -9 -1`, never touch another user's process.
+
+### 6.4 Docker
+- Only containers wakey started: name prefix `wakey-michael-` and label `wakey.owner=michael`.
+  Stop or remove a container only if both match.
+- Never `docker system prune`, `docker image rm/prune`, `docker volume rm/prune`,
+  `docker network rm`, never act on containers we did not start.
+- Test containers: images already on the server only (no pulls of large images), no `--gpus`,
+  limits `--cpus 1 --memory 512m`, no host volume mounts outside the wakey dir.
+
+### 6.5 GPUs and load
+- Tests never use a GPU. `nvidia-smi` read-only queries are allowed for digests.
+- Test jobs: CPU only, at most 1 core each, at most 4 at once, each under 3 minutes.
+- One ssh stream per laptop, reconnect backoff at least 1 s (cap 30 s). No new listening ports.
+
+### 6.6 Enforcement and audit
+- Server-side code must enforce 6.1–6.4 itself (path `realpath` allowlist, pid owner + start-time
+  check, docker label + prefix check, refuse to run as root), with a test for every refusal.
+- Every action wakey takes on the server is appended to `<wakey dir>/audit.log`
+  (time, laptop session id, action, target).
+- Kill switch: if `<wakey dir>/STOP` exists, every wakey supervisor and stream on the server exits
+  without touching jobs. `wakey uninstall --remote` creates it, then moves the dir into `.trash`.
+- Before the first real use of any new remote command, show its exact server-side command and
+  wait for the user's approval.
+

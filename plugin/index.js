@@ -82,6 +82,8 @@ export function apply(ctx, config = {}) {
   })
 
   let streams = null
+  let remotesTimer = null
+  const remotesPollSeconds = config.remotesPollSeconds ?? 5
   const loadRemotes = () => {
     try {
       const data = JSON.parse(fs.readFileSync(path.join(home, 'remotes.json'), 'utf8'))
@@ -104,17 +106,26 @@ export function apply(ctx, config = {}) {
         }))
         bridge.start()
         const remotes = loadRemotes()
-        if (Object.keys(remotes).length > 0) {
-          streams = new RemoteStreams({
-            home,
-            remotes,
-            onEvent: (event) => bridge.ingest(event),
-            onDelivered: (batch) => streams?.acknowledge(batch),
-            log: (message) => logLine(logFile, message),
-          })
-          bridge.onDelivered = (batch) => streams?.acknowledge(batch)
-          streams.start()
-        }
+        streams = new RemoteStreams({
+          home,
+          remotes,
+          onEvent: (event) => bridge.ingest(event),
+          onDelivered: (batch) => streams?.acknowledge(batch),
+          log: (message) => logLine(logFile, message),
+        })
+        bridge.onDelivered = (batch) => streams?.acknowledge(batch)
+        streams.start()
+        // remotes.json is written by `wakey install --remote` while dsh runs.
+        // Re-read it instead of restarting dsh.
+        remotesTimer = setInterval(() => {
+          if (stopped) return
+          try {
+            streams.sync(loadRemotes())
+          } catch {
+            // a half-written file is retried next tick
+          }
+        }, remotesPollSeconds * 1000)
+        remotesTimer.unref?.()
         const line = `wakey-dsh: started instance=${INSTANCE} pid=${process.pid} `
           + `dryRun=${bridge.dryRun} stream=${bridge.streamPath} capPerHour=${bridge.capPerHour} sessionCapPerHour=${bridge.sessionCapPerHour} `
           + `coalesceMs=${bridge.coalesceMs} wakeOnSuccess=${bridge.wakeOnSuccess} dsh-llm=${entry} remotes=${Object.keys(remotes).length}`
@@ -134,6 +145,7 @@ export function apply(ctx, config = {}) {
     boot()
     return () => {
       stopped = true
+      if (remotesTimer) clearInterval(remotesTimer)
       streams?.stop()
       bridge.stop()
     }

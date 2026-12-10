@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from typing import Any, TextIO
 
-from wakey import state
+from wakey import guard, state
 from wakey.util import iso
 
 
@@ -72,6 +72,9 @@ def follow(after: int, out: TextIO | None = None, once: bool = False,
     path = Path(path or state.stream_path())
     after = max(0, int(after))
     emitted = 0
+    if guard.active():
+        guard.enter()
+        guard.audit("stream-start", f"after={after}")
     max_seq = _max_seq(path)
     if after > max_seq and max_seq > 0:
         _emit(out, {"type": "cursor-reset", "after": after, "max_seq": max_seq, "ts": iso()})
@@ -81,6 +84,10 @@ def follow(after: int, out: TextIO | None = None, once: bool = False,
     pending = [(line, _parse(line)) for line in lines]
     last_emit = clock()
     while True:
+        if guard.stop_requested():
+            guard.audit("stream-stop", "STOP present")
+            _emit(out, {"type": "stopped", "reason": guard.STOP_FILE, "ts": iso()})
+            return emitted
         wrote = False
         while pending:
             raw, event = pending.pop(0)

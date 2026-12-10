@@ -13,6 +13,8 @@ import shutil
 import subprocess
 from typing import Any
 
+from wakey import guard
+
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 # States that still mean "the job can make progress".
@@ -70,8 +72,34 @@ def logs(name: str, tail: int = 200, timeout: float = 30.0) -> str:
 
 
 def stop(name: str, timeout: float = 60.0) -> bool:
+    guard.check_docker(name)
     proc = _run(["stop", name], timeout=timeout)
     return bool(proc is not None and proc.returncode == 0)
+
+
+def remove(name: str, timeout: float = 60.0) -> bool:
+    """Remove our own container; refuses anything without prefix+label."""
+    guard.check_docker(name)
+    proc = _run(["rm", "-f", name], timeout=timeout)
+    return bool(proc is not None and proc.returncode == 0)
+
+
+def launch(image: str, command: list[str], *, name: str,
+           mounts: list[tuple[str, str]] | None = None,
+           timeout: float = 60.0) -> str:
+    """Start one constrained test container; returns its full name.
+
+    Always ``--cpus 1 --memory 512m --pull=never``, label + name prefix, no
+    ``--gpus``, and only bind mounts under the wakey dir (guard builds the argv).
+    """
+    args = guard.docker_run_args(image=image, command=command, name=name, mounts=mounts)
+    proc = _run(args, timeout=timeout)
+    if proc is None or proc.returncode != 0:
+        detail = "" if proc is None else ((proc.stderr or "") + (proc.stdout or "")).strip()
+        raise RuntimeError(f"docker run failed: {detail[-400:]}")
+    full = args[args.index("--name") + 1]
+    guard.audit("docker-run", full)
+    return full
 
 
 def exit_code(state: dict[str, Any] | None) -> int | None:

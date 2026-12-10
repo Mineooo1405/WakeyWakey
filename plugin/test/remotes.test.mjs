@@ -217,6 +217,37 @@ test('stop kills children and prevents reconnects', () => {
   assert.equal(clock.timers.filter((timer) => !timer.fired && !timer.cleared).length, before)
 })
 
+test('streamCommand exports the server guard environment', () => {
+  const command = streamCommand(remoteRecord({ owner: 'michael' }), 0)
+  assert.match(command, /WAKEY_SERVER=1/)
+  assert.match(command, /WAKEY_DIR='\/data\/michael\/wakeywakey'/)
+  assert.match(command, /WAKEY_OWNER='michael'/)
+  assert.match(streamCommand(remoteRecord(), 0), /WAKEY_OWNER=\$\(id -un\)/)
+})
+
+test('sync applies remotes.json changes without touching unchanged streams', () => {
+  const { streams, children } = makeStreams({ lab: remoteRecord() })
+  streams.start()
+  assert.equal(children.length, 1)
+  streams.sync({ gpu: remoteRecord({ name: 'gpu', ssh: 'gpu' }) })
+  assert.equal(children.length, 2)
+  assert.equal(children[0].killed, true, 'removed remote is disconnected')
+  assert.equal(children[1].args.at(-2), 'gpu')
+  streams.sync({ gpu: remoteRecord({ name: 'gpu', ssh: 'gpu' }) })
+  assert.equal(children.length, 2, 'unchanged remote is not restarted')
+})
+
+test('a stopped stream (STOP file) is not reconnected', () => {
+  const { streams, clock, children, logs } = makeStreams({ lab: remoteRecord() })
+  streams.start()
+  children[0].stdout.emit('data', Buffer.from('{"type":"stopped","reason":"STOP"}\n'))
+  assert.equal(children[0].killed, true)
+  children[0].emit('exit', 0, null)
+  clock.advance(120_000)
+  assert.equal(children.length, 1, 'no reconnect after STOP')
+  assert.ok(logs.some((line) => line.includes('not reconnecting')))
+})
+
 test('bridge ingest dedupes by (remote, seq) and ack advances the cursor hook', () => {
   const dir = workdir()
   const clock = fakeClock()

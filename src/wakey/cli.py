@@ -6,9 +6,9 @@ import sys
 import time
 from pathlib import Path
 
-from wakey import (__version__, digest as digest_mod, installer, mcp_server, reap,
+from wakey import (__version__, digest as digest_mod, guard, installer, mcp_server, reap,
                    state, stream as stream_mod, supervisor)
-from wakey.util import pid_state, terminate_pid
+from wakey.util import pid_state
 
 
 def _split_dash(argv: list[str]) -> tuple[list[str], list[str]]:
@@ -155,7 +155,7 @@ def cmd_kill(argv: list[str]) -> int:
     if not pid:
         print("job has no worker pid yet; try again in a moment", file=sys.stderr)
         return 1
-    terminate_pid(int(pid))
+    guard.signal_pid(int(pid), meta)
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline and pid_state(int(pid))[0]:
         time.sleep(0.1)
@@ -319,4 +319,9 @@ def main(argv: list[str] | None = None) -> int:
     if handler is None:
         print(f"unknown command: {command}\n{HELP}", file=sys.stderr)
         return 2
-    return handler(rest)
+    try:
+        guard.enter()
+        return handler(rest)
+    except guard.Refused as exc:
+        print(f"wakey: refused: {exc}", file=sys.stderr)
+        return 3

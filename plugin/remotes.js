@@ -32,7 +32,9 @@ export function shellQuote(value) {
 
 export function streamCommand(record, cursor, keepaliveSeconds = KEEPALIVE_S) {
   const python = record.python || 'python3'
-  return `WAKEY_HOME=${shellQuote(record.home)} ${shellQuote(python)} `
+  const owner = record.owner ? shellQuote(record.owner) : '$(id -un)'
+  return `WAKEY_HOME=${shellQuote(record.home)} WAKEY_SERVER=1 `
+    + `WAKEY_DIR=${shellQuote(record.dir)} WAKEY_OWNER=${owner} ${shellQuote(python)} `
     + `${shellQuote(record.pyz)} stream --after ${Math.max(0, Number(cursor) || 0)} `
     + `--keepalive ${keepaliveSeconds}`
 }
@@ -69,6 +71,7 @@ export class RemoteStreams {
     this.attempts = new Map()
     this.connectedAt = new Map()
     this.lastLineAt = new Map()
+    this.stoppedRemotes = new Set()
     this.stopped = false
   }
 
@@ -79,6 +82,38 @@ export class RemoteStreams {
       // the bridge creates it too; a read-only dir only costs the cursor file
     }
     for (const name of Object.keys(this.remotes)) this.connect(name)
+  }
+
+  /**
+   * Apply a changed remotes.json without a dsh restart: drop vanished/changed
+   * records, connect new ones. Unchanged streams are left alone.
+   */
+  sync(remotes) {
+    const next = remotes && typeof remotes === 'object' ? remotes : {}
+    for (const name of Object.keys(this.remotes)) {
+      if (!next[name] || JSON.stringify(next[name]) !== JSON.stringify(this.remotes[name])) {
+        this._disconnect(name)
+      }
+    }
+    this.remotes = { ...next }
+    for (const name of Object.keys(this.remotes)) {
+      if (!this.children.has(name) && !this.timers.has(name)) this.connect(name)
+    }
+  }
+
+  _disconnect(name) {
+    const timer = this.timers.get(name)
+    if (timer) {
+      this.clearTimer(timer)
+      this.timers.delete(name)
+    }
+    try {
+      this.children.get(name)?.kill()
+    } catch {
+      // already gone
+    }
+    this.children.delete(name)
+    this.stoppedRemotes.delete(name)
   }
 
   stop() {
@@ -140,7 +175,7 @@ export class RemoteStreams {
   // -- connection ----------------------------------------------------------
 
   connect(name) {
-    if (this.stopped) return
+    if (this.stopped || this.stoppedRemotes.has(name)) return
     const record = this.remotes[name]
     if (!record || !record.ssh) {
       this.log(`wakey-dsh: remote ${name} has no ssh target; skipped`)
@@ -193,6 +228,16 @@ export class RemoteStreams {
     if (!event || typeof event !== 'object') return
     const type = event.type || 'event'
     if (type === 'keepalive') return
+    if (type === 'stopped') {
+      this.log(`wakey-dsh: remote ${name}: ${event.reason || 'STOP'}; stream closed, not reconnecting`)
+      this.stoppedRemotes.add(name)
+      try {
+        this.children.get(name)?.kill()
+      } catch {
+        // exit handler sees stoppedRemotes and stays quiet
+      }
+      return
+    }
     if (type === 'cursor-reset') {
       const maxSeq = Number(event.max_seq) || 0
       this.log(`wakey-dsh: remote ${name}: cursor reset (server max_seq=${maxSeq}); replaying`)
@@ -217,6 +262,10 @@ export class RemoteStreams {
       this.timers.delete(name)
     }
     if (this.stopped || !child) return
+    if (this.stoppedRemotes.has(name)) {
+      this.log(`wakey-dsh: remote ${name}: stopped by STOP file; not reconnecting`)
+      return
+    }
     const upFor = this.now() - (this.connectedAt.get(name) ?? 0)
     if (upFor >= BACKOFF_RESET_MS) this.attempts.set(name, 0)
     this._scheduleReconnect(name, `stream exited (code ${code}${signal ? `, ${signal}` : ''}) after ${Math.round(upFor / 1000)} s`)

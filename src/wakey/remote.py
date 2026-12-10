@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from wakey import state
+from wakey.guard import parse_sha256sum, sha256_bytes
 from wakey.util import read_json, write_json
 
 DEFAULT_SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "ControlPath=none",
@@ -143,8 +144,17 @@ def ssh_argv(remote: dict[str, Any]) -> list[str]:
 
 
 def remote_command(remote: dict[str, Any], args: list[str]) -> str:
-    """Shell-safe ``WAKEY_HOME=... python pyz args...`` for the remote shell."""
+    """Shell-safe env + ``python pyz args...`` for the remote shell.
+
+    ``WAKEY_SERVER=1`` switches on the server-side guardrails; ``WAKEY_DIR`` is
+    the allowlisted root; ``WAKEY_OWNER`` is used for the docker name prefix.
+    """
+    owner = str(remote.get("owner") or "").strip()
+    owner_expr = shlex.quote(owner) if owner else "$(id -un)"
     parts = [f"WAKEY_HOME={shlex.quote(str(remote['home']))}",
+             "WAKEY_SERVER=1",
+             f"WAKEY_DIR={shlex.quote(str(remote['dir']))}",
+             f"WAKEY_OWNER={owner_expr}",
              shlex.quote(str(remote.get("python") or "python3")),
              shlex.quote(str(remote["pyz"]))]
     parts.extend(shlex.quote(str(item)) for item in args)
@@ -194,6 +204,16 @@ def ping(remote: dict[str, Any], timeout: float = 20.0) -> None:
         detail = (proc.stderr or b"").decode(errors="replace") if isinstance(proc.stderr, bytes) else (proc.stderr or "")
         raise RemoteError(f"ssh to {remote['ssh']!r} failed (exit {proc.returncode}): "
                           f"{detail.strip()[-400:]}")
+
+
+def server_owner(remote: dict[str, Any]) -> str:
+    """The server-side login name (used for the docker prefix and audit owner)."""
+    proc = ssh_shell(remote, "id -un", timeout=30.0)
+    out = proc.stdout if isinstance(proc.stdout, str) else proc.stdout.decode(errors="replace")
+    who = out.strip()
+    if proc.returncode != 0 or not who:
+        raise RemoteError(f"could not read the remote user name on {remote['ssh']!r}")
+    return who
 
 
 def python_version(remote: dict[str, Any]) -> tuple[int, ...]:
@@ -252,9 +272,12 @@ def _join(directory: str, *parts: str) -> str:
 def _upload_script(directory: str) -> str:
     target = _join(directory, PYZ_NAME)
     tmp = _join(directory, PYZ_NAME + ".tmp")
+    audit = _join(directory, "audit.log")
     # double quotes so the remote shell expands $(date +%s); never single-quote it
     trash = '"' + _join(directory, TRASH, PYZ_NAME + ".$(date +%s)") + '"'
     return (f"mkdir -p {shlex.quote(_join(directory, TRASH))}; "
+            f"printf '%s session=install action=upload target=%s\\n' "
+            f"\"$(date -u +%FT%TZ)\" {shlex.quote(target)} >> {shlex.quote(audit)}; "
             f"if [ -f {shlex.quote(target)} ]; then "
             f"mv {shlex.quote(target)} {trash}; "
             f"fi; "
@@ -267,12 +290,45 @@ def upload_command(remote: dict[str, Any], directory: str) -> str:
     return f"cat <local>/{PYZ_NAME} | " + " ".join(shlex.quote(part) for part in [*ssh_argv(remote), script])
 
 
+def _uninstall_script(directory: str) -> str:
+    """STOP the install, then move the pyz and state into ``.trash/<ts>/``.
+
+    The wakey dir itself is never deleted (AGENTS.md 6.2): it keeps STOP,
+    audit.log and the dated trash folder for the user to review.
+    """
+    trash_base = shlex.quote(_join(directory, TRASH))
+    pyz = shlex.quote(_join(directory, PYZ_NAME))
+    state_dir = shlex.quote(_join(directory, "state"))
+    stop = shlex.quote(_join(directory, "STOP"))
+    audit = shlex.quote(_join(directory, "audit.log"))
+    return (f'ts=$(date +%s); mkdir -p {trash_base}/"$ts"; '
+            f'printf \'%s session=uninstall action=stop target=%s\\n\' '
+            f'"$(date -u +%FT%TZ)" {shlex.quote(directory)} >> {audit}; '
+            f'touch {stop}; '
+            f'for f in {pyz} {state_dir}; do '
+            f'if [ -e "$f" ]; then mv "$f" {trash_base}/"$ts"/; fi; done; true')
+
+
+def uninstall_command(remote: dict[str, Any]) -> str:
+    return " ".join(shlex.quote(part) for part in
+                    [*ssh_argv(remote), _uninstall_script(str(remote["dir"]))])
+
+
 def upload_pyz(remote: dict[str, Any], directory: str, data: bytes) -> None:
     target = _join(directory, PYZ_NAME)
     proc = ssh_shell(remote, _upload_script(directory), data=data, timeout=180.0)
     if proc.returncode != 0:
         err = proc.stderr if isinstance(proc.stderr, str) else proc.stderr.decode(errors="replace")
         raise RemoteError(f"upload to {target} failed: {err.strip()[-400:]}")
+    expected = sha256_bytes(data)
+    check = ssh_shell(remote, f"sha256sum {shlex.quote(target)}", timeout=30.0)
+    out = check.stdout if isinstance(check.stdout, str) else check.stdout.decode(errors="replace")
+    actual = parse_sha256sum(out)
+    if check.returncode != 0 or actual != expected:
+        # keep the bad upload, do not delete it
+        bad = _join(directory, TRASH, PYZ_NAME + ".bad.$(date +%s)")
+        ssh_shell(remote, f"mv {shlex.quote(target)} \"{bad}\"", timeout=30.0)
+        raise RemoteError(f"sha256 mismatch after upload to {target}: expected {expected}, got {actual or 'nothing'}")
 
 
 # ---------------------------------------------------------------------------

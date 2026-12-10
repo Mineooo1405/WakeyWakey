@@ -44,6 +44,25 @@ class FakeSsh:
         text = script.strip()
         if text == "true":
             return cp(0)
+        if text == "id -un":
+            return cp(0, "michael\n")
+        if text.startswith("sha256sum "):
+            import hashlib
+            raw = text.split(None, 1)[1].strip().strip("'\"")
+            target = Path(raw)
+            if not target.exists():
+                return cp(1, "", "sha256sum: no such file")
+            return cp(0, hashlib.sha256(target.read_bytes()).hexdigest() + "  " + raw + "\n")
+        if "for f in" in text and "touch" in text:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            trash = self.dir / ".trash" / "1"
+            trash.mkdir(parents=True, exist_ok=True)
+            (self.dir / "STOP").touch()
+            for name in ("wakey.pyz", "state"):
+                src = self.dir / name
+                if src.exists():
+                    src.replace(trash / name)
+            return cp(0)
         if "import sys" in text:
             return cp(0, self.python + "\n")
         if text.startswith("if [ -w"):
@@ -137,7 +156,7 @@ def test_remotes_roundtrip(tmp_path, monkeypatch):
 def test_install_dry_run_changes_nothing(fake, fake_pyz, capsys):
     code = remote_install.install("lab", dry_run=True)
     out = capsys.readouterr().out
-    assert code == 0
+    assert code == 0, out
     assert "remote dir:" in out
     assert "upload:" in out
     assert "smoke command:" in out
@@ -192,7 +211,9 @@ def test_uninstall_moves_pyz_and_removes_record(fake, fake_pyz):
     assert code == 0
     assert remote.load_remotes() == {}
     assert not (fake.dir / "wakey.pyz").exists()
-    assert (fake.dir / ".trash" / "wakey.pyz.moved").exists()
+    assert (fake.dir / "STOP").exists()
+    moved = list((fake.dir / ".trash").rglob("wakey.pyz"))
+    assert moved, "pyz should be in .trash/<ts>/"
 
 
 def test_uninstall_dry_run_leaves_everything(fake, fake_pyz):
@@ -249,8 +270,8 @@ def test_watch_command_argv(fake, monkeypatch):
 
 
 def test_stream_argv_options():
-    spec = {"ssh": "lab", "port": 2222, "home": "/d/state", "pyz": "/d/wakey.pyz",
-            "python": "python3"}
+    spec = {"ssh": "lab", "port": 2222, "dir": "/d", "home": "/d/state",
+            "pyz": "/d/wakey.pyz", "python": "python3"}
     argv = remote.stream_argv(spec, 7, keepalive=15.0)
     assert argv[0] == "ssh"
     assert "-p" in argv and "2222" in argv
@@ -261,12 +282,20 @@ def test_stream_argv_options():
 
 
 def test_smoke_args_are_cpu_only():
-    spec = {"ssh": "lab", "python": "python3", "home": "/d/state", "pyz": "/d/wakey.pyz"}
+    spec = {"ssh": "lab", "python": "python3", "dir": "/d", "home": "/d/state",
+            "pyz": "/d/wakey.pyz"}
     args = remote.smoke_args(spec, "sess", "smoke-123")
     assert args[:2] == ["run", "--name"]
     assert "--session" in args and "sess" in args
     assert args[-2] == "-c" and "process_time" in args[-1]
     assert "docker" not in " ".join(args)
+
+
+def test_uninstall_script_uses_one_timestamp():
+    script = remote._uninstall_script("/data/michael/wakeywakey")
+    assert script.count("$(date +%s)") == 1, "mkdir and mv must use the same trash dir"
+    assert "touch /data/michael/wakeywakey/STOP" in script
+    assert "rm " not in script
 
 
 def test_doctor_remotes_reports_failures(fake, monkeypatch, tmp_path):

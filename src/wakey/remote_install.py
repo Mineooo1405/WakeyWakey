@@ -64,9 +64,10 @@ def install(host: str, *, dry_run: bool, log=print) -> int:
         step = 1
         log("[1/6] ssh reachable (BatchMode)")
         remote.ping(remote.parse_host(host), timeout=20.0)
-        log(f"  OK: ssh {remote.parse_host(host)['ssh']} works")
+        owner = remote.server_owner(remote.parse_host(host))
+        log(f"  OK: ssh {remote.parse_host(host)['ssh']} works as {owner}")
 
-        record: dict[str, Any] = {"name": name, **remote.parse_host(host),
+        record: dict[str, Any] = {"name": name, **remote.parse_host(host), "owner": owner,
                                   "added_at": _now()}
         step = 2
         log("[2/6] python3 >= 3.10 on the server")
@@ -114,14 +115,17 @@ def install(host: str, *, dry_run: bool, log=print) -> int:
 
         step = 6
         log("[6/6] smoke job: 5 s CPU on the server, event back here")
+        session = os.environ.get(state.ENV_SESSION) or ""
         if dry_run:
-            log(f"  smoke command: {remote.smoke_command(record, '', 'smoke-HHMMSS')}")
+            log(f"  smoke command: {remote.smoke_command(record, session, 'smoke-HHMMSS')}")
+            if not session:
+                log("  no DSH_SESSION_ID: transport-only check (the smoke event will be orphan)")
             log("  would start it and wait for its event to reach this machine")
             log("dry-run: nothing was changed")
             return 0
-        remote.smoke(record,
-                     session=os.environ.get(state.ENV_SESSION) or "",
-                     log=lambda line: log(line))
+        if not session:
+            log("  no DSH_SESSION_ID in this shell: transport-only (the event will be orphan)")
+        remote.smoke(record, session=session, log=lambda line: log(line))
         log("install complete. Restart dsh (or reload the profile) so the plugin "
             "picks up the new remote.")
         return 0
@@ -144,17 +148,14 @@ def uninstall(host: str, *, dry_run: bool, log=print) -> int:
         log("  OK")
 
         step = 2
-        log("[2/3] move the remote zipapp to .trash")
-        pyz = record.get("pyz") or _join(record.get("dir", ""), remote.PYZ_NAME)
-        trash = _join(record.get("dir", ""), remote.TRASH,
-                      f"{remote.PYZ_NAME}.$(date +%s)")
-        log(f"  move: {pyz} -> {trash}")
+        log("[2/3] create STOP and move the pyz + state to .trash")
+        log(f"  command: {remote.uninstall_command(record)}")
         if not dry_run:
-            proc = remote.ssh_shell(remote.parse_host(host),
-                                    f"if [ -f {pyz} ]; then mv {pyz} {trash}; fi",
-                                    timeout=30.0)
+            proc = remote.ssh_shell(record,
+                                    remote._uninstall_script(str(record.get("dir", ""))),
+                                    timeout=60.0)
             if proc.returncode != 0:
-                raise remote.RemoteError("could not move the remote zipapp to .trash")
+                raise remote.RemoteError("could not move the remote pyz/state to .trash")
 
         step = 3
         log("[3/3] remove the remote from the plugin config")
