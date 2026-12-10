@@ -89,6 +89,21 @@ def test_monitor_status_remote(home: Path, monkeypatch) -> None:
     assert "status=running" in remote.monitor_status_remote("lab")
 
 
+def test_status_needs_no_name_or_target(monkeypatch) -> None:
+    from wakey import cli
+
+    monkeypatch.setattr(remote, "monitor_status_remote",
+                        lambda name: "monitor m1 status=running target=da\n")
+    assert cli.cmd_remote(["monitor", "lab", "--status"]) == 0
+
+
+def test_start_requires_name_regex_and_target() -> None:
+    from wakey import cli
+
+    with pytest.raises(SystemExit):
+        cli.cmd_remote(["monitor", "lab"])
+
+
 def write_rules(path: Path, project: str = "dense") -> Path:
     path.write_text(json.dumps({"project": project, "target": "da",
                                 "name_regex": "^da_", "poll": 30,

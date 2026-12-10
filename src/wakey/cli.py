@@ -403,12 +403,12 @@ def cmd_remote(argv: list[str]) -> int:
     if action == "monitor":
         parser = argparse.ArgumentParser(prog="wakey remote monitor")
         parser.add_argument("remote")
-        parser.add_argument("--name-regex", required=True)
+        parser.add_argument("--name-regex", default="")
         parser.add_argument("--exclude", action="append", default=[])
         parser.add_argument("--empty-min", type=float, default=10.0)
         parser.add_argument("--stall-min", type=float, default=30.0)
         parser.add_argument("--poll", type=float, default=60.0)
-        parser.add_argument("--target", required=True)
+        parser.add_argument("--target", default="")
         parser.add_argument("--project", default="")
         parser.add_argument("--rules", default="",
                             help="local rules JSON to upload and use (state/rules/<project>.json)")
@@ -441,6 +441,8 @@ def cmd_remote(argv: list[str]) -> int:
             print("ssh argv:")
             print(f"  {remote_mod.ssh_argv(remote_mod.get(args.remote)) + [plan['script']]!r}")
             return 0
+        if not args.name_regex or not args.target:
+            parser.error("--name-regex and --target are required to start a monitor")
         try:
             info = remote_mod.start_monitor(
                 args.remote, name_regex=args.name_regex, exclude=args.exclude,
