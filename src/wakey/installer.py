@@ -557,12 +557,15 @@ def doctor(profile: Path) -> int:
         else:
             report("OK", "load-line", f"started {_iso(last_start)} (install {install_iso})")
 
-    plugin_index = PLUGIN_DIR / "index.js"
-    if last_start is not None and plugin_index.is_file():
-        code_mtime = plugin_index.stat().st_mtime
+    plugin_code = [PLUGIN_DIR / name for name in
+                   ("index.js", "wakey-bridge.js", "remotes.js", "package.json")]
+    existing = [path for path in plugin_code if path.is_file()]
+    if last_start is not None and existing:
+        code_mtime = max(path.stat().st_mtime for path in existing)
+        newest = max(existing, key=lambda path: path.stat().st_mtime).name
         if code_mtime > last_start + 1.0:
             report("WARN", "restart",
-                   f"plugin code is newer ({_iso(code_mtime)}) than the last start "
+                   f"plugin code is newer ({newest} {_iso(code_mtime)}) than the last start "
                    f"({_iso(last_start)}); restart the app")
 
     root = backup_root()
