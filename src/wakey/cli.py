@@ -224,6 +224,32 @@ def cmd_doctor(argv: list[str]) -> int:
     return code or (1 if failures else 0)
 
 
+def cmd_docker(argv: list[str]) -> int:
+    """Guarded ``docker run`` for one constrained test container (server side)."""
+    from wakey import docker  # lazy: only the server runs containers
+
+    options, command = _split_dash(argv)
+    parser = argparse.ArgumentParser(prog="wakey docker")
+    sub = parser.add_subparsers(dest="action", required=True)
+    run_parser = sub.add_parser("run")
+    run_parser.add_argument("--image", required=True)
+    run_parser.add_argument("--name", required=True)
+    run_parser.add_argument("--mount", action="append", default=[], metavar="HOST:TARGET")
+    args = parser.parse_args(options)
+    if args.action != "run":
+        parser.error(f"unknown docker action: {args.action}")
+    if not command:
+        parser.error("missing command after --")
+    mounts = []
+    for raw in args.mount:
+        host, sep, target = raw.partition(":")
+        if not sep or not host or not target:
+            parser.error(f"--mount wants HOST:TARGET, got {raw!r}")
+        mounts.append((host, target))
+    print(docker.launch(args.image, command, name=args.name, mounts=mounts))
+    return 0
+
+
 def cmd_remote(argv: list[str]) -> int:
     from wakey import remote as remote_mod  # lazy: the core never imports the transport
 
@@ -246,11 +272,13 @@ def cmd_remote(argv: list[str]) -> int:
         parser.add_argument("remote")
         parser.add_argument("--name", default="")
         parser.add_argument("--cwd", default=None)
+        parser.add_argument("--test", action="store_true",
+                            help="mark the remote job as a test job (concurrency cap)")
         args = parser.parse_args(options)
         if not command:
             parser.error("missing command after --")
         info = remote_mod.run_command(args.remote, command, job_name=args.name,
-                                      cwd=args.cwd)
+                                      cwd=args.cwd, test=args.test)
         print(f"job: {info['job_id']}")
         print(f"  remote: {info['remote']}")
         return 0
@@ -316,6 +344,7 @@ def main(argv: list[str] | None = None) -> int:
         "jobs": cmd_jobs,
         "reap": cmd_reap,
         "kill": cmd_kill,
+        "docker": cmd_docker,
         "remote": cmd_remote,
         "install": cmd_install,
         "uninstall": cmd_uninstall,

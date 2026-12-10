@@ -280,6 +280,16 @@ def test_run_command_argv(fake, monkeypatch):
     assert "--cwd" in calls[0]
 
 
+def test_run_command_forwards_test_flag(fake, monkeypatch):
+    _add_lab(fake)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(remote, "ssh_exec",
+                        lambda spec, args, *, timeout=120.0: (calls.append(list(args)) or cp(0, "job: j3\n")))
+    remote.run_command("lab", ["true"], test=True)
+    assert "--test" in calls[0]
+    assert calls[0].index("--test") < calls[0].index("--")
+
+
 def test_watch_command_argv(fake, monkeypatch):
     _add_lab(fake)
     calls = []

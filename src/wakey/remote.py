@@ -406,12 +406,14 @@ def upload_pyz(remote: dict[str, Any], directory: str, data: bytes) -> None:
 # ---------------------------------------------------------------------------
 
 def run_command(name: str, command: list[str], job_name: str = "",
-                cwd: str | None = None) -> dict[str, Any]:
+                cwd: str | None = None, test: bool = False) -> dict[str, Any]:
     remote = get(name)
     session = os.environ.get(state.ENV_SESSION) or ""
     args = ["run"]
     if job_name:
         args += ["--name", job_name]
+    if test:
+        args += ["--test"]
     if session:
         args += ["--session", session]
     if cwd:
