@@ -110,10 +110,43 @@ def cmd_stream(argv: list[str]) -> int:
 
 
 def cmd_mcp(argv: list[str]) -> int:
-    if argv:
-        print("wakey mcp takes no arguments", file=sys.stderr)
-        return 2
+    parser = argparse.ArgumentParser(prog="wakey mcp")
+    parser.add_argument("--remote", metavar="HOST", default=None,
+                        help="serve monitor events from this remote's stream over ssh")
+    parser.add_argument("--consumer", default=None,
+                        help="consumer name for the remote cursor (default: mcp)")
+    args = parser.parse_args(argv)
+    if args.remote:
+        return mcp_server.serve(remote=args.remote, consumer=args.consumer or "mcp")
     return mcp_server.serve()
+
+
+def cmd_monitor(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="wakey monitor")
+    parser.add_argument("--id", required=True, help="monitor job id (assigned by the laptop side)")
+    parser.add_argument("--name-regex", required=True)
+    parser.add_argument("--exclude", action="append", default=[])
+    parser.add_argument("--empty-min", type=float, default=10.0)
+    parser.add_argument("--stall-min", type=float, default=30.0)
+    parser.add_argument("--poll", type=float, default=60.0)
+    parser.add_argument("--target", required=True)
+    parser.add_argument("--project", default="")
+    args = parser.parse_args(argv)
+    from wakey import monitor
+
+    return monitor.run(args.id, name_regex=args.name_regex, exclude=args.exclude,
+                       empty_min=args.empty_min, stall_min=args.stall_min,
+                       poll=args.poll, target=args.target, project=args.project)
+
+
+def cmd_monitor_status(argv: list[str]) -> int:
+    if argv:
+        print("wakey monitor-status takes no arguments", file=sys.stderr)
+        return 2
+    from wakey import monitor
+
+    print(monitor.monitor_status())
+    return 0
 
 
 def cmd_supervise(argv: list[str]) -> int:
@@ -341,6 +374,53 @@ def cmd_remote(argv: list[str]) -> int:
         info = remote_mod.watch_command(args.remote, server_args)
         print(info["stdout"].rstrip())
         return 0 if info["job_id"] else 1
+    if action == "monitor":
+        parser = argparse.ArgumentParser(prog="wakey remote monitor")
+        parser.add_argument("remote")
+        parser.add_argument("--name-regex", required=True)
+        parser.add_argument("--exclude", action="append", default=[])
+        parser.add_argument("--empty-min", type=float, default=10.0)
+        parser.add_argument("--stall-min", type=float, default=30.0)
+        parser.add_argument("--poll", type=float, default=60.0)
+        parser.add_argument("--target", required=True)
+        parser.add_argument("--project", default="")
+        parser.add_argument("--status", action="store_true")
+        parser.add_argument("--dry-run", action="store_true")
+        args = parser.parse_args(rest)
+        if args.status:
+            try:
+                print(remote_mod.monitor_status_remote(args.remote))
+            except remote_mod.RemoteError as err:
+                print(f"wakey: {err}", file=sys.stderr)
+                return 1
+            return 0
+        if args.dry_run:
+            import shlex as shlex_mod
+
+            plan = remote_mod.monitor_dry_run(
+                args.remote, name_regex=args.name_regex, exclude=args.exclude,
+                empty_min=args.empty_min, stall_min=args.stall_min, poll=args.poll,
+                target=args.target, project=args.project)
+            print("server argv:")
+            print("  " + " ".join(shlex_mod.quote(str(part))
+                                 for part in [plan["python"], plan["pyz"], *plan["args"]]))
+            print("environment: WAKEY_SERVER=1 WAKEY_HOME=%s WAKEY_DIR=%s"
+                  % (plan["home"], plan["dir"]))
+            print("ssh argv:")
+            print(f"  {remote_mod.ssh_argv(remote_mod.get(args.remote)) + [plan['script']]!r}")
+            return 0
+        try:
+            info = remote_mod.start_monitor(
+                args.remote, name_regex=args.name_regex, exclude=args.exclude,
+                empty_min=args.empty_min, stall_min=args.stall_min, poll=args.poll,
+                target=args.target, project=args.project)
+        except remote_mod.RemoteError as err:
+            print(f"wakey: {err}", file=sys.stderr)
+            return 1
+        print(f"monitor: {info['job_id']}")
+        print(f"  remote: {info['remote']}")
+        print(f"  log: {info['log']}")
+        return 0
     if action == "stream":
         parser = argparse.ArgumentParser(prog="wakey remote stream")
         parser.add_argument("remote")
@@ -368,8 +448,12 @@ HELP = """usage: wakey <command> [options]
   remote watch <HOST> --container NAME                    watch a server container
   remote watch <HOST> --cmd-file F                        watch with server argv from F
   remote stream <HOST> --after N                          follow a server's stream
+  remote monitor <HOST> --name-regex R --target T        start a project monitor on the server
+  remote monitor <HOST> --status                         monitor status on the server
+  remote monitor <HOST> ... --dry-run                    print the exact launch argv
   remote list                                            configured remotes
-  mcp                                                     MCP stdio server
+  monitor --id ID --name-regex R --target T              project monitor (server side)
+  mcp [--remote HOST --consumer C]                        MCP stdio server
   install [--dry-run] [--profile DIR]                     add the MCP row + plugin bundle
   install --remote HOST [--dry-run]                       install on an ssh server
   uninstall [--dry-run] [--profile DIR]                   remove the MCP row + plugin bundle
@@ -392,6 +476,8 @@ def main(argv: list[str] | None = None) -> int:
         "watch": cmd_watch,
         "stream": cmd_stream,
         "mcp": cmd_mcp,
+        "monitor": cmd_monitor,
+        "monitor-status": cmd_monitor_status,
         "_supervise": cmd_supervise,
         "digest": cmd_digest,
         "jobs": cmd_jobs,

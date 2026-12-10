@@ -27,6 +27,7 @@ DRIVER = textwrap.dedent("""
     from wakey import digest as digest_mod
     from wakey import docker as docker_mod
     from wakey import stream as stream_mod
+    from wakey import monitor as monitor_mod
     from wakey import supervisor as supervisor_mod
 
     calls = []
@@ -53,6 +54,10 @@ DRIVER = textwrap.dedent("""
     def fake_build(directory):
         return {"job": {}}
 
+    def fake_monitor(ref, **kw):
+        calls.append({"kind": "monitor", "ref": ref, "kw": kw})
+        return 0
+
     supervisor_mod.start_job = fake_start
     supervisor_mod.make_container_job = fake_container
     supervisor_mod.supervise_container = fake_supervise
@@ -60,6 +65,7 @@ DRIVER = textwrap.dedent("""
     stream_mod.follow = fake_follow
     digest_mod.build_digest = fake_build
     digest_mod.render_digest = lambda digest: "digest"
+    monitor_mod.run = fake_monitor
 
     for raw in sys.stdin.read().splitlines():
         if not raw.strip():
@@ -94,7 +100,10 @@ def test_pyz_accepts_the_exact_laptop_argv(tmp_path):
     watch_argv = ["watch", *remote.watch_server_args("wakey-michael-x", "w"),
                   "--session", "s1"]
     cases = [run_argv, watch_argv, remote.stream_once_args(3),
-             ["docker", "rm", "--name", "wakey-michael-x"]]
+             ["docker", "rm", "--name", "wakey-michael-x"],
+             remote.monitor_args("m-20261210-120000-abcd", name_regex="^da_",
+                                 exclude=["ejpark_cl"], empty_min=10, stall_min=30,
+                                 poll=60, target="da_orchestrator", project="dense")]
     (tmp_path / "home").mkdir()
     env = {"WAKEY_HOME": str(tmp_path / "home"), "DSH_SESSION_ID": "s1",
            # the parser is under test, not the server guard: keep it inactive
@@ -110,7 +119,7 @@ def test_pyz_accepts_the_exact_laptop_argv(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     outputs = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
-    assert len(outputs) == 4, result.stdout
+    assert len(outputs) == 5, result.stdout
 
     run = outputs[0]
     assert run["code"] == 0 and run["calls"][0]["kind"] == "run"
@@ -132,3 +141,11 @@ def test_pyz_accepts_the_exact_laptop_argv(tmp_path):
 
     docker = outputs[3]
     assert docker["calls"] == [{"kind": "docker-rm", "name": "wakey-michael-x"}]
+
+    monitor = outputs[4]
+    assert monitor["code"] == 0 and monitor["calls"][0]["kind"] == "monitor"
+    assert monitor["calls"][0]["ref"] == "m-20261210-120000-abcd"
+    assert monitor["calls"][0]["kw"] == {"name_regex": "^da_", "exclude": ["ejpark_cl"],
+                                         "empty_min": 10.0, "stall_min": 30.0,
+                                         "poll": 60.0, "target": "da_orchestrator",
+                                         "project": "dense"}

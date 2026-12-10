@@ -289,6 +289,7 @@ export class WakeyBridge {
       const event = { ...raw }
       const remote = typeof event.remote === 'string' ? event.remote : ''
       const session = typeof event.session === 'string' ? event.session : ''
+      const target = typeof event.target === 'string' ? event.target : ''
       // dedupe key per remote stream: the remote namespace plus its seq
       if (remote) {
         event.id = event.id || `r:${remote}:${event.seq ?? '?'}`
@@ -296,6 +297,12 @@ export class WakeyBridge {
         event.id = `${event.job || 'job'}:${event.type || 'event'}:${event.ts || this.now()}`
       }
       if (!session) {
+        // Events carrying a target belong to a non-dsh consumer (e.g. an MCP
+        // server reading the lab stream): never a wake for us, never an orphan.
+        if (target) {
+          if (remote) consumed.push(event)
+          continue
+        }
         this.state.orphans += 1
         if (remote) consumed.push(event) // nothing to route to: let the cursor move
         continue

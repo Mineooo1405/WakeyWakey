@@ -108,6 +108,40 @@ def _log_tail(path: Path) -> list[str]:
     return tail_lines(path, TAIL_LINES)
 
 
+def render_monitor_event(event: dict[str, Any]) -> str:
+    """Digest for a project-monitor event (queue_empty / stall), consumer-side."""
+    monitor_id = event.get("monitor_id") or event.get("job_id") or "?"
+    lines = [f"wakey monitor {monitor_id} [{event.get('project') or 'project'}]"
+             f"  target: {event.get('target') or '?'}",
+             f"label: {event.get('label')}  idle: {event.get('idle_min')} min"]
+    containers = event.get("containers") or []
+    lines.append("containers: " + (", ".join(containers) if containers else "(none running)"))
+    gpus = event.get("gpus") or {}
+    util = event.get("util") or {}
+    if gpus:
+        parts = []
+        for name in sorted(gpus):
+            ids = ",".join(str(gpu) for gpu in gpus[name])
+            usage = util.get(str(gpus[name][0])) if gpus[name] else None
+            if usage is None:
+                usage = util.get(name)
+            parts.append(f"{name}: gpu{ids}" + (f" util={usage}%" if usage is not None else ""))
+        lines.append("gpus: " + "; ".join(parts))
+    util_keys = [key for key, value in util.items() if key not in gpus and value is not None]
+    if util_keys:
+        lines.append("gpu util: " + ", ".join(f"gpu{key}={util[key]}%" for key in sorted(util_keys)))
+    if event.get("unknown_gpus"):
+        lines.append("note: GPU mapping unknown for " + ", ".join(event["unknown_gpus"])
+                     + " - no stall detection for those containers")
+    tail = [redact(str(line))[:LINE_MAX] for line in (event.get("log_tail") or [])][-TAIL_LINES:]
+    if tail:
+        lines.append(f"last {len(tail)} log lines:")
+        lines.extend("  " + line for line in tail)
+    if event.get("hint"):
+        lines.append(f"hint: {event['hint']}")
+    return "\n".join(lines)
+
+
 def render_digest(digest: dict[str, Any]) -> str:
     job = digest.get("job", {})
     lines = [f"wakey job {job.get('id')}" + (f" ({job.get('name')})" if job.get("name") else "")]

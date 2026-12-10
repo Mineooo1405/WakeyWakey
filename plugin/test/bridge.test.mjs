@@ -402,6 +402,29 @@ test('cap follows the loop key across different job ids', async () => {
   }
 })
 
+test('ignores events targeted at a non-dsh consumer (no wake, no orphan)', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const agents = new Map([['session-a', agent]])
+  const bridge = makeBridge(home, agents)
+  const consumed = []
+  bridge.onDelivered = (events) => consumed.push(...events)
+  bridge.start()
+  try {
+    bridge.ingest({ id: 'r:lab:1', remote: 'lab', seq: 1, type: 'monitor',
+      label: 'stall', target: 'da_orchestrator', job: 'm1' })
+    bridge.ingest({ id: 'r:lab:2', remote: 'lab', seq: 2, type: 'finished',
+      label: 'failed', job: 'j9', session: 'session-a', digest: 'wakey job j9' })
+    bridge.pump()
+    await waitFor(() => agent.received.length === 1)
+    assert.equal(bridge.state.orphans, 0, 'consumer-targeted event is not an orphan')
+    assert.equal(consumed.filter((event) => event.target === 'da_orchestrator').length, 1)
+    assert.equal(agent.received.length, 1)
+  } finally {
+    bridge.stop()
+  }
+})
+
 test('session backstop caps wakes even when every job is new', async () => {
   const home = tmpHome()
   const agent = new FakeAgent()

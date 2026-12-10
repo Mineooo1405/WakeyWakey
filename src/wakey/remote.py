@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shlex
 import socket
 import subprocess
@@ -484,6 +485,97 @@ def watch_command(name: str, server_args: list[str]) -> dict[str, Any]:
     proc = ssh_exec(remote, args)
     return {"remote": remote["name"], "job_id": job_id_from(proc.stdout),
             "returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+
+
+# ---------------------------------------------------------------------------
+# project monitor: one long-running process per project on the server
+# ---------------------------------------------------------------------------
+
+def new_monitor_id() -> str:
+    return "m" + time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(2)
+
+
+def monitor_args(monitor_ref: str, *, name_regex: str, exclude: list[str] | None = None,
+                 empty_min: float = 10.0, stall_min: float = 30.0, poll: float = 60.0,
+                 target: str = "", project: str = "") -> list[str]:
+    """The exact ``wakey.pyz monitor`` argv (shared with tests and the dry-run)."""
+    args = ["monitor", "--id", monitor_ref, "--name-regex", name_regex,
+            "--empty-min", str(float(empty_min)), "--stall-min", str(float(stall_min)),
+            "--poll", str(float(poll)), "--target", target]
+    for item in exclude or []:
+        args += ["--exclude", item]
+    if project:
+        args += ["--project", project]
+    return args
+
+
+def monitor_log_path(remote: dict[str, Any], monitor_ref: str) -> str:
+    return _join(str(remote["home"]), "logs", f"monitor-{monitor_ref}.log")
+
+
+def monitor_script(remote: dict[str, Any], monitor_ref: str, args: list[str]) -> str:
+    """Detached launch line: setsid + redirects, so it survives the laptop ssh.
+
+    Every line still starts with ``umask 077`` (via the transport seam) and the
+    env carries ``WAKEY_SERVER=1`` so the server guardrails and audit apply.
+    """
+    owner = str(remote.get("owner") or "").strip()
+    owner_expr = shlex.quote(owner) if owner else "$(id -un)"
+    logdir = _join(str(remote["home"]), "logs")
+    log = monitor_log_path(remote, monitor_ref)
+    server = " ".join(shlex.quote(str(item)) for item in args)
+    return (f"mkdir -p {shlex.quote(logdir)}; cd {shlex.quote(str(remote['dir']))} || exit 1; "
+            f"{UMASK}setsid env "
+            f"WAKEY_HOME={shlex.quote(str(remote['home']))} WAKEY_SERVER=1 "
+            f"WAKEY_DIR={shlex.quote(str(remote['dir']))} WAKEY_OWNER={owner_expr} "
+            f"{shlex.quote(str(remote.get('python') or 'python3'))} "
+            f"{shlex.quote(str(remote['pyz']))} {server} "
+            f"</dev/null >> {shlex.quote(log)} 2>&1 & echo {shlex.quote('job: ' + monitor_ref)}")
+
+
+def monitor_dry_run(name: str, *, name_regex: str, exclude: list[str] | None = None,
+                    empty_min: float = 10.0, stall_min: float = 30.0, poll: float = 60.0,
+                    target: str = "", project: str = "", monitor_ref: str | None = None,
+                    ) -> dict[str, Any]:
+    """Build the exact launch command without touching the network (AGENTS 6.6)."""
+    remote = get(name)
+    ref = monitor_ref or new_monitor_id()
+    args = monitor_args(ref, name_regex=name_regex, exclude=exclude, empty_min=empty_min,
+                        stall_min=stall_min, poll=poll, target=target, project=project)
+    script = monitor_script(remote, ref, args)
+    return {"remote": remote["name"], "job_id": ref, "args": args, "script": script,
+            "python": str(remote.get("python") or "python3"),
+            "pyz": str(remote["pyz"]), "dir": str(remote["dir"]),
+            "home": str(remote["home"]), "log": monitor_log_path(remote, ref)}
+
+
+def start_monitor(name: str, *, name_regex: str, exclude: list[str] | None = None,
+                  empty_min: float = 10.0, stall_min: float = 30.0, poll: float = 60.0,
+                  target: str = "", project: str = "", monitor_ref: str | None = None,
+                  ) -> dict[str, Any]:
+    """Launch one detached monitor on the server; returns its id and argv."""
+    plan = monitor_dry_run(name, name_regex=name_regex, exclude=exclude, empty_min=empty_min,
+                           stall_min=stall_min, poll=poll, target=target, project=project,
+                           monitor_ref=monitor_ref)
+    remote = get(name)
+    proc = ssh_shell(remote, plan["script"], timeout=60.0)
+    out = proc.stdout if isinstance(proc.stdout, str) else proc.stdout.decode(errors="replace")
+    err = proc.stderr if isinstance(proc.stderr, str) else proc.stderr.decode(errors="replace")
+    if proc.returncode != 0 or f"job: {plan['job_id']}" not in out:
+        raise RemoteError(
+            f"remote monitor failed to start on {remote['name']} (exit {proc.returncode}): "
+            f"{(err or out).strip()[-600:]}")
+    return plan
+
+
+def monitor_status_remote(name: str) -> str:
+    remote = get(name)
+    proc = ssh_exec(remote, ["monitor-status"], timeout=60.0)
+    out = proc.stdout if isinstance(proc.stdout, str) else proc.stdout.decode(errors="replace")
+    if proc.returncode != 0:
+        err = proc.stderr if isinstance(proc.stderr, str) else proc.stderr.decode(errors="replace")
+        raise RemoteError(f"remote monitor status failed: {(err or out).strip()[-400:]}")
+    return out.strip()
 
 
 def poll_event(remote: dict[str, Any], *, after: int, job_id: str,

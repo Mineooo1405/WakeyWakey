@@ -4,9 +4,12 @@ from __future__ import annotations
 import json
 import sys
 import threading
+import time
+from pathlib import Path
 from typing import Any
 
-from wakey import __version__, digest as digest_mod, events, reap, state
+from wakey import __version__, digest as digest_mod, events, reap, remote as remote_mod, state
+from wakey.util import read_json, write_json
 
 PROTOCOL_VERSION = "2025-06-18"
 SUPPORTED_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18"}
@@ -21,7 +24,8 @@ TOOLS: list[dict[str, Any]] = [
             "Block until a wakey-supervised job finishes, stalls, or times out, then return a "
             "short digest. Returns 'no event yet' before the deadline; call again then. "
             "Pass consumer to keep your own delivery cursor (default 'mcp'), and job_ids to wait "
-            "only for those jobs; events of other jobs stay undelivered for this consumer."
+            "only for those jobs; events of other jobs stay undelivered for this consumer. "
+            "With --remote, wait_for_event returns project-monitor events for this consumer."
         ),
         "inputSchema": {
             "type": "object",
@@ -74,7 +78,128 @@ def _error(request_id: Any, code: int, message: str) -> None:
     _send({"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}})
 
 
+def _feed_text(proc: Any) -> str:
+    out = getattr(proc, "stdout", "") or ""
+    if isinstance(out, bytes):
+        out = out.decode(errors="replace")
+    return out
+
+
+class RemoteFeed:
+    """``wait_for_event`` over ssh against a remote's stream, per-consumer cursor.
+
+    No dsh plugin is involved: the MCP server runs on the laptop, wraps the ssh
+    stream, and keeps its own cursor under ``<WAKEY_HOME>/mcp-cursors.json``.
+    Only events whose ``target`` equals this consumer are returned; other
+    consumers' events advance the cursor and stay undelivered for us.
+    """
+
+    def __init__(self, remote_name: str, consumer: str, home: Path | None = None,
+                 ssh_exec: Any = None, clock: Any = None, sleep: Any = None):
+        self.remote_name = remote_name
+        self.consumer = consumer
+        self.home = Path(home) if home is not None else state.home()
+        self._ssh = ssh_exec
+        self._clock = clock or time.time
+        self._sleep = sleep or time.sleep
+
+    def _cursor_path(self) -> Path:
+        return self.home / "mcp-cursors.json"
+
+    def load_cursor(self) -> int:
+        raw = read_json(self._cursor_path(), {}) or {}
+        entry = raw.get(self.remote_name) or {}
+        try:
+            return int(entry.get(self.consumer) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def save_cursor(self, seq: int) -> None:
+        raw = read_json(self._cursor_path(), {}) or {}
+        raw.setdefault(self.remote_name, {})[self.consumer] = int(seq)
+        self.home.mkdir(parents=True, exist_ok=True)
+        write_json(self._cursor_path(), raw)
+
+    def _exec(self, args: list[str], timeout: float) -> Any:
+        if self._ssh is not None:
+            return self._ssh(args, timeout=timeout)
+        return remote_mod.ssh_exec(remote_mod.get(self.remote_name), args, timeout=timeout)
+
+    def wait(self, timeout: float) -> dict[str, Any] | None:
+        cursor = self.load_cursor()
+        deadline = self._clock() + float(timeout)
+        while True:
+            proc = self._exec(["stream", "--once", "--after", str(cursor),
+                               "--client-host", remote_mod.CLIENT_HOST], 40.0)
+            for line in _feed_text(proc).splitlines():
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                if event.get("type") == "cursor-reset":
+                    try:
+                        cursor = max(cursor, int(event.get("seq") or 0))
+                    except (TypeError, ValueError):
+                        pass
+                    self.save_cursor(cursor)
+                    continue
+                seq = event.get("seq")
+                if not isinstance(seq, int) or seq <= cursor:
+                    continue
+                cursor = seq
+                self.save_cursor(cursor)
+                if (event.get("target") == self.consumer
+                        and event.get("type") in WAKE_TYPES | {"monitor"}):
+                    return event
+            self.save_cursor(cursor)
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                return None
+            self._sleep(min(1.0, remaining))
+
+    def list_jobs(self) -> str:
+        return _feed_text(self._exec(["jobs"], 40.0))
+
+    def job_digest(self, job_id: str) -> str:
+        return _feed_text(self._exec(["digest", job_id], 40.0))
+
+
+_REMOTE_FEED: RemoteFeed | None = None
+
+
+def set_remote_feed(feed: RemoteFeed | None) -> None:
+    global _REMOTE_FEED
+    _REMOTE_FEED = feed
+
+
+def _text(proc: Any) -> str:
+    return _feed_text(proc)
+
+
 def call_tool(name: str, arguments: dict[str, Any]) -> str:
+    feed = _REMOTE_FEED
+    if feed is not None:
+        if name == "wait_for_event":
+            raw = arguments.get("timeout_s")
+            try:
+                timeout = float(raw) if raw is not None else state.max_wait_default()
+            except (TypeError, ValueError):
+                return "error: timeout_s must be a number of seconds"
+            found = feed.wait(timeout)
+            if found is None:
+                return (f"no monitor event yet for consumer '{feed.consumer}' on "
+                        f"{feed.remote_name}; call wait_for_event again "
+                        f"(blocked up to {timeout:.0f}s)")
+            return digest_mod.render_monitor_event(found)
+        if name == "list_jobs":
+            return feed.list_jobs()
+        if name == "job_digest":
+            job_id = str(arguments.get("job_id") or "").strip()
+            if not job_id:
+                return "error: job_id is required"
+            return feed.job_digest(job_id)
     if name == "wait_for_event":
         raw = arguments.get("timeout_s")
         try:
@@ -172,7 +297,9 @@ def reap_loop(stop: threading.Event, interval: float = REAP_INTERVAL) -> None:
         stop.wait(interval)
 
 
-def serve() -> int:
+def serve(remote: str | None = None, consumer: str | None = None) -> int:
+    if remote:
+        set_remote_feed(RemoteFeed(remote, (consumer or "mcp").strip() or "mcp"))
     # The Host starts this server eagerly when it boots (mcp-manager mounts
     # configured servers at startup), which makes it the reliable place to reap
     # jobs whose supervisor died while the app was closed. Reap once now, then
