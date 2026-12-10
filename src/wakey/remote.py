@@ -429,12 +429,14 @@ def run_command(name: str, command: list[str], job_name: str = "",
             "stdout": proc.stdout, "stderr": proc.stderr}
 
 
-def watch_command(name: str, container: str, job_name: str = "",
-                  interval: float = 10.0) -> dict[str, Any]:
+def watch_command(name: str, container: str, job_name: str = "") -> dict[str, Any]:
     remote = get(name)
-    args = ["watch", "--container", container, "--interval", str(interval)]
+    args = ["watch", "--container", container]
     if job_name:
         args += ["--name", job_name]
+    session = os.environ.get(state.ENV_SESSION) or ""
+    if session:
+        args += ["--session", session]
     proc = ssh_exec(remote, args)
     return {"remote": remote["name"], "job_id": job_id_from(proc.stdout),
             "returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}

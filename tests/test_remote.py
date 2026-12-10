@@ -295,9 +295,11 @@ def test_watch_command_argv(fake, monkeypatch):
     calls = []
     monkeypatch.setattr(remote, "ssh_exec",
                         lambda spec, args, *, timeout=120.0: (calls.append(list(args)) or cp(0, "job: j3\n")))
+    monkeypatch.setenv("DSH_SESSION_ID", "sess-9")
     remote.watch_command("lab", "trainer", job_name="w")
-    assert calls[0][:4] == ["watch", "--container", "trainer", "--interval"]
+    assert calls[0][:3] == ["watch", "--container", "trainer"]
     assert "--name" in calls[0]
+    assert "sess-9" in calls[0]
 
 
 def test_stream_argv_options():

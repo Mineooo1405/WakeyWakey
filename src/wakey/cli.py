@@ -225,29 +225,37 @@ def cmd_doctor(argv: list[str]) -> int:
 
 
 def cmd_docker(argv: list[str]) -> int:
-    """Guarded ``docker run`` for one constrained test container (server side)."""
+    """Guarded docker helpers for test containers (server side): run and rm."""
     from wakey import docker  # lazy: only the server runs containers
 
     options, command = _split_dash(argv)
-    parser = argparse.ArgumentParser(prog="wakey docker")
-    sub = parser.add_subparsers(dest="action", required=True)
-    run_parser = sub.add_parser("run")
-    run_parser.add_argument("--image", required=True)
-    run_parser.add_argument("--name", required=True)
-    run_parser.add_argument("--mount", action="append", default=[], metavar="HOST:TARGET")
-    args = parser.parse_args(options)
-    if args.action != "run":
-        parser.error(f"unknown docker action: {args.action}")
-    if not command:
-        parser.error("missing command after --")
-    mounts = []
-    for raw in args.mount:
-        host, sep, target = raw.partition(":")
-        if not sep or not host or not target:
-            parser.error(f"--mount wants HOST:TARGET, got {raw!r}")
-        mounts.append((host, target))
-    print(docker.launch(args.image, command, name=args.name, mounts=mounts))
-    return 0
+    if not options:
+        raise SystemExit("usage: wakey docker run|rm ...")
+    action, rest = options[0], options[1:]
+    if action == "run":
+        parser = argparse.ArgumentParser(prog="wakey docker run")
+        parser.add_argument("--image", required=True)
+        parser.add_argument("--name", required=True)
+        parser.add_argument("--mount", action="append", default=[], metavar="HOST:TARGET")
+        args = parser.parse_args(rest)
+        if not command:
+            parser.error("missing command after --")
+        mounts = []
+        for raw in args.mount:
+            host, sep, target = raw.partition(":")
+            if not sep or not host or not target:
+                parser.error(f"--mount wants HOST:TARGET, got {raw!r}")
+            mounts.append((host, target))
+        print(docker.launch(args.image, command, name=args.name, mounts=mounts))
+        return 0
+    if action == "rm":
+        parser = argparse.ArgumentParser(prog="wakey docker rm")
+        parser.add_argument("--name", required=True)
+        args = parser.parse_args(rest)
+        removed = docker.remove(args.name)
+        print(f"{'removed' if removed else 'could not remove'} container {args.name}")
+        return 0 if removed else 1
+    raise SystemExit(f"unknown docker action: {action}")
 
 
 def cmd_remote(argv: list[str]) -> int:

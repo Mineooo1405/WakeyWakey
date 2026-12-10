@@ -77,10 +77,18 @@ def stop(name: str, timeout: float = 60.0) -> bool:
     return bool(proc is not None and proc.returncode == 0)
 
 
+def full_name(name: str) -> str:
+    """Prefix a short name with ``wakey-<owner>-`` (docker.run accepts either)."""
+    who = guard.owner()
+    prefix = guard.DOCKER_PREFIX.format(owner=who)
+    return name if name.startswith(prefix) else prefix + name
+
+
 def remove(name: str, timeout: float = 60.0) -> bool:
     """Remove our own container; refuses anything without prefix+label."""
-    guard.check_docker(name)
-    proc = _run(["rm", "-f", name], timeout=timeout)
+    full = full_name(name)
+    guard.check_docker(full)
+    proc = _run(["rm", "-f", full], timeout=timeout)
     return bool(proc is not None and proc.returncode == 0)
 
 
