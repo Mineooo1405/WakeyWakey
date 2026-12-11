@@ -489,6 +489,31 @@ def test_container_exited_reports_nonzero_exit_code() -> None:
     assert emitted[0]["evidence"]["exit_code"] == 137
 
 
+def test_container_exited_classifies_the_failure_from_the_scan() -> None:
+    """The label on the event is digest.classify_failure(scan): a playbook is keyed
+    by ``shape_mismatch``, not by the ``container_exited`` rule."""
+    docker = FakeDocker()
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(docker, clock, emitted)
+    docker.names = ["da_dim"]
+    docker.inspect["da_dim"] = inspect_line()
+    clock.now = BASE
+    mon.tick()
+    docker.names = []
+    docker.inspect["da_dim"] = inspect_line(running=False, status="exited", exit_code=1,
+                                            finished=started_at(BASE + 60.0))
+    docker.tail = ("config: dim=768 hidden=1024\n"
+                   "AssertionError: size mismatch: expected 1024, got 768\n")
+    clock.now = BASE + 60.0
+    mon.tick()
+    event = emitted[0]
+    assert event["label"] == "shape_mismatch"
+    assert event["job_name"] == "da_dim"
+    assert event["digest"].splitlines()[0].startswith(
+        "[wakey] container_exited da_dim exit=1 [shape_mismatch]: ")
+
+
 def test_container_exited_reports_removed_container() -> None:
     """--rm: the container is gone before inspect, so the exit code is unknown."""
     docker = FakeDocker()
@@ -584,11 +609,18 @@ def test_container_exited_removed_uses_status_file_and_job_log(tmp_path) -> None
     assert event["evidence"]["exit_code"] == 137
     assert event["evidence"]["status"] == "failed"
     assert event["job"] == "grid_1e4_005"
+    # {job} for a playbook is the project job, never the monitor id, and {log} is
+    # the resolved job_log_glob path
+    assert event["job_name"] == "grid_1e4_005"
+    assert event["log"] == str(jobs / "grid_1e4_005.log")
     assert "status_file" in event["source"] and "job log" in event["source"]
     assert event["log_scan"] == ["step 1", "step 2", "RuntimeError: boom"]
+    assert event["label"] == "exception", "the event carries the failure classifier"
     assert "exit=137" in event["digest"].splitlines()[0]
     assert "RuntimeError: boom" in event["digest"].splitlines()[0]
     assert "job: grid_1e4_005" in event["digest"]
+    assert "log: " + str(jobs / "grid_1e4_005.log") in event["digest"]
+    assert "failure: exception" in event["digest"]
     assert "source: status_file" in event["digest"]
 
 

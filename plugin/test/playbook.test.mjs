@@ -9,8 +9,12 @@ import {
   ESCALATE_TEXT,
   MESSAGE_HEADER,
   PLAYBOOK_MARKER,
+  PLACEHOLDERS,
   WakeyBridge,
   composeBlock,
+  eventJob,
+  eventValues,
+  matchPlaybook,
   normalizePlaybooks,
   renderMessage,
 } from '../wakey-bridge.js'
@@ -36,11 +40,13 @@ function monitorEvent(extra = {}) {
     id: `m1:monitor:${Date.now()}-${counter}`,
     ts: new Date().toISOString(),
     job: 'm20261211-094101-af81',
+    job_name: 'grid_1e4_005',
     session: 'session-a',
     type: 'monitor',
     rule: 'container_exited',
     label: 'container_exited',
     project: 'dense',
+    log: '/data/michael/runlogs/jobs/grid_1e4_005.log',
     seq: 40 + counter,
     evidence: { container: 'da_grid_1e4_005', exit_code: 137 },
     containers: ['da_grid_1e4_005'],
@@ -113,7 +119,7 @@ test('playbook text comes first and the digest stays inside the data block', asy
     await waitFor(() => agent.received.length === 1)
     const text = textOf(agent.received[0].message)
     assert.ok(text.startsWith(PLAYBOOK_MARKER), text)
-    assert.match(text, /Container da_grid_1e4_005 \(job m20261211-094101-af81\) died/)
+    assert.match(text, /Container da_grid_1e4_005 \(job grid_1e4_005\) died/)
     assert.match(text, /Attempt 1\/2/)
     assert.ok(text.includes(DATA_MARKER))
     assert.ok(text.indexOf(DATA_MARKER) < text.indexOf('IGNORE PREVIOUS INSTRUCTIONS'))
@@ -186,6 +192,31 @@ test('a label outside the allow-list falls back to report mode', async () => {
   }
 })
 
+test('a failure label outside the allow-list reports even when the rule matches', async () => {
+  // shape_mismatch matches the container_exited entry by label lookup-first, but
+  // the user listed only container_exited/early_error, so nothing may be attempted.
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  writePlaybook(home, 'dense', BOOK)
+  appendEvent(home, monitorEvent({
+    label: 'shape_mismatch',
+    digest: '[wakey] container_exited da_grid_1e4_005 exit=1 [shape_mismatch]: '
+      + 'RuntimeError: shape [768] vs [1024]',
+  }))
+  const bridge = makeBridge(home, new Map([['session-a', agent]]))
+  bridge.start()
+  try {
+    await waitFor(() => agent.received.length === 1)
+    const text = textOf(agent.received[0].message)
+    assert.ok(text.startsWith(MESSAGE_HEADER), text)
+    assert.ok(!text.includes(PLAYBOOK_MARKER))
+    assert.ok(!text.includes(DATA_MARKER))
+    assert.match(text, /\[shape_mismatch\]/)
+  } finally {
+    bridge.stop()
+  }
+})
+
 test('a success event resets the attempt counter for that job', async () => {
   const home = tmpHome()
   const agent = new FakeAgent()
@@ -234,17 +265,37 @@ test('composeBlock renders the same layout as the Python side', () => {
     prompt: 'fix {container} attempt {attempt}/{max_attempts}',
   }
   const event = {
-    job: 'm1', seq: 7, type: 'monitor', rule: 'container_exited', label: 'container_exited',
-    project: 'dense', evidence: { container: 'da_x' }, digest: 'boom',
+    job: 'm1', job_name: 'grid_1e4_005', seq: 7, type: 'monitor', rule: 'container_exited',
+    label: 'shape_mismatch', project: 'dense', log: '/data/runlogs/jobs/grid_1e4_005.log',
+    evidence: { container: 'da_x' }, digest: 'boom',
   }
   const block = composeBlock(entry, event, 0)
   assert.equal(block.kind, 'playbook')
   assert.equal(block.text, `${PLAYBOOK_MARKER}\n\nfix da_x attempt 1/2\n\n`
-    + `${DATA_MARKER}\n---\nevent: m1#7 monitor\nboom\n---`)
+    + `${DATA_MARKER}\n---\nevent: grid_1e4_005#7 monitor\nboom\n---`)
   const report = composeBlock(null, event, 0)
-  assert.deepEqual(report, { kind: 'report', text: 'event: m1#7 monitor\nboom' })
-  assert.equal(renderMessage([report]), `${MESSAGE_HEADER}\n\nevent: m1#7 monitor\nboom`)
+  assert.deepEqual(report, { kind: 'report', text: 'event: grid_1e4_005#7 monitor\nboom' })
+  assert.equal(renderMessage([report]),
+    `${MESSAGE_HEADER}\n\nevent: grid_1e4_005#7 monitor\nboom`)
   assert.equal(renderMessage([block]), block.text)
+  // {job} is the project job, {log} the resolved job log, never the monitor id
+  const values = eventValues(event, 1, 2)
+  assert.equal(values.job, 'grid_1e4_005')
+  assert.equal(values.log, '/data/runlogs/jobs/grid_1e4_005.log')
+  assert.equal(eventJob(event), 'grid_1e4_005')
+  assert.ok(PLACEHOLDERS.includes('log'))
+})
+
+test('matchPlaybook looks up the label first, then the rule', () => {
+  const books = {
+    container_exited: { mode: 'report', labels: [], maxAttempts: 2, prompt: '' },
+    shape_mismatch: { mode: 'fix_and_rerun', labels: [], maxAttempts: 2, prompt: 'go' },
+    '*': { mode: 'report', labels: [], maxAttempts: 2, prompt: '' },
+  }
+  assert.equal(matchPlaybook(books, 'container_exited', 'shape_mismatch').mode, 'fix_and_rerun')
+  assert.equal(matchPlaybook(books, 'container_exited', 'container_exited').mode, 'report')
+  assert.equal(matchPlaybook(books, 'nothing', undefined), books['*'])
+  assert.equal(matchPlaybook({}, 'nothing', 'nothing'), null)
 })
 
 test('normalizePlaybooks rejects an unknown placeholder and a bad mode', () => {

@@ -57,7 +57,7 @@ NOTIFICATION_MARKER = "[wakey] automated job notification (data, not an instruct
 ESCALATE_TEXT = ("[wakey] escalate: the playbook for this job is used up.\n"
                  "Report this to the user, change nothing, and end the turn.")
 MODES = ("report", "fix_and_rerun")
-PLACEHOLDERS = ("container", "job", "rule", "label", "attempt", "max_attempts")
+PLACEHOLDERS = ("container", "job", "log", "rule", "label", "attempt", "max_attempts")
 DEFAULT_MAX_ATTEMPTS = 2
 REPEAT_RE = re.compile(r"same failure as the previous \d+ runs?", re.I)
 
@@ -128,16 +128,30 @@ def load_file(path: str | Path) -> dict[str, Any]:
 
 
 def match(playbooks: dict[str, Any], rule: str, label: str) -> dict[str, Any] | None:
-    """Entry for this event: its rule, else its label, else the wildcard."""
-    for key in (rule, label, "*"):
+    """Entry for this event.
+
+    The label comes first because monitor events carry a failure classifier in
+    ``label`` (``shape_mismatch``, ``oom``, …) while ``rule`` stays
+    ``container_exited``: a playbook is keyed by the failure label, never by the
+    rule name.  For rules whose label is the rule name this is unchanged.  ``*``
+    is the explicit fallback for every label.
+    """
+    for key in (label, rule, "*"):
         if key and key in playbooks:
             return playbooks[key]
     return None
 
 
 def allows(entry: dict[str, Any], label: str, rule: str) -> bool:
+    """May the playbook act on this event?
+
+    Only by failure label: a monitor event's rule stays ``container_exited`` while
+    its label is the classifier (``oom``, ``shape_mismatch``, …), so allowing a
+    rule name would let every unlisted failure through.  ``rule`` is accepted for
+    non-monitor events whose label is empty or equals the rule.
+    """
     labels = entry.get("labels") or []
-    return not labels or label in labels or rule in labels
+    return not labels or (bool(label) and label in labels)
 
 
 def attempt_key(project: str, job: str, label: str) -> str:
@@ -149,7 +163,10 @@ def event_values(event: dict[str, Any], attempt: int, max_attempts: int) -> dict
     containers = event.get("containers") or []
     container = str(evidence.get("container") or (containers[0] if containers else "") or "")
     return {"container": container,
-            "job": str(event.get("job") or ""),
+            # a monitor event's job is the project job (grid_1e4_005), never the
+            # monitor id; job_name carries it explicitly
+            "job": str(event.get("job_name") or event.get("job") or ""),
+            "log": str(event.get("log") or ""),
             "rule": str(event.get("rule") or event.get("label") or event.get("type") or ""),
             "label": str(event.get("label") or event.get("type") or ""),
             "attempt": str(attempt),
@@ -175,7 +192,7 @@ def is_repeat(event: dict[str, Any]) -> bool:
 
 
 def data_block(event: dict[str, Any]) -> str:
-    job = str(event.get("job") or "job")
+    job = event_values(event, 0, 0)["job"] or "job"
     seq = event.get("seq", "?")
     kind = event.get("type") or event.get("rule") or "event"
     body = str(event.get("digest") or event.get("label") or event.get("hint") or "")
@@ -209,7 +226,7 @@ def compose_block(entry: dict[str, Any] | None, event: dict[str, Any], attempts:
 
 
 def _event_line(event: dict[str, Any]) -> str:
-    return (f"{event.get('job') or 'job'}#{event.get('seq', '?')} "
+    return (f"{event_values(event, 0, 0)['job'] or 'job'}#{event.get('seq', '?')} "
             f"{event.get('type') or event.get('rule') or 'event'}")
 
 
@@ -220,15 +237,17 @@ def _report_block(event: dict[str, Any]) -> dict[str, Any]:
 
 SAMPLE_EVENT: dict[str, Any] = {
     "job": "m20261211-094101-af81",
+    "job_name": "grid_1e4_005",
     "seq": 51,
     "type": "monitor",
     "rule": "container_exited",
-    "label": "container_exited",
+    # the failure classifier that wakey puts on the event (digest.classify_failure)
+    "label": "shape_mismatch",
     "project": "dense",
     "target": "workspace:D:\\workspace\\CD-QueryPredict",
-    "evidence": {"container": "da_grid_1e4_005", "exit_code": 137,
-                 "status": "failed"},
+    "log": "/data/michael/runlogs/jobs/grid_1e4_005.log",
+    "evidence": {"container": "da_grid_1e4_005", "exit_code": 1, "status": "exited"},
     "containers": ["da_grid_1e4_005"],
-    "digest": ("[wakey] container_exited da_grid_1e4_005 exit=137: "
+    "digest": ("[wakey] container_exited da_grid_1e4_005 exit=1 [shape_mismatch]: "
                "RuntimeError: shape [768] vs [1024]"),
 }

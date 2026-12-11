@@ -139,6 +139,43 @@ _EXCEPTION_RE = re.compile(
     r"(\b\w*(?:Error|Exception)\b|device-side assert|out of memory|\bkilled\b|"
     r"^\s*assert\b)", re.I)
 
+# Failure classifier for a dead container, computed on the scanned key lines.
+# Playbooks match on these labels, never on the rule name; anything unlisted is
+# report-only.  Order matters: the first pattern that hits wins.
+FAILURE_LABELS = ("import_error", "missing_file", "hf_offline_cache_miss", "oom",
+                  "cuda_error", "shape_mismatch", "nan_loss", "exception",
+                  "unknown_failure")
+FAILURE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("oom", re.compile(r"(cuda out of memory|outofmemoryerror|\bout of memory\b|"
+                       r"\bkilled\b|memoryerror)", re.I)),
+    ("hf_offline_cache_miss", re.compile(
+        r"(localentrynotfounderror|offline mode is enabled|hf_hub_offline|"
+        r"(huggingface|couldn'?t connect|could not connect).*(offline|cache|connect))", re.I)),
+    ("import_error", re.compile(r"(modulenotfounderror|importerror|no module named)", re.I)),
+    ("missing_file", re.compile(r"(filenotfounderror|no such file or directory|"
+                                r"does not exist)", re.I)),
+    ("cuda_error", re.compile(r"(device-side assert|cudaerror|cuda error|"
+                              r"illegal memory access|nccl|cublas)", re.I)),
+    ("shape_mismatch", re.compile(r"(size mismatch|shape mismatch|"
+                                  r"shape \[[^\]]*\] vs \[[^\]]*\]|expected .{0,80} got|"
+                                  r"must match the size|mat1 and mat2)", re.I)),
+    ("nan_loss", re.compile(r"(loss\b[^\n]{0,40}\bnan\b|\bnan\b[^\n]{0,20}loss|"
+                            r"loss became nan|loss is nan)", re.I)),
+    ("exception", re.compile(r"(traceback|\b\w*(?:error|exception)\b)", re.I)),
+]
+
+
+def classify_failure(lines: list[Any] | None) -> str:
+    """One label for a failed run, from the lines the digest already scanned."""
+    text = "\n".join(str(line) for line in (lines or []) if str(line).strip())
+    if not text:
+        return "unknown_failure"
+    for label, pattern in FAILURE_PATTERNS:
+        if pattern.search(text):
+            return label
+    return "unknown_failure"
+
+
 
 def clip_lines(lines: list[Any], max_bytes: int = KEY_SCAN_BYTES) -> list[str]:
     """Keep the newest lines that fit in ``max_bytes`` (from the end backwards)."""
@@ -215,8 +252,10 @@ def _monitor_headline(event: dict[str, Any]) -> str:
         line = _one_line(matches[-1]) if matches else _one_line(evidence.get("pattern"))
         return f"[wakey] early_error in {container or '?'}: {line or '(no line)'}"
     if rule == "container_exited":
+        label = str(event.get("label") or "")
+        tag = f" [{label}]" if label and label != rule else ""
         if str(evidence.get("status") or "") == "removed":
-            return f"[wakey] container_exited {container} (container removed)"
+            return f"[wakey] container_exited {container} (container removed){tag}"
         exit_code = evidence.get("exit_code")
         suffix = ""
         try:
@@ -232,7 +271,8 @@ def _monitor_headline(event: dict[str, Any]) -> str:
         line = (report["final"] or _last_error_line(event.get("log_tail") or [])
                 or _one_line(evidence.get("note")))
         line = _one_line(line) if line else ""
-        head = f"[wakey] container_exited {container} exit={exit_code if exit_code is not None else '?'}"
+        head = (f"[wakey] container_exited {container} "
+                f"exit={exit_code if exit_code is not None else '?'}{tag}")
         return f"{head}: {line}{suffix}" if line else f"{head}{suffix}"
     if rule == "queue_empty":
         regex = event.get("name_regex") or "matching"
@@ -274,12 +314,19 @@ def render_monitor_event(event: dict[str, Any]) -> str:
     """
     monitor_id = event.get("monitor_id") or event.get("job_id") or "?"
     rule = event.get("rule") or event.get("label") or "?"
+    job_name = event.get("job_name") or ""
+    label = str(event.get("label") or "")
+    kind = f"rule: {rule}"
+    if label and label != rule:
+        kind += f"  failure: {label}"
     lines = [_monitor_headline(event),
-             f"monitor: {monitor_id}  rule: {rule}"
+             f"monitor: {monitor_id}  {kind}"
              f"  project: {event.get('project') or '-'}"
              f"  target: {event.get('target') or '?'}"]
-    if event.get("job"):
-        lines.append(f"job: {_one_line(event['job'], 120)}")
+    if job_name:
+        lines.append(f"job: {_one_line(job_name, 120)}")
+    if event.get("log"):
+        lines.append(f"log: {_one_line(event['log'], 240)}")
     if event.get("source"):
         lines.append(f"source: {_one_line(event['source'], 200)}")
     headline_used_idle = rule in ("queue_empty", "stall", "log_silent", "eta_exceeded")

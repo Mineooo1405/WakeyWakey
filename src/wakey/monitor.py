@@ -1046,8 +1046,10 @@ class Monitor:
                 evidence["job"] = job
             if early_count:
                 evidence["early_error_matches"] = early_count
+            failure = digest.classify_failure(scan)
             event = self._emit_rule(
-                "container_exited", now, evidence=evidence, job=job, source=source,
+                "container_exited", now, label=failure, job=job, job_name=job,
+                log=job_log or "", evidence=evidence, source=source,
                 log_tail=scan[-TAIL_LINES:], log_scan=scan)
             if event:
                 emitted.append(event)
@@ -1075,7 +1077,8 @@ class Monitor:
             if job_log:
                 source += f"; job log {job_log}"
         event = self._emit_rule(
-            "container_exited", now, evidence=evidence, job=job, source=source,
+            "container_exited", now, label=digest.classify_failure(scan), job=job,
+            job_name=job, log=job_log or "", evidence=evidence, source=source,
             log_tail=scan[-TAIL_LINES:], log_scan=scan)
         return [event] if event else []
 

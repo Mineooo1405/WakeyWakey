@@ -3,7 +3,8 @@ import json
 import time
 
 from wakey import state
-from wakey.digest import (build_digest, clip_lines, render_digest, render_monitor_event)
+from wakey.digest import (build_digest, classify_failure, clip_lines, render_digest,
+                          render_monitor_event)
 
 
 def _seed(directory, log_lines, argv=None, env=None, status="failed", exit_code=1):
@@ -202,13 +203,51 @@ def test_monitor_digest_names_the_source_and_job() -> None:
                            containers=["da_grid_1e4_005"],
                            evidence={"container": "da_grid_1e4_005",
                                      "exit_code": 137, "status": "failed"},
-                           job="grid_1e4_005",
+                           job_name="grid_1e4_005",
+                           log="/data/michael/runlogs/jobs/grid_1e4_005.log",
                            source="status_file /data/michael/runlogs/queue_status.tsv"
                                   " + job log /data/michael/runlogs/jobs/grid_1e4_005.log",
                            log_scan=["RuntimeError: boom"], log_tail=["RuntimeError: boom"])
     text = render_monitor_event(event)
     assert "job: grid_1e4_005" in text
+    assert "log: /data/michael/runlogs/jobs/grid_1e4_005.log" in text
     assert "source: status_file /data/michael/runlogs/queue_status.tsv" in text
+
+
+def test_classify_failure_labels_the_key_lines() -> None:
+    cases = {
+        "import_error": ["ModuleNotFoundError: No module named 'colbert'"],
+        "missing_file": ["FileNotFoundError: /data/corpus.tsv"],
+        "hf_offline_cache_miss": ["LocalEntryNotFoundError: offline mode is enabled"],
+        "oom": ["torch.cuda.OutOfMemoryError: CUDA out of memory"],
+        "cuda_error": ["CUDA error: device-side assert triggered"],
+        "shape_mismatch": ["AssertionError: size mismatch: expected 1024, got 768"],
+        "nan_loss": ["step 400 loss nan, aborting"],
+        "exception": ["ValueError: bad split"],
+        "unknown_failure": ["step 999 done, exiting"],
+    }
+    for label, lines in cases.items():
+        assert classify_failure(lines) == label, (label, lines)
+    assert classify_failure([]) == "unknown_failure"
+    # the label a digest prints is the label a playbook is keyed by
+    assert classify_failure(["RuntimeError: shape [768] vs [1024]"]) == "shape_mismatch"
+
+
+def test_container_exited_headline_carries_the_classifier_label() -> None:
+    scan = ["config: dim=768 hidden=1024", "Traceback (most recent call last):",
+            "RuntimeError: shape [768] vs [1024]"]
+    event = _monitor_event(rule="container_exited", label="shape_mismatch",
+                           job_name="grid_1e4_005",
+                           log="/data/michael/runlogs/jobs/grid_1e4_005.log",
+                           containers=["da_grid_1e4_005"],
+                           evidence={"container": "da_grid_1e4_005", "exit_code": 1,
+                                     "status": "exited"},
+                           log_scan=scan, log_tail=scan)
+    lines = render_monitor_event(event).splitlines()
+    assert lines[0] == ("[wakey] container_exited da_grid_1e4_005 exit=1 [shape_mismatch]: "
+                        "RuntimeError: shape [768] vs [1024]")
+    assert "rule: container_exited  failure: shape_mismatch" in lines[1]
+    assert "job: grid_1e4_005" in render_monitor_event(event)
 
 
 def test_clip_lines_keeps_the_newest_lines_within_the_byte_cap() -> None:
