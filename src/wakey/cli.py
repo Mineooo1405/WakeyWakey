@@ -433,6 +433,7 @@ def cmd_project(argv: list[str]) -> int:
         parser.add_argument("--mount-rw", action="append", default=[], metavar="HOST[:TARGET]",
                             help="read-write mount for outputs or caches")
         parser.add_argument("--env", action="append", default=[], metavar="KEY=VALUE")
+        parser.add_argument("--env-whitelist", action="append", default=[], metavar="KEY")
         parser.add_argument("--legacy-pattern", action="append", default=[],
                             help="watch-only container regex with a (?P<job>...) group")
         parser.add_argument("--min-free-gb", type=int, default=None)
@@ -518,7 +519,7 @@ def cmd_project(argv: list[str]) -> int:
             "caches": args.caches,
             "min_free_gb": args.min_free_gb if args.min_free_gb is not None else 50,
             "env": env,
-            "env_whitelist": sorted(env),
+            "env_whitelist": sorted(set(args.env_whitelist) | set(env)),
             "rules": {},
             "wake": {"cap_per_hour": 6},
             "legacy_patterns": args.legacy_pattern,
