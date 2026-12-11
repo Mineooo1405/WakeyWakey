@@ -727,6 +727,111 @@ def stream_foreground(name: str, after: int, keepalive: float = 15.0) -> int:
         return 130
 
 
+# ---------------------------------------------------------------------------
+# project daemon (phase 3a, shadow)
+# ---------------------------------------------------------------------------
+
+def new_daemon_id() -> str:
+    return "d" + time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(2)
+
+
+def daemon_args(daemon_ref: str, *, project: str, shadow: bool = True,
+                poll: float | None = None, rules_path: str = "") -> list[str]:
+    """The exact ``wakey.pyz daemon run`` argv."""
+    args = ["daemon", "run", "--project", project, "--id", daemon_ref]
+    if shadow:
+        args.append("--shadow")
+    if poll is not None:
+        args += ["--poll", str(float(poll))]
+    if rules_path:
+        args += ["--rules", rules_path]
+    return args
+
+
+def daemon_log_path(remote: dict[str, Any], daemon_ref: str) -> str:
+    return _join(str(remote["home"]), "logs", f"daemon-{daemon_ref}.log")
+
+
+def daemon_script(remote: dict[str, Any], daemon_ref: str, args: list[str]) -> str:
+    owner = str(remote.get("owner") or "").strip()
+    owner_expr = shlex.quote(owner) if owner else "$(id -un)"
+    logdir = _join(str(remote["home"]), "logs")
+    log = daemon_log_path(remote, daemon_ref)
+    server = " ".join(shlex.quote(str(item)) for item in args)
+    return (f"mkdir -p {shlex.quote(logdir)}; cd {shlex.quote(str(remote['dir']))} || exit 1; "
+            f"{UMASK}setsid env "
+            f"WAKEY_HOME={shlex.quote(str(remote['home']))} WAKEY_SERVER=1 "
+            f"WAKEY_DIR={shlex.quote(str(remote['dir']))} WAKEY_OWNER={owner_expr} "
+            f"{shlex.quote(str(remote.get('python') or 'python3'))} "
+            f"{shlex.quote(str(remote['pyz']))} {server} "
+            f"</dev/null >> {shlex.quote(log)} 2>&1 & echo {shlex.quote('job: ' + daemon_ref)}")
+
+
+def daemon_dry_run(name: str, *, project: str, shadow: bool = True,
+                   poll: float | None = None, rules_path: str = "",
+                   daemon_ref: str | None = None) -> dict[str, Any]:
+    """Build the exact launch commands without touching the network (AGENTS 6.6)."""
+    remote = get(name)
+    ref = daemon_ref or new_daemon_id()
+    window = window_script(remote, project)
+    args = daemon_args(ref, project=project, shadow=shadow, poll=poll,
+                       rules_path=rules_path)
+    script = daemon_script(remote, ref, args)
+    return {"remote": remote["name"], "job_id": ref, "args": args,
+            "script": _umask(script), "window": _umask(window),
+            "python": str(remote.get("python") or "python3"),
+            "pyz": str(remote["pyz"]), "dir": str(remote["dir"]),
+            "home": str(remote["home"]), "log": daemon_log_path(remote, ref)}
+
+
+def window_script(remote: dict[str, Any], project: str) -> str:
+    """Tell the daemon where the watcher's plan and status table live (read-only)."""
+    base = str(remote["dir"])
+    return (f"test -d {shlex.quote(base)} && "
+            f"ls -la {shlex.quote(_join(base, 'state'))} >/dev/null")
+
+
+def start_daemon(name: str, *, project: str, shadow: bool = True,
+                 poll: float | None = None, rules_path: str = "",
+                 daemon_ref: str | None = None) -> dict[str, Any]:
+    """Launch one detached shadow daemon on the server; returns its id and argv."""
+    plan = daemon_dry_run(name, project=project, shadow=shadow, poll=poll,
+                          rules_path=rules_path, daemon_ref=daemon_ref)
+    remote = get(name)
+    proc = ssh_shell(remote, plan["script"], timeout=60.0)
+    out = proc.stdout if isinstance(proc.stdout, str) else proc.stdout.decode(errors="replace")
+    err = proc.stderr if isinstance(proc.stderr, str) else proc.stderr.decode(errors="replace")
+    if proc.returncode != 0 or f"job: {plan['job_id']}" not in out:
+        raise RemoteError(
+            f"remote daemon failed to start on {remote['name']} (exit {proc.returncode}): "
+            f"{(err or out).strip()[-600:]}")
+    return plan
+
+
+def daemon_status_remote(name: str) -> str:
+    remote = get(name)
+    proc = ssh_exec(remote, ["daemon", "status"], timeout=60.0)
+    out = proc.stdout if isinstance(proc.stdout, str) else proc.stdout.decode(errors="replace")
+    if proc.returncode != 0:
+        err = proc.stderr if isinstance(proc.stderr, str) else proc.stderr.decode(errors="replace")
+        raise RemoteError(f"remote daemon status failed: {(err or out).strip()[-400:]}")
+    return out.strip()
+
+
+def stop_daemon(name: str, daemon_ref: str) -> str:
+    """Stop one shadow daemon through its own job-scoped STOP file (no signals)."""
+    remote = get(name)
+    path = _join(str(remote["home"]), "jobs", daemon_ref, "STOP")
+    script = (f"mkdir -p {shlex.quote(_join(str(remote['home']), 'jobs', daemon_ref))} && "
+              f"printf 'stop\\n' > {shlex.quote(path)}")
+    proc = ssh_shell(remote, script, timeout=60.0)
+    out = proc.stdout if isinstance(proc.stdout, str) else proc.stdout.decode(errors="replace")
+    err = proc.stderr if isinstance(proc.stderr, str) else proc.stderr.decode(errors="replace")
+    if proc.returncode != 0:
+        raise RemoteError(f"remote daemon stop failed: {(err or out).strip()[-400:]}")
+    return path
+
+
 if __name__ == "__main__":  # pragma: no cover - manual helper
     if len(sys.argv) > 2:
         sys.exit(stream_foreground(sys.argv[1], int(sys.argv[2])))

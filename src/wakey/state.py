@@ -73,6 +73,64 @@ def stream_seq_path() -> Path:
     return home() / "events.seq"
 
 
+def daemons_dir() -> Path:
+    """Per-project daemon heartbeats: one file, rewritten every tick."""
+    return home() / "daemons"
+
+
+def daemon_path(project: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", (project or "").strip()) or "unknown"
+    return daemons_dir() / f"{safe}.json"
+
+
+def read_daemons(now: float | None = None) -> list[dict[str, Any]]:
+    """Read every heartbeat; ``age_s`` is None when the tick time is missing."""
+    from wakey.util import pid_alive
+
+    stamp = time.time() if now is None else now
+    out: list[dict[str, Any]] = []
+    directory = daemons_dir()
+    if not directory.is_dir():
+        return out
+    for path in sorted(directory.glob("*.json")):
+        data = read_json(path, {}) or {}
+        if not isinstance(data, dict) or not data.get("project"):
+            continue
+        last = data.get("last_tick_at")
+        age = round(max(0.0, stamp - float(last)), 1) if isinstance(last, (int, float)) else None
+        pid = data.get("pid")
+        out.append({
+            "project": str(data.get("project")),
+            "mode": str(data.get("mode") or ""),
+            "shadow": bool(data.get("shadow")),
+            "poll_s": data.get("poll_s"),
+            "pid": pid,
+            "pid_alive": pid_alive(int(pid)) if isinstance(pid, int) else None,
+            "started_at": data.get("started_at"),
+            "age_s": age,
+            "target": str(data.get("target") or ""),
+        })
+    return out
+
+
+def write_daemon_heartbeat(project: str, **fields: Any) -> Path:
+    path = daemon_path(project)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = dict(fields)
+    payload.setdefault("project", project)
+    payload["written_at"] = iso_now()
+    write_json(path, payload)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return path
+
+
+def iso_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
 def meta_path(directory: Path) -> Path:
     return Path(directory) / "meta.json"
 

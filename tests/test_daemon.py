@@ -1,0 +1,370 @@
+"""Phase 3a shadow daemon: decisions, adoption, mirroring, heartbeat."""
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+
+import pytest
+
+from wakey import daemon, preflight, project, queue, state, stream
+
+DENSE = {
+    "version": 2,
+    "project": "dense",
+    "owner": "michael",
+    "data_root": "/data/michael",
+    "workdir": "/data/DenseAnalysis",
+    "container": {"prefix": "da_"},
+    "mounts": {
+        "ro": ["/data/michael/DenseAnalysis:/data/DenseAnalysis"],
+        "rw": ["/data/michael/DenseAnalysis/outputs:/data/DenseAnalysis/outputs"],
+    },
+    "gpus": {"allowed": [0, 1, 2, 3], "min_free_mib": 23000, "max_concurrent": 4},
+    "families": {"default": {"timeout_min": 60, "output_gb": 5},
+                 "smoke": {"timeout_min": 20, "output_gb": 2}},
+    "images": {"allow": ["9fc6ed1139f3"]},
+    "migration": {"plan_file": "/runlogs/watcher.plan",
+                  "status_file": "/runlogs/queue_status.tsv"},
+}
+
+STARTED = "2026-12-11T00:00:00.000000000Z"
+
+
+def config(**patch):
+    raw = {key: value for key, value in DENSE.items()}
+    raw.update(patch)
+    return project.normalize(raw)
+
+
+def ok(out: str = "") -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess([], 0, out, "")
+
+
+def inspect_line(running: bool = True) -> str:
+    return "|".join([
+        "/var/log/x.log", "true" if running else "false",
+        "running" if running else "exited", "false", "false", STARTED, "0",
+        "0001-01-01T00:00:00Z", "[]", "[]",
+    ])
+
+
+class FakeDocker:
+    def __init__(self) -> None:
+        self.names: list[str] = []
+        self.inspect: dict[str, str] = {}
+
+    def run(self, argv: list[str]) -> subprocess.CompletedProcess:
+        if argv[:2] == ["docker", "ps"]:
+            return ok("\n".join(self.names))
+        if argv[:2] == ["docker", "inspect"]:
+            return ok(self.inspect[argv[-1]])
+        if argv[:2] == ["docker", "logs"]:
+            return ok("")
+        if argv[:1] == ["nvidia-smi"]:
+            return ok("")
+        raise AssertionError(f"unexpected: {argv}")
+
+
+class FakeShell:
+    """nvidia-smi answers; every other script is refused loudly."""
+
+    def __init__(self, cards: list[tuple[int, int, int]], procs: dict[int, list[str]]):
+        self.cards = cards
+        self.procs = procs
+        self.calls: list[str] = []
+
+    def __call__(self, script: str) -> tuple[int, str, str]:
+        self.calls.append(script)
+        if "--query-gpu=index,uuid,memory.used,memory.total" in script:
+            lines = [f"{index},GPU-{index},{used},{total}"
+                     for index, used, total in self.cards]
+            return 0, "\n".join(lines) + "\n", ""
+        if "--query-compute-apps" in script:
+            lines = [f"GPU-{index}, {pid}, python, 1000"
+                     for index, pids in self.procs.items() for pid in pids]
+            return 0, "\n".join(lines) + "\n", ""
+        raise AssertionError(f"unexpected shell script: {script}")
+
+
+def free_cards(count: int = 4, *, used: int = 0) -> FakeShell:
+    cards = [(index, used, 24576) for index in range(count)]
+    return FakeShell(cards, {})
+
+
+def row(job_id: str = "dense-smoke", *, name: str = "smoke", status: str = "ready",
+        gpus: list[int] | None = None, family: str = "smoke",
+        command: list[str] | None = None, deps: list[str] | None = None,
+        shadow: bool = False) -> dict:
+    data = {
+        "job_id": job_id, "project": "dense", "name": name, "family": family,
+        "command": command or ["python", "p311_colbert_smoke.py"],
+        "gpus": list(gpus or []), "env": {}, "status": status,
+        "deps": list(deps or []), "shadow": shadow,
+        "submitted_at": "2026-12-11T00:00:00Z",
+    }
+    queue.write_row(data)
+    return data
+
+
+def with_plan(cfg: dict, command: list[str], gpus: list[int],
+              family: str = "smoke") -> dict:
+    return project.approve_plan(cfg, family, command, gpus, card_hours=1.0,
+                                seeds=[1, 2, 3], approved_by="user",
+                                approved_at="2026-12-11T08:00:00+09:00")
+
+
+def make(cfg: dict, cards: FakeShell | None = None, *, docker: FakeDocker | None = None,
+         texts: dict[str, str] | None = None, clock=daemon._wall_clock) -> daemon.Daemon:
+    docker = docker or FakeDocker()
+    cards = cards or free_cards()
+    mapping = texts or {}
+    return daemon.Daemon("dense", cfg, {"rules": {}, "poll": 60},
+                         job_id="d-test", runner=docker, shell=cards,
+                         read_text=lambda path: mapping.get(path),
+                         emit=lambda event: None, clock=clock,
+                         sleep=lambda seconds: None)
+
+
+def log_actions() -> list[str]:
+    path = queue.queue_log_path("dense")
+    if not path.is_file():
+        return []
+    return [json.loads(line)["action"] for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def log_rows() -> list[dict]:
+    path = queue.queue_log_path("dense")
+    if not path.is_file():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+# -- the free-card rule ------------------------------------------------------
+
+def test_a_free_card_needs_two_consecutive_polls():
+    command = ["python", "train.py", "--gpus", "0"]
+    cfg = with_plan(config(), command, [0])
+    row("dense-gpu", name="gpu", gpus=[0], family="smoke", command=command)
+    inst = make(cfg)
+
+    first = inst.tick()
+    assert [(item["action"], item["reason"]) for item in first] == [("wait", "gpu_busy")]
+    second = inst.tick()
+    assert [(item["action"], item["reason"]) for item in second] == [
+        ("launch", "shadow mode: decisions only")]
+    assert log_actions().count("would_wait") == 1
+    assert log_actions().count("would_launch") == 1
+    launch = [entry for entry in log_rows() if entry["action"] == "would_launch"][0]
+    assert launch["job"] == "dense-gpu" and launch["gpus"] == [0]
+    assert launch["shadow"] is True
+
+
+def test_a_foreign_process_keeps_a_card_busy_forever():
+    command = ["python", "train.py"]
+    cfg = with_plan(config(gpus={"allowed": [0], "min_free_mib": 23000,
+                                 "max_concurrent": 4}), command, [0])
+    row("dense-gpu", name="gpu", gpus=[0], command=command)
+    busy = FakeShell([(0, 1000, 24576)], {0: ["12345"]})
+    inst = make(cfg, busy)
+
+    for _ in range(4):
+        assert [item["reason"] for item in inst.tick()] == ["gpu_busy"]
+    # poll counter resets, the card is never free
+    assert inst.state.polls == {"0": 0}
+    cards = preflight.gpu_state(busy)
+    assert inst._free_cards(cards) == set()
+    assert "would_launch" not in log_actions()
+
+
+def test_memory_below_the_threshold_is_not_free():
+    command = ["python", "train.py"]
+    cfg = with_plan(config(gpus={"allowed": [0], "min_free_mib": 23000,
+                                 "max_concurrent": 4}), command, [0])
+    row("dense-gpu", name="gpu", gpus=[0], command=command)
+    tight = FakeShell([(0, 20000, 24576)], {})  # 4576 MiB free < 23000
+    inst = make(cfg, tight)
+    inst.tick()
+    assert [item["reason"] for item in inst.tick()] == ["gpu_busy"]
+
+
+def test_a_four_card_job_waits_until_all_four_are_free():
+    command = ["python", "train.py", "--gpus", "0,1,2,3"]
+    cfg = with_plan(config(), command, [0, 1, 2, 3])
+    row("dense-big", name="big", gpus=[0, 1, 2, 3], command=command)
+    partly = FakeShell([(0, 0, 24576), (1, 0, 24576), (2, 0, 24576),
+                        (3, 3000, 24576)], {3: ["777"]})
+    inst = make(cfg, partly)
+    inst.tick()
+    assert [item["reason"] for item in inst.tick()] == ["gpu_busy"]
+    # once the fourth card is free it still needs its own second poll
+    inst.shell = free_cards()
+    assert [item["reason"] for item in inst.tick()] == ["gpu_busy"]
+    assert [item["action"] for item in inst.tick()] == ["launch"]
+
+
+def test_two_ready_gpu_rows_cannot_claim_the_same_card_in_one_tick():
+    command = ["python", "train.py"]
+    cfg = with_plan(config(), command, [0])
+    row("dense-a", name="a", gpus=[0], command=command)
+    row("dense-b", name="b", gpus=[0], command=command)
+    inst = make(cfg)
+    inst.tick()  # first poll
+    decisions = inst.tick()
+    by_job = {item["job"]: item for item in decisions}
+    assert by_job["dense-a"]["action"] == "launch"
+    assert by_job["dense-b"]["reason"] == "gpu_busy"
+
+
+def test_a_gpu_job_without_an_approved_plan_waits_with_reason_plan():
+    command = ["python", "train.py"]
+    cfg = config()
+    row("dense-gpu", name="gpu", gpus=[0], command=command)
+    inst = make(cfg)
+    inst.tick()
+    assert [item["reason"] for item in inst.tick()] == ["plan"]
+    assert "would_launch" not in log_actions()
+
+
+def test_a_shadow_row_is_never_dispatchable():
+    row("dense-shadow-smoke", name="smoke", status="pending", shadow=True)
+    inst = make(config())
+    decisions = inst.tick()
+    assert [(item["action"], item["reason"]) for item in decisions] == [("wait", "shadow")]
+
+
+def test_dependencies_and_blocked_rows_wait_with_their_own_reason():
+    row("dense-first", name="first", status="running")
+    row("dense-second", name="second", deps=["dense-first"])
+    row("dense-blocked", name="blocked", status="blocked")
+    inst = make(config())
+    reasons = {item["job"]: item["reason"] for item in inst.tick()}
+    assert reasons == {"dense-second": "deps", "dense-blocked": "preflight"}
+
+
+def test_max_concurrent_holds_the_rest_back():
+    for index in range(5):
+        row(f"dense-{index}", name=f"job{index}")
+    cfg = config(gpus={"allowed": [0, 1, 2, 3], "min_free_mib": 23000,
+                       "max_concurrent": 4})
+    inst = make(cfg)
+    decisions = inst.tick()
+    actions = [item["action"] for item in decisions]
+    assert actions.count("launch") == 4
+    assert actions.count("wait") == 1
+    assert [item["reason"] for item in decisions if item["action"] == "wait"] == [
+        "max_concurrent"]
+
+
+# -- adoption and shadow input ----------------------------------------------
+
+def test_a_running_container_is_adopted_as_a_running_row():
+    docker = FakeDocker()
+    docker.names = ["da_train_x"]
+    docker.inspect = {"da_train_x": inspect_line(running=True)}
+    inst = make(config(), docker=docker)
+    inst.tick()
+
+    rows = queue.all_rows("dense")
+    assert len(rows) == 1
+    assert rows[0]["status"] == "running" and rows[0]["adopted"] is True
+    assert rows[0]["container"] == "da_train_x"
+    assert "adopt" in log_actions()
+    # an adopted row is not a dispatch candidate
+    assert all(item["job"] != rows[0]["job_id"] for item in inst.tick())
+
+
+def test_a_row_with_the_same_name_is_marked_running_instead_of_duplicated():
+    existing = row("dense-train_x", name="train_x", status="pending")
+    docker = FakeDocker()
+    docker.names = ["da_train_x"]
+    docker.inspect = {"da_train_x": inspect_line(running=True)}
+    inst = make(config(), docker=docker)
+    inst.tick()
+    rows = queue.all_rows("dense")
+    assert len(rows) == 1 and rows[0]["job_id"] == existing["job_id"]
+    assert rows[0]["status"] == "running" and rows[0]["container"] == "da_train_x"
+
+
+def test_the_watcher_plan_and_status_table_are_mirrored_as_shadow_rows():
+    texts = {"/runlogs/watcher.plan": "smoke\nQUEUE_EMPTY\n",
+             "/runlogs/queue_status.tsv": (
+                 "job\tstatus\nsmoke\tdone\nencode\tpending\n")}
+    inst = make(config(), texts=texts)
+    decisions = inst.tick()
+    assert decisions == []
+    rows = {item["name"]: item for item in queue.all_rows("dense")}
+    assert set(rows) == {"smoke", "encode"}
+    assert all(item["shadow"] is True and item["status"] == "pending"
+               for item in rows.values())
+    assert log_actions().count("shadow-add") == 2
+    # mirrored rows are reported, never dispatched
+    assert {item["reason"] for item in inst.tick()} == {"shadow"}
+
+
+def test_mirroring_is_idempotent_across_ticks():
+    inst = make(config(), texts={"/runlogs/watcher.plan": "smoke\n"})
+    inst.tick()
+    inst.tick()
+    assert len(queue.all_rows("dense")) == 1
+    assert log_actions().count("shadow-add") == 1
+
+
+# -- lifecycle ---------------------------------------------------------------
+
+def test_the_stop_flag_ends_the_tick_without_deciding():
+    inst = make(config())
+    inst.directory.mkdir(parents=True, exist_ok=True)
+    (inst.directory / "STOP").write_text("stop\n", encoding="utf-8")
+    with pytest.raises(daemon.DaemonStopped):
+        inst.tick()
+    assert log_actions() == []
+
+
+def test_the_heartbeat_is_written_every_tick_and_status_reads_it():
+    fixed = 1_700_000_000.0
+    inst = make(config(), clock=lambda: fixed)
+    inst.tick()
+    rows = state.read_daemons(now=fixed)
+    assert len(rows) == 1
+    assert rows[0]["project"] == "dense" and rows[0]["mode"] == "shadow"
+    assert rows[0]["shadow"] is True and rows[0]["poll_s"] == 60.0
+    assert rows[0]["age_s"] == 0.0
+    assert "daemon dense mode=shadow shadow=True" in daemon.status("dense")
+
+
+def test_launching_raises_in_shadow_mode():
+    inst = make(config())
+    with pytest.raises(daemon.DaemonError, match="not implemented"):
+        inst._launch("dense-x")
+
+
+def test_the_stream_keepalive_carries_the_daemon_heartbeat(tmp_path):
+    inst = make(config())
+    inst.tick()
+    events = tmp_path / "events.jsonl"
+    events.write_text("", encoding="utf-8")
+    out = io.StringIO()
+
+    class Enough(Exception):
+        pass
+
+    def stop(seconds: float) -> None:
+        raise Enough
+
+    with pytest.raises(Enough):
+        stream.follow(0, out=out, path=events, keepalive=0.0, poll=0.0,
+                      sleep=stop, clock=inst.clock)
+    beat = json.loads(out.getvalue().strip().splitlines()[-1])
+    assert beat["type"] == "keepalive"
+    assert beat["daemons"][0]["project"] == "dense"
+    assert beat["daemons"][0]["mode"] == "shadow"
+
+
+def test_cli_refuses_to_start_without_the_shadow_flag(monkeypatch):
+    from wakey import cli
+
+    called: list[str] = []
+    monkeypatch.setattr(daemon, "run", lambda *a, **k: called.append("run") or 0)
+    assert cli.main(["daemon", "run", "--project", "dense"]) == 3
+    assert called == []

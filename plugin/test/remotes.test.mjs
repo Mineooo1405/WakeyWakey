@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Remote stream plumbing, against a fake ssh spawn and a fake clock.
  * No dsh imports: this is the dsh-free half, like wakey-bridge.
  */
@@ -334,3 +334,21 @@ test('two concurrent streams delivering the same (remote, seq) yield one deliver
   assert.equal(bridge.state.pending.s.length, 1)
   assert.equal(bridge.state.pending.s[0].id, 'r:lab:5')
 })
+
+test('a keepalive line is forwarded with its daemon heartbeats', () => {
+  const { streams, children, events } = makeStreams({ lab: remoteRecord() })
+  const seen = []
+  streams.onKeepalive = (name, event) => seen.push({ name, event })
+  streams.start()
+  const child = children[0]
+  child.stdout.emit('data', JSON.stringify({
+    type: 'keepalive', last_seq: 7,
+    daemons: [{ project: 'dense', mode: 'shadow', poll_s: 60, age_s: 190 }],
+  }) + '\n')
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].name, 'lab')
+  assert.equal(seen[0].event.daemons[0].age_s, 190)
+  // a keepalive is not an event and never advances the delivery cursor
+  assert.equal(events.length, 0)
+})
+

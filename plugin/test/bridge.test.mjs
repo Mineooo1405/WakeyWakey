@@ -1,4 +1,4 @@
-import test from 'node:test'
+﻿import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -624,3 +624,93 @@ test('same monitor, rule and container is capped after capPerHour', async () => 
     bridge.stop()
   }
 })
+
+// -- daemon heartbeat (phase 3a) --------------------------------------------
+
+function keepalive(daemons) {
+  return { type: 'keepalive', last_seq: 12, ts: new Date().toISOString(), daemons }
+}
+
+function daemon(extra = {}) {
+  return { project: 'dense', mode: 'shadow', shadow: true, poll_s: 60, pid: 404,
+    pid_alive: true, started_at: 1796950000, age_s: 10, target: 'session:s1', ...extra }
+}
+
+test('a fresh daemon heartbeat sends nothing', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const bridge = makeBridge(home, new Map([['s1', agent]]))
+  bridge.start()
+  try {
+    bridge.observeKeepalive('lab', keepalive([daemon({ age_s: 30 })]))
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    assert.equal(agent.received.length, 0)
+    assert.deepEqual(bridge.state.daemonAlerts, {})
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('a daemon silent for more than three polls wakes once and re-arms', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const bridge = makeBridge(home, new Map([['s1', agent]]))
+  bridge.start()
+  try {
+    bridge.observeKeepalive('lab', keepalive([daemon({ age_s: 200 })]))
+    await waitFor(() => agent.received.length === 1)
+    const text = textOf(agent.received[0].message)
+    assert.match(text, /\[wakey\] daemon_dead dense: no heartbeat for 200s/)
+    assert.match(text, /poll 60s/)
+    assert.match(text, /mode shadow/)
+    // the same episode does not wake twice
+    bridge.observeKeepalive('lab', keepalive([daemon({ age_s: 260 })]))
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.equal(agent.received.length, 1)
+    // a fresh tick re-arms, the next silence wakes again
+    bridge.observeKeepalive('lab', keepalive([daemon({ age_s: 5 })]))
+    bridge.observeKeepalive('lab', keepalive([daemon({ age_s: 200 })]))
+    await waitFor(() => agent.received.length === 2)
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('a daemon heartbeat for another target is never a wake for this session', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const bridge = makeBridge(home, new Map([['s1', agent]]))
+  bridge.start()
+  try {
+    bridge.observeKeepalive('lab', keepalive([daemon({ age_s: 200, target: 'da_orchestrator' })]))
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    assert.equal(agent.received.length, 0)
+    assert.equal(bridge.state.orphans, 0)
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('a stale daemon for a workspace with no live session is held and delivered later', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const sessions = []
+  const bridge = makeBridge(home, new Map([['session-w', agent]]), {
+    listSessions: () => sessions,
+  })
+  bridge.start()
+  try {
+    bridge.observeKeepalive('lab', keepalive([daemon({
+      age_s: 200, target: 'workspace:D:\\workspace\\CD-QueryPredict',
+    })]))
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    assert.equal(agent.received.length, 0)
+    assert.equal(bridge.state.workspacePending.length, 1)
+    sessions.push({ id: 'session-w', cwd: 'd:/workspace/cd-querypredict/' })
+    bridge._retryWorkspacePending()
+    await waitFor(() => agent.received.length === 1)
+  } finally {
+    bridge.stop()
+  }
+})
+

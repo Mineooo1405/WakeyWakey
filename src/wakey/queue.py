@@ -151,6 +151,20 @@ def read_row(project_name: str, job_id: str) -> dict[str, Any]:
     return row
 
 
+def all_rows(project_name: str) -> list[dict[str, Any]]:
+    """Every row in the project, oldest first; a broken row is skipped, not fatal."""
+    rows: list[dict[str, Any]] = []
+    directory = jobs_dir(project_name)
+    if not directory.is_dir():
+        return rows
+    for path in sorted(directory.glob("*.json")):
+        data = read_json(path, {}) or {}
+        if isinstance(data, dict) and data.get("job_id"):
+            rows.append(data)
+    rows.sort(key=lambda row: (str(row.get("submitted_at") or ""), str(row.get("job_id"))))
+    return rows
+
+
 def write_row(row: dict[str, Any]) -> Path:
     project_name = str(row["project"])
     row["updated_at"] = iso()

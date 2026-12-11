@@ -49,7 +49,8 @@ export function streamArgv(record, cursor, keepaliveSeconds = KEEPALIVE_S, clien
 }
 
 export class RemoteStreams {
-  constructor({ home, remotes, onEvent, onDelivered, spawn = nodeSpawn, now = Date.now,
+  constructor({ home, remotes, onEvent, onDelivered, onKeepalive, spawn = nodeSpawn,
+                now = Date.now,
                 setTimer = (fn, ms) => setTimeout(fn, ms),
                 clearTimer = (handle) => clearTimeout(handle),
                 log = () => {}, keepaliveSeconds = KEEPALIVE_S, random = Math.random,
@@ -58,6 +59,7 @@ export class RemoteStreams {
     this.remotes = remotes || {}
     this.onEvent = onEvent || (() => {})
     this.onDelivered = onDelivered || (() => {})
+    this.onKeepalive = onKeepalive || (() => {})
     this.spawn = spawn
     this.now = now
     this.setTimer = setTimer
@@ -231,7 +233,10 @@ export class RemoteStreams {
     }
     if (!event || typeof event !== 'object') return
     const type = event.type || 'event'
-    if (type === 'keepalive') return
+    if (type === 'keepalive') {
+      this.onKeepalive(name, event)
+      return
+    }
     if (type === 'stopped') {
       this.log(`wakey-dsh: remote ${name}: ${event.reason || 'STOP'}; stream closed, not reconnecting`)
       this.stoppedRemotes.add(name)

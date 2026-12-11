@@ -147,6 +147,49 @@ def cmd_mcp(argv: list[str]) -> int:
     return mcp_server.serve()
 
 
+def cmd_daemon(argv: list[str]) -> int:
+    if not argv:
+        print("usage: wakey daemon run --project P [--shadow] | wakey daemon status",
+              file=sys.stderr)
+        return 2
+    action, rest = argv[0], argv[1:]
+    from wakey import daemon as daemon_mod
+
+    if action == "run":
+        parser = argparse.ArgumentParser(prog="wakey daemon run")
+        parser.add_argument("--project", required=True)
+        parser.add_argument("--shadow", action="store_true",
+                            help="decide and record only; never launch (phase 3a)")
+        parser.add_argument("--poll", type=float, default=None)
+        parser.add_argument("--id", default="", help="daemon id (assigned by the launcher)")
+        parser.add_argument("--rules", default="", help="rules JSON file for the monitor half")
+        parser.add_argument("--once", action="store_true", help="run one tick and print it")
+        args = parser.parse_args(rest)
+        if not args.shadow:
+            print("daemon: live dispatch is not implemented; only --shadow runs "
+                  "(phase 3a)", file=sys.stderr)
+            return 3
+        try:
+            return daemon_mod.run(args.project, shadow=True, poll=args.poll,
+                                  rules_path=args.rules, once=args.once,
+                                  daemon_id=args.id)
+        except daemon_mod.DaemonError as err:
+            print(f"daemon: {err}", file=sys.stderr)
+            return 1
+    if action == "status":
+        parser = argparse.ArgumentParser(prog="wakey daemon status")
+        parser.add_argument("--project", default="")
+        args = parser.parse_args(rest)
+        print(daemon_mod.status(args.project))
+        return 0
+    print(f"unknown daemon action: {action}", file=sys.stderr)
+    return 2
+
+
+def cmd_daemon_status(argv: list[str]) -> int:
+    return cmd_daemon(["status", *argv])
+
+
 def cmd_monitor(argv: list[str]) -> int:
     if argv and argv[0] == "--finalize":
         parser = argparse.ArgumentParser(prog="wakey monitor")
@@ -1223,6 +1266,63 @@ def cmd_remote(argv: list[str]) -> int:
         info = remote_mod.watch_command(args.remote, server_args)
         print(info["stdout"].rstrip())
         return 0 if info["job_id"] else 1
+    if action == "daemon":
+        import shlex as shlex_mod
+
+        parser = argparse.ArgumentParser(prog="wakey remote daemon")
+        parser.add_argument("remote")
+        parser.add_argument("--project", required=True)
+        parser.add_argument("--shadow", action="store_true",
+                            help="phase 3a: decisions only (required)")
+        parser.add_argument("--poll", type=float, default=None)
+        parser.add_argument("--rules", default="", help="server-side rules path")
+        parser.add_argument("--status", action="store_true")
+        parser.add_argument("--stop", default="", metavar="ID",
+                            help="stop one daemon through its job-scoped STOP file")
+        parser.add_argument("--dry-run", action="store_true")
+        args = parser.parse_args(rest)
+        if args.status:
+            try:
+                print(remote_mod.daemon_status_remote(args.remote))
+            except remote_mod.RemoteError as err:
+                print(f"wakey: {err}", file=sys.stderr)
+                return 1
+            return 0
+        if args.stop:
+            try:
+                path = remote_mod.stop_daemon(args.remote, args.stop)
+            except remote_mod.RemoteError as err:
+                print(f"wakey: {err}", file=sys.stderr)
+                return 1
+            print(f"stop flag: {path}")
+            return 0
+        if args.dry_run:
+            plan = remote_mod.daemon_dry_run(args.remote, project=args.project,
+                                             shadow=args.shadow, poll=args.poll,
+                                             rules_path=args.rules)
+            print("server argv:")
+            print("  " + " ".join(shlex_mod.quote(str(part))
+                                 for part in [plan["python"], plan["pyz"], *plan["args"]]))
+            print("environment: WAKEY_SERVER=1 WAKEY_HOME=%s WAKEY_DIR=%s"
+                  % (plan["home"], plan["dir"]))
+            print(f"log: {plan['log']}")
+            print("ssh argv:")
+            print(f"  {remote_mod.ssh_argv(remote_mod.get(args.remote)) + [plan['script']]!r}")
+            return 0
+        if not args.shadow:
+            print("daemon: live dispatch is not implemented; pass --shadow (phase 3a)",
+                  file=sys.stderr)
+            return 3
+        try:
+            info = remote_mod.start_daemon(args.remote, project=args.project,
+                                           shadow=True, poll=args.poll,
+                                           rules_path=args.rules)
+        except remote_mod.RemoteError as err:
+            print(f"wakey: {err}", file=sys.stderr)
+            return 1
+        print(f"daemon: {info['job_id']}")
+        print(f"log: {info['log']}")
+        return 0
     if action == "monitor":
         parser = argparse.ArgumentParser(prog="wakey remote monitor")
         parser.add_argument("remote")
@@ -1321,6 +1421,11 @@ HELP = """usage: wakey <command> [options]
   remote monitor <HOST> ... --dry-run                    print the exact launch argv
   remote list                                            configured remotes
   monitor --id ID --name-regex R --target T [--rules F]   project monitor (server side)
+  daemon run --project P [--shadow] [--poll S] [--rules F]  project daemon (server side)
+  daemon run --project P --shadow --once                  one tick, print the decisions
+  daemon status [--project P]                             daemon heartbeats and age
+  remote daemon <HOST> --project P --shadow [--dry-run]    start a shadow daemon on the server
+  remote daemon <HOST> --status                            daemon heartbeats on the server
   project init [--project N] [--remote HOST] [--images T] per-project wakey.project.json
   project show|validate [FILE]                             print / check a project file
   submit --cmd-file F [--chain C] [--after JOB_ID]        queue a job on the server
@@ -1361,6 +1466,8 @@ def main(argv: list[str] | None = None) -> int:
         "mcp": cmd_mcp,
         "monitor": cmd_monitor,
         "monitor-status": cmd_monitor_status,
+        "daemon": cmd_daemon,
+        "daemon-status": cmd_daemon_status,
         "project": cmd_project,
         "submit": cmd_submit,
         "status": cmd_status,

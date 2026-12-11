@@ -42,7 +42,7 @@ IMAGE_ID_RE = re.compile(r"^(sha256:)?[0-9a-f]{12,64}$")
 MODES = ("shadow", "smoke", "owner")
 PULL_MODES = ("never",)
 DEFAULT_MIGRATION = {"status_file": "", "watcher_pid_file": "", "mode": "shadow",
-                     "cron_contains": "watcher_guard.sh"}
+                     "cron_contains": "watcher_guard.sh", "plan_file": ""}
 DEFAULT_FAMILY = {"timeout_min": 60, "output_gb": 5.0}
 
 
@@ -372,6 +372,7 @@ def normalize(config: Any) -> dict[str, Any]:
     out["migration"] = {
         "mode": mode,
         "status_file": _as_str(migration.get("status_file") or "", "status_file"),
+        "plan_file": _as_str(migration.get("plan_file") or "", "plan_file"),
         "watcher_pid_file": _as_str(migration.get("watcher_pid_file") or "", "watcher_pid_file"),
         "cron_contains": _as_str(migration.get("cron_contains") or
                                  DEFAULT_MIGRATION["cron_contains"], "cron_contains"),

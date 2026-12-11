@@ -1,0 +1,520 @@
+"""Project daemon, phase 3a: shadow decisions only.
+
+The daemon replaces the per-project monitor process: one process per project,
+same rules and the same event stream, plus dispatch decisions.  In shadow mode
+(``--shadow``, the only mode this build ships) it *decides* and records what it
+would do:
+
+    would_launch job=... gpus=... reason=...
+    would_wait job=... reason=gpu_busy|preflight|plan|deps|max_concurrent|shadow
+
+Nothing is launched, no container is stopped, no process is signalled, and no
+file outside the wakey dir is written.  The dispatch path is deliberately absent
+instead of hidden behind a flag: ``_launch`` raises, so a future real run cannot
+be enabled by a typo.
+
+The free-card rule needs ``gpus.free_polls`` consecutive polls, a multi-card job
+reserves the whole set at once, and two ready rows in one tick cannot claim the
+same card (the second one waits with ``gpu_busy``).
+
+Shadow input (read-only): the watcher's plan file and ``queue_status.tsv`` from
+``migration``; their pending jobs are mirrored as rows with ``shadow: true`` so
+they are counted and reported but never dispatchable.  Running ``da_*`` containers
+are adopted as ``running`` rows.
+"""
+from __future__ import annotations
+
+import os
+import signal
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from wakey import events, guard, monitor, preflight, project, queue, state
+from wakey.util import pid_alive, proc_start, read_json, write_json
+
+SHADOW_REASON = "shadow mode: decisions only"
+TERMINAL = ("done", "failed", "timed_out", "cancelled", "skipped")
+ACTIVE = ("launching", "running")
+
+
+class DaemonError(RuntimeError):
+    """The daemon cannot run (bad config, missing project file)."""
+
+
+class DaemonStopped(RuntimeError):
+    """STOP present, or SIGTERM/SIGINT."""
+
+
+def _wall_clock() -> float:
+    return time.time()
+
+
+def _sleep(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+def _shell(script: str) -> "tuple[int, str, str]":
+    """Read-only shell on the server; the daemon runs where the jobs run."""
+    import subprocess
+
+    try:
+        proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as err:  # pragma: no cover - env dependent
+        return 1, "", str(err)
+    return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+
+# ---------------------------------------------------------------------------
+# state
+# ---------------------------------------------------------------------------
+
+class DaemonState:
+    """Small, persisted tick memory: card polls, reserved sets, warned keys."""
+
+    FIELDS = ("polls", "cards", "ticks", "skipped")
+
+    def __init__(self) -> None:
+        self.polls: dict[str, int] = {}
+        self.cards: list[dict[str, Any]] = []
+        self.ticks = 0
+        self.skipped: dict[str, str] = {}
+
+    def load(self, data: dict[str, Any]) -> None:
+        if not isinstance(data, dict):
+            return
+        self.polls = {str(key): int(value) for key, value in (data.get("polls") or {}).items()
+                      if isinstance(value, int)}
+        self.cards = list(data.get("cards") or [])
+        self.ticks = int(data.get("ticks") or 0)
+        self.skipped = {str(k): str(v) for k, v in (data.get("skipped") or {}).items()}
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"polls": self.polls, "cards": self.cards, "ticks": self.ticks,
+                "skipped": self.skipped}
+
+
+# ---------------------------------------------------------------------------
+# the daemon
+# ---------------------------------------------------------------------------
+
+class Daemon:
+    def __init__(self, project_name: str, config: dict[str, Any],
+                 rules_config: dict[str, Any] | None = None,
+                 job_id: str = "", *, shadow: bool = True,
+                 runner: monitor.Runner | None = None,
+                 shell: Callable[[str], "tuple[int, str, str]"] | None = None,
+                 read_text: Callable[[str], "str | None"] | None = None,
+                 emit: Callable[[dict[str, Any]], None] | None = None,
+                 clock: Callable[[], float] | None = None,
+                 sleep: Callable[[float], None] | None = None):
+        self.project = project_name
+        self.config = config
+        self.shadow = bool(shadow)
+        self.job_id = job_id or ("d" + time.strftime("%Y%m%d-%H%M%S") + "-"
+                                 + os.urandom(2).hex())
+        self.directory = state.job_dir(self.job_id)
+        self.runner = runner or monitor.Runner()
+        self.shell = shell or _shell
+        self.read_text = read_text or _read_text
+        self.emit = emit or self._default_emit
+        self.clock = clock or _wall_clock
+        self.sleep = sleep or _sleep
+        self.state = DaemonState()
+        self._load()
+        rules_cfg = dict(rules_config or {})
+        rules_cfg.setdefault("project", project_name)
+        rules_cfg.setdefault("name_regex", project.container_regex(config))
+        rules_cfg.setdefault("exclude", [])
+        rules_cfg.setdefault("poll", 60)
+        rules_cfg.setdefault("target", str(config.get("target") or ""))
+        self.rules_config = rules_cfg
+        self.poll = float(rules_cfg.get("poll") or 60)
+        self.monitor = monitor.Monitor(rules_cfg, self.job_id, runner=self.runner,
+                                       emit=self.emit, clock=self.clock, sleep=self.sleep)
+
+    # -- persistence -------------------------------------------------------
+
+    def _state_path(self) -> Path:
+        return self.directory / "daemon.json"
+
+    def _load(self) -> None:
+        self.state.load(read_json(self._state_path(), {}) or {})
+
+    def _save(self) -> None:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        write_json(self._state_path(), self.state.as_dict())
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def _start_meta(self) -> None:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        meta = state.load_meta(self.directory)
+        meta.update({
+            "id": self.job_id, "kind": "daemon", "status": "running",
+            "pid": os.getpid(), "pid_start": proc_start(os.getpid()),
+            "started_at": self.clock(), "heartbeat_at": self.clock(),
+            "project": self.project, "mode": "shadow" if self.shadow else "live",
+            "shadow": self.shadow, "poll_s": self.poll,
+            "target": str(self.config.get("target") or ""),
+            "command": "daemon run",
+            "params": {"project": self.project, "shadow": self.shadow, "poll": self.poll},
+        })
+        state.save_meta(self.directory, meta)
+
+    def _finish_meta(self, status: str) -> None:
+        now = self.clock()
+        meta = state.load_meta(self.directory)
+        meta.update({"status": status, "heartbeat_at": now, "ended_at": now})
+        state.save_meta(self.directory, meta)
+        guard.audit("daemon-stop", f"id={self.job_id} status={status} "
+                                   f"project={self.project}")
+        self._heartbeat(now, status=status)
+
+    def _heartbeat(self, now: float, *, status: str = "running") -> None:
+        state.write_daemon_heartbeat(
+            self.project, pid=os.getpid(), pid_start=proc_start(os.getpid()),
+            started_at=state.load_meta(self.directory).get("started_at", now),
+            last_tick_at=now, tick_s=self.poll, poll_s=self.poll,
+            mode="shadow" if self.shadow else "live", shadow=self.shadow,
+            status=status, target=str(self.rules_config.get("target") or ""),
+            id=self.job_id, ticks=self.state.ticks)
+
+    def _default_emit(self, event: dict[str, Any]) -> None:
+        events.append_stream(self.job_id, "monitor", **event)
+
+    # -- one tick ----------------------------------------------------------
+
+    def tick(self) -> list[dict[str, Any]]:
+        scoped_stop = self.directory / "STOP"
+        if guard.stop_requested() or scoped_stop.exists():
+            raise DaemonStopped(str(scoped_stop) if scoped_stop.exists() else guard.STOP_FILE)
+        now = self.clock()
+        # 1. the rules, exactly as the monitor runs them (container_exited,
+        #    queue_empty, stall, early_error, ...)
+        emitted = self.monitor.tick()
+        # 2. docker ps already happened inside the monitor tick; adopt what it saw
+        self._adopt(now, list(self.monitor.state.containers))
+        # 3. read-only GPU snapshot, then the dispatch decision
+        cards = preflight.gpu_state(self.shell)
+        self._update_polls(cards)
+        rows = queue.all_rows(self.project)
+        decisions = self._decide(rows, cards)
+        for decision in decisions:
+            queue.append_log(self.project,
+                             "would_launch" if decision["action"] == "launch" else "would_wait",
+                             job=decision["job"], gpus=decision["gpus"],
+                             reason=decision["reason"], shadow=self.shadow,
+                             daemon=self.job_id)
+        # 4. shadow input: mirror the watcher's pending work (never dispatchable)
+        self._mirror(now)
+        # 5. persist + heartbeat
+        self.state.ticks += 1
+        self.state.cards = [{"index": card["index"], "used_mib": card["used_mib"],
+                             "free_mib": card["total_mib"] - card["used_mib"],
+                             "busy": bool(card["procs"]),
+                             "procs": len(card["procs"])} for card in cards]
+        self._save()
+        self._heartbeat(now)
+        meta = state.load_meta(self.directory)
+        meta["heartbeat_at"] = now
+        state.save_meta(self.directory, meta)
+        return decisions
+
+    # -- cards -------------------------------------------------------------
+
+    def _update_polls(self, cards: list[dict[str, Any]]) -> None:
+        """Count consecutive free polls per card (the 2-poll confirmation)."""
+        eligible = set(project.effective_gpus(self.config,
+                                              [card["index"] for card in cards]))
+        min_free = int(self.config["gpus"]["min_free_mib"])
+        seen: dict[str, int] = {}
+        for card in cards:
+            index = str(card["index"])
+            if int(card["index"]) not in eligible:
+                continue
+            free = (not card["procs"]
+                    and (card["total_mib"] - card["used_mib"]) >= min_free)
+            seen[index] = (self.state.polls.get(index, 0) + 1) if free else 0
+        self.state.polls = seen
+
+    def _free_cards(self, cards: list[dict[str, Any]]) -> set[int]:
+        need = int(self.config["gpus"].get("free_polls") or 1)
+        free = set()
+        for card in cards:
+            if int(card["index"]) not in project.effective_gpus(
+                    self.config, [card["index"] for card in cards]):
+                continue
+            if self.state.polls.get(str(card["index"]), 0) >= need:
+                free.add(int(card["index"]))
+        return free
+
+    # -- decisions ---------------------------------------------------------
+
+    def _active(self, rows: list[dict[str, Any]]) -> int:
+        return sum(1 for row in rows if str(row.get("status")) in ACTIVE)
+
+    def _decide(self, rows: list[dict[str, Any]], cards: list[dict[str, Any]]
+                ) -> list[dict[str, Any]]:
+        free = self._free_cards(cards)
+        reserved: set[int] = set()
+        active = self._active(rows)
+        limit = project.max_concurrent(self.config, list(free) or
+                                       project.effective_gpus(
+                                           self.config, [c["index"] for c in cards]))
+        status_by_id = {str(row.get("job_id")): str(row.get("status")) for row in rows}
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            status = str(row.get("status"))
+            if status in TERMINAL or status in ACTIVE:
+                continue
+            job = str(row.get("job_id"))
+            gpus = [int(item) for item in (row.get("gpus") or [])]
+            base = {"job": job, "gpus": gpus}
+            if row.get("shadow"):
+                out.append({**base, "action": "wait", "reason": "shadow"})
+                continue
+            blocked = self._deps_block(row, status_by_id)
+            if blocked:
+                out.append({**base, "action": "wait", "reason": "deps"})
+                continue
+            if status == "pending":
+                out.append({**base, "action": "wait", "reason": "deps"})
+                continue
+            if status == "blocked":
+                out.append({**base, "action": "wait", "reason": "preflight"})
+                continue
+            planned, _detail = project.plan_check(self.config,
+                                                  list(row.get("command") or []), gpus,
+                                                  row.get("family"))
+            if not planned:
+                out.append({**base, "action": "wait", "reason": "plan"})
+                continue
+            if active >= limit:
+                out.append({**base, "action": "wait", "reason": "max_concurrent"})
+                continue
+            if gpus:
+                missing = [item for item in gpus if item not in free]
+                taken = [item for item in gpus if item in reserved]
+                if missing or taken:
+                    out.append({**base, "action": "wait", "reason": "gpu_busy"})
+                    continue
+                reserved.update(gpus)
+            active += 1
+            out.append({**base, "action": "launch",
+                        "reason": (SHADOW_REASON if self.shadow else "dispatch")})
+        return out
+
+    def _deps_block(self, row: dict[str, Any], status_by_id: dict[str, str]) -> bool:
+        for dep in row.get("deps") or []:
+            if status_by_id.get(str(dep)) not in ("done",):
+                return True
+        return False
+
+    # -- adopt -------------------------------------------------------------
+
+    def _adopt(self, now: float, containers: list[str]) -> None:
+        rows = queue.all_rows(self.project)
+        by_container = {str(row.get("container") or ""): row for row in rows}
+        by_job = {str(row.get("name") or ""): row for row in rows if row.get("name")}
+        for name in containers:
+            job = project.job_from_container(self.config, name)
+            if job is None:
+                continue
+            row = by_container.get(name) or by_job.get(job)
+            if row is not None:
+                if str(row.get("status")) not in ACTIVE:
+                    row["status"] = "running"
+                    row["adopted"] = True
+                    row["container"] = name
+                    row["started_at"] = row.get("started_at") or now
+                    queue.write_row(row)
+                    queue.append_log(self.project, "adopt", job=str(row.get("job_id")),
+                                     container=name, reason="running container")
+                continue
+            adopted = {
+                "job_id": f"{self.project}-adopted-{job}", "project": self.project,
+                "name": job, "family": project.family_for(self.config, None),
+                "command": [], "gpus": [], "env": {}, "status": "running",
+                "reason": "adopted running container", "container": name,
+                "shadow": False, "adopted": True, "started_at": now,
+                "submitted_at": queue.iso(now), "history": [{"at": queue.iso(now),
+                                                             "status": "running",
+                                                             "reason": "adopted"}],
+            }
+            try:
+                queue.write_row(adopted)
+            except queue.QueueError:  # pragma: no cover - defensive
+                continue
+            queue.append_log(self.project, "adopt", job=adopted["job_id"],
+                             container=name, reason="running container")
+
+    # -- shadow ------------------------------------------------------------
+
+    def _mirror(self, now: float) -> None:
+        """Mirror the watcher's pending work as shadow rows (never dispatchable)."""
+        migration = self.config.get("migration") or {}
+        existing = {str(row.get("name")): row for row in queue.all_rows(self.project)
+                    if row.get("shadow")}
+        wanted: list[tuple[str, str]] = []
+        plan_file = str(migration.get("plan_file") or "")
+        if plan_file:
+            for line in (self.read_text(plan_file) or "").splitlines():
+                for token in line.split():
+                    if token and not token.startswith("#") and token not in (
+                            "QUEUE_EMPTY", "plan", "default"):
+                        wanted.append((token, f"shadow: watcher plan {plan_file}"))
+                        break
+        status_file = str(migration.get("status_file") or "")
+        if status_file:
+            for row in monitor.parse_status_rows(self.read_text(status_file) or ""):
+                name = row.get("job") or row.get("name") or ""
+                if not name:
+                    continue
+                if (row.get("status") or "").lower() in ("done", "failed", "running"):
+                    continue
+                wanted.append((name, f"shadow: watcher {status_file}"))
+        for name, reason in wanted:
+            if name in existing:
+                continue
+            job_id = f"{self.project}-shadow-{name}"
+            try:
+                queue.write_row({
+                    "job_id": job_id, "project": self.project, "name": name,
+                    "family": project.family_for(self.config, None), "command": [],
+                    "gpus": [], "env": {}, "status": "pending", "reason": reason,
+                    "shadow": True, "submitted_at": queue.iso(now),
+                    "history": [{"at": queue.iso(now), "status": "pending",
+                                 "reason": reason}],
+                })
+            except queue.QueueError:  # pragma: no cover - defensive
+                continue
+            queue.append_log(self.project, "shadow-add", job=job_id, reason=reason)
+            existing[name] = {"name": name, "job_id": job_id}
+
+    # -- loop --------------------------------------------------------------
+
+    def _launch(self, job: str) -> None:
+        """Phase 3b.  Refusing loudly is the point of shadow mode."""
+        raise DaemonError("shadow mode: launching is not implemented; "
+                          f"refusing to start {job}")
+
+    def run(self) -> int:
+        previous: Any = None
+        if threading.current_thread() is threading.main_thread():
+            try:
+                previous = signal.signal(signal.SIGTERM, _handle_sigterm)
+            except (ValueError, OSError):  # pragma: no cover - platform dependent
+                previous = None
+        try:
+            self._start_meta()
+            guard.audit("daemon-start", f"id={self.job_id} project={self.project} "
+                                        f"shadow={self.shadow} poll={self.poll}")
+            self._heartbeat(self.clock())
+            while True:
+                try:
+                    self.tick()
+                except DaemonStopped:
+                    self._finish_meta("stopped")
+                    return 0
+                self.sleep(self.poll)
+        except KeyboardInterrupt:  # pragma: no cover - interactive
+            self._finish_meta("stopped")
+            return 0
+        except Exception as err:
+            self._finish_meta("error")
+            raise DaemonError(f"daemon {self.job_id} failed: {err}") from err
+        finally:
+            if previous is not None:
+                try:
+                    signal.signal(signal.SIGTERM, previous)
+                except (ValueError, OSError):  # pragma: no cover
+                    pass
+
+
+def _handle_sigterm(signum: int, frame: Any) -> None:  # noqa: ARG001
+    raise DaemonStopped(f"signal {signum}")
+
+
+def _read_text(path: str) -> "str | None":
+    """Read a small file read-only; a missing or unreadable file is just None."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            return handle.read(256 * 1024)
+    except OSError:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# entry points
+# ---------------------------------------------------------------------------
+
+def load_project(name: str) -> dict[str, Any]:
+    path = queue.config_path(name)
+    if not path.is_file():
+        raise DaemonError(f"no project config for {name!r} at {path}: "
+                          "submit a job first, or copy the file there")
+    try:
+        return project.load(path)
+    except project.ProjectError as err:
+        raise DaemonError(f"project {name}: {err}") from err
+
+
+def load_rules(name: str, path: str = "") -> dict[str, Any]:
+    """Per-project rules file, defaulting to ``<home>/rules/<project>.json``."""
+    from wakey import rules
+
+    target = Path(path) if path else (state.home() / "rules" / f"{name}.json")
+    if not target.is_file():
+        if path:
+            raise DaemonError(f"no rules file at {path}")
+        return {}
+    try:
+        return rules.load_rules_file(target)
+    except rules.RulesError as err:
+        raise DaemonError(f"rules {target}: {err}") from err
+
+
+def run(project_name: str, *, shadow: bool = True, poll: float | None = None,
+        rules_path: str = "", once: bool = False, daemon_id: str = "") -> int:
+    config = load_project(project_name)
+    rules_config = load_rules(project_name, rules_path)
+    if poll is not None:
+        rules_config["poll"] = float(poll)
+    daemon = Daemon(project_name, config, rules_config, job_id=daemon_id, shadow=shadow)
+    if once:
+        daemon._start_meta()
+        try:
+            decisions = daemon.tick()
+        except DaemonStopped:
+            daemon._finish_meta("stopped")
+            return 0
+        print(f"daemon {daemon.job_id} tick shadow={daemon.shadow} "
+              f"project={daemon.project} decisions={len(decisions)}")
+        for decision in decisions:
+            print(f"  {decision['action']:5} {decision['job']} "
+                  f"gpus={decision['gpus']} reason={decision['reason']}")
+        return 0
+    return daemon.run()
+
+
+def status(project_name: str = "") -> str:
+    """One line per daemon heartbeat; stale ages are called out."""
+    rows = state.read_daemons()
+    if project_name:
+        rows = [row for row in rows if row["project"] == project_name]
+    if not rows:
+        return "daemon: none running"
+    lines = []
+    for row in rows:
+        age = row.get("age_s")
+        poll = row.get("poll_s") or 0
+        stale = ""
+        if isinstance(age, (int, float)) and poll:
+            if age > 3 * float(poll):
+                stale = "  STALE"
+        lines.append(f"daemon {row['project']} mode={row['mode']} shadow={row['shadow']} "
+                     f"pid={row['pid']} alive={row['pid_alive']} age={age}s "
+                     f"poll={poll}s target={row.get('target') or '-'}{stale}")
+    return "\n".join(lines)

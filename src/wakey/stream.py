@@ -176,7 +176,11 @@ def follow(after: int, out: TextIO | None = None, once: bool = False,
             pending.extend((line, _parse(line)) for line in new_lines)
             continue
         if not wrote and clock() - last_emit >= keepalive:
-            if not _emit(out, {"type": "keepalive", "last_seq": after, "ts": iso()}):
+            beat: dict[str, Any] = {"type": "keepalive", "last_seq": after, "ts": iso()}
+            daemons = state.read_daemons(now=clock())
+            if daemons:
+                beat["daemons"] = daemons
+            if not _emit(out, beat):
                 return emitted
             last_emit = clock()
         sleep(max(0.05, poll))

@@ -167,7 +167,7 @@ export function loadPlaybookFile(directory, project) {
 
 /**
  * Entry for an event. The label is checked first: monitor events carry the
- * failure classifier in `label` (shape_mismatch, oom, …) while `rule` stays
+ * failure classifier in `label` (shape_mismatch, oom, â€¦) while `rule` stays
  * `container_exited`, and a playbook is keyed by the failure, never the rule.
  * `*` is the explicit fallback for every label.
  */
@@ -433,7 +433,8 @@ export class WakeyBridge {
 
   _fresh() {
     return { offset: 0, pending: {}, wakes: {}, capped: {}, sessionWakes: {}, sessionCapped: {},
-      delivered: [], orphans: 0, workspacePending: [], attempts: {}, attemptTotals: {} }
+      delivered: [], orphans: 0, workspacePending: [], attempts: {}, attemptTotals: {},
+      daemonAlerts: {} }
   }
 
   loadState() {
@@ -453,6 +454,8 @@ export class WakeyBridge {
           ? raw.attempts : {},
         attemptTotals: raw.attemptTotals && typeof raw.attemptTotals === 'object'
           && !Array.isArray(raw.attemptTotals) ? raw.attemptTotals : {},
+        daemonAlerts: raw.daemonAlerts && typeof raw.daemonAlerts === 'object'
+          && !Array.isArray(raw.daemonAlerts) ? raw.daemonAlerts : {},
       }
     } catch {
       this.state = this._fresh()
@@ -669,6 +672,103 @@ export class WakeyBridge {
       this.lastEventAt.set(resolved, this.now())
     }
     this.state.workspacePending = rest
+  }
+
+  /**
+   * A stream keepalive carries the server-side daemon heartbeats.
+   *
+   * A daemon whose last tick is older than three polls is dead (killed,
+   * crashed, or the machine rebooted).  Wake once per daemon incarnation and
+   * re-arm when it ticks again; a fresh heartbeat sends nothing.
+   */
+  observeKeepalive(remote, event) {
+    const daemons = Array.isArray(event && event.daemons) ? event.daemons : []
+    if (daemons.length === 0) return
+    let lock = null
+    try {
+      // the same state file the pump uses: queue under the lock, or retry on the
+      // next keepalive (nothing is half-written and no wake is lost)
+      lock = acquireLockFile(this.home, { now: this.now })
+      if (!lock) return
+      this.loadState()
+      const asleep = []
+      for (const daemon of daemons) {
+        if (!daemon || typeof daemon !== 'object') continue
+        const project = typeof daemon.project === 'string' ? daemon.project : ''
+        const poll = Number(daemon.poll_s)
+        const age = Number(daemon.age_s)
+        if (!project || !Number.isFinite(poll) || poll <= 0 || !Number.isFinite(age)) continue
+        const key = `${remote || 'local'}:${project}:${daemon.started_at ?? ''}`
+        if (age <= 3 * poll) {
+          delete this.state.daemonAlerts[key]
+          continue
+        }
+        if (this.state.daemonAlerts[key]) continue
+        this.state.daemonAlerts[key] = this.now()
+        asleep.push(this._daemonDeadEvent(remote, key, daemon, age, poll, this.now()))
+      }
+      if (asleep.length === 0) {
+        this.saveState()
+        return
+      }
+      const sessions = new Set()
+      for (const item of asleep) {
+        const target = String(item.target || '')
+        const resolved = target ? this._resolveTarget(target) : null
+        if (!resolved) {
+          if (target.startsWith(WORKSPACE_TARGET_PREFIX)
+            && !this.state.workspacePending.some((pending) => pending.id === item.id)) {
+            this.state.workspacePending.push(item)
+          }
+          continue // bare consumer target or no target: never a dsh wake
+        }
+        item.session = resolved
+        if (this.state.delivered.includes(item.id)) continue
+        const queue = this.state.pending[resolved] || []
+        if (!queue.some((pending) => pending.id === item.id)) queue.push(item)
+        this.state.pending[resolved] = queue
+        sessions.add(resolved)
+        this.lastEventAt = this.lastEventAt || new Map()
+        this.lastEventAt.set(resolved, this.now())
+      }
+      this.saveState()
+      for (const session of sessions) {
+        this.flushSession(session).catch((err) => this._log(`flush error: ${err.message}`))
+      }
+    } catch (err) {
+      this._log(`keepalive: ${err.message}`)
+    } finally {
+      releaseLockFile(lock)
+    }
+  }
+
+  _daemonDeadEvent(remote, key, daemon, age, poll, stamp) {
+    const project = String(daemon.project)
+    const minutes = (age / 60).toFixed(1)
+    const alive = daemon.pid_alive === false ? ', pid gone' : ''
+    const mode = daemon.mode ? `, mode ${daemon.mode}` : ''
+    return {
+      id: `daemon:${key}:${stamp}`,
+      type: 'monitor',
+      rule: 'daemon_dead',
+      job: `daemon:${project}`,
+      project,
+      target: String(daemon.target || ''),
+      remote: remote || '',
+      shadow: Boolean(daemon.shadow),
+      ts: new Date(this.now()).toISOString(),
+      digest: `[wakey] daemon_dead ${project}: no heartbeat for ${Math.round(age)}s `
+        + `(${minutes} min, poll ${Math.round(poll)}s, pid ${daemon.pid ?? '?'}${alive}${mode})`,
+      hint: 'the daemon stopped ticking: check the server process and the daemon log',
+      evidence: {
+        pid: daemon.pid ?? null,
+        pid_alive: daemon.pid_alive ?? null,
+        mode: daemon.mode || '',
+        age_s: age,
+        poll_s: poll,
+        started_at: daemon.started_at ?? null,
+      },
+    }
   }
 
   // -- delivery ------------------------------------------------------------
@@ -926,3 +1026,4 @@ export class WakeyBridge {
     this.log(message)
   }
 }
+

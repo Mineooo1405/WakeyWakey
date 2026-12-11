@@ -689,6 +689,41 @@ Not implemented: dispatch/daemon, timeouts and reaping by a daemon, `import`/cut
 `daemon_dead`, `gpu_contended`, digest for queue rows. Phase 1–2 only read the lab;
 the AGENTS.md §6 diff in §12 is **applied** (user approval, phase 2 start).
 
+Implemented (phase 3a — shadow daemon only):
+
+- `wakey daemon run --project P --shadow` replaces the project monitor: one process
+  per project, same rules, same event stream, plus dispatch decisions. `--shadow` is
+  the only accepted mode; without it the CLI exits 3.
+- Tick order: STOP → `docker ps` (pattern from `container.prefix` + legacy patterns)
+  → `nvidia-smi` → decision → rules (stall, queue_empty, container_exited, …) →
+  shadow input. The `docker ps` result is the same snapshot the rules use.
+- Decision per non-terminal row: `shadow` rows wait (`shadow`), deps (`deps`),
+  `pending` (`deps`), `blocked` (`preflight`), no approved plan (`plan`),
+  `max_concurrent`, GPU not free on `free_polls` consecutive polls (`gpu_busy`), else
+  `launch`. A multi-card job books its whole set, and two ready rows in one tick
+  cannot claim the same card. Every decision goes to `queue.log` as
+  `would_launch job=… gpus=… reason=…` or `would_wait job=… reason=…`.
+- Shadow input (read-only): `migration.plan_file` and `migration.status_file`; their
+  pending names become rows with `shadow: true` that are counted and reported but
+  never dispatchable. Running containers that match the prefix are adopted as
+  `running` rows (adopted rows are not dispatch candidates).
+- `_launch` raises instead of running: phase 3b is a deliberate code change, not a
+  flag. Nothing is launched, stopped or signalled; nothing is written outside the
+  wakey dir.
+- Heartbeat: each tick writes `<home>/daemons/<project>.json` (pid, pid_start,
+  started_at, last_tick_at, poll_s, mode, shadow, target, ticks). Every stream
+  keepalive carries those rows; the laptop plugin wakes `daemon_dead` once per daemon
+  incarnation when `age_s > 3 × poll_s`, re-arms when it ticks again.
+- `wakey daemon status [--project P]`, `wakey remote daemon HOST --project P
+  --shadow [--dry-run]`, `wakey remote daemon HOST --status`, and
+  `wakey remote daemon HOST --stop ID` (job-scoped `STOP` file, no signal).
+- Tests: `tests/test_daemon.py` (18), node keepalive/`daemon_dead` tests; full suite
+  349 + 18 collected, 1 skipped on 3.12 and 3.10, node 62.
+
+Not implemented (phase 3b): launching, timeouts, reaping, `gpu_contended`, digest for
+queue rows, `import`/cutover, the watcher-ownership refusal (`crontab -l` check).
+
+
 Open items for the user, and for the DenseAnalysis agent (`[verify]` above):
 
 1. The pinned ID of `colbert-quest:v6` (the DenseAnalysis agent's `[verify]`

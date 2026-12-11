@@ -60,6 +60,23 @@ hour: `queue_empty`, `stall`, `log_silent`, `watcher_dead`, `eta_exceeded`, `ear
 `<wakey dir>/state/rules/<project>.json` and is uploaded by `wakey remote monitor`; defaults are in
 `docs/copilot-delivery.md` (`container_exited` is the only rule on by default in a rules file).
 
+## Project daemon (phase 3a: shadow only)
+
+```
+wakey daemon run --project dense --shadow      # decides, records, launches nothing
+wakey daemon status --project dense            # heartbeat age per project
+wakey remote daemon lab --project dense --shadow --dry-run   # exact server argv
+```
+
+The daemon replaces the per-project monitor: one process per project, the same rules and the same
+event stream, plus dispatch decisions. In shadow mode it writes only decisions to
+`<wakey dir>/queue/<project>/queue.log` (`would_launch job=… gpus=… reason=…`,
+`would_wait job=… reason=gpu_busy|preflight|plan|deps|max_concurrent|shadow`); the launch path is
+absent from the code, not hidden behind a flag. It reads the watcher's plan file and
+`queue_status.tsv` read-only and mirrors those names as `shadow` rows, adopts running `da_*`
+containers as `running`, and writes a heartbeat each tick. Every stream keepalive carries that
+heartbeat; the plugin wakes `daemon_dead` once per daemon incarnation after three missed polls.
+
 ## Delivering to a non-dsh agent
 
 A dsh session can be named directly: `--target session:<session-id>`, or by workspace with

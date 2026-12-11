@@ -114,6 +114,7 @@ export function apply(ctx, config = {}) {
           remotes,
           clientHost: os.hostname(),
           onEvent: (event) => bridge.ingest(event),
+          onKeepalive: (remote, event) => bridge.observeKeepalive(remote, event),
           onDelivered: (batch) => streams?.acknowledge(batch),
           log: (message) => logLine(logFile, message),
         })
