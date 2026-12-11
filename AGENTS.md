@@ -95,16 +95,27 @@ every command sent over ssh and to every line of server-side wakey code.
   dataset or model folders, or our own `~/.bashrc`, `~/.profile`, `~/.ssh`, crontab, systemd units.
 - No `sudo`, no package installs (`apt`, system `pip`, `conda` base), no changes to docker or
   ssh configuration on the server.
+- A queue container writes only to the rw mounts declared in the project config; the wakey dir is
+  never mounted.
 
 ### 6.2 Deleting on the server
 - Never `rm`, `rmdir`, `find -delete`, `shred`, `truncate` on the server.
 - To discard something wakey created, `mv` it into `<wakey dir>/.trash/<timestamp>/`. Only paths
   whose `realpath` is inside the wakey dir. The user empties `.trash` by hand.
+- Queue rows and job dirs are never deleted; finished rows move to `state/archive/<yyyy-mm>/`.
+  `.trash` moves of root-owned job outputs run through a labelled helper container, because the
+  host user cannot move them. The helper may `mv` only a path inside the project's rw mounts
+  (never a mount root, never the wakey dir) into `<project root>/.trash/<timestamp>/`, and nothing
+  else; a destination outside `.trash` is refused.
 
 ### 6.3 Processes
 - Only signal processes wakey started itself, and only after checking all three: the pid is in
   our job meta, the process owner is `michael`, and its start time matches the recorded one.
 - Never `kill` by name, never `pkill`, `killall`, `kill -9 -1`, never touch another user's process.
+- The queue signals nothing. Cancel and timeout are file flags (`CANCEL`, `STOP`) read by the
+  daemon, which then stops only containers it launched, after checking the configured container
+  prefix, the label `wakey.owner=michael` and the label `wakey.job=<job_id>`. Its log tail and
+  exit code are stored first.
 
 ### 6.4 Docker
 - Only containers wakey started: name prefix `wakey-michael-` and label `wakey.owner=michael`.
@@ -112,15 +123,27 @@ every command sent over ssh and to every line of server-side wakey code.
 - Never `docker system prune`, `docker image rm/prune`, `docker volume rm/prune`,
   `docker network rm`, never act on containers we did not start.
 - Test containers: images already on the server only (no pulls of large images), no `--gpus`,
-  limits `--cpus 1 --memory 512m`, no host volume mounts outside the wakey dir.
+  limits `--cpus 1 --memory 512m`, no host volume mounts outside the wakey dir. Those limits are
+  for test containers only.
+- Real jobs launched by a project daemon are named `<project prefix><job>`, carry the labels
+  `wakey.owner`, `wakey.project`, `wakey.job`, use `--gpus '"device=…"'` for the cards the daemon
+  decided are free, `--cpus/--memory/--shm-size` only from the project config, `--pull=never`, no
+  `--rm`, and exactly the declared mounts. A mount whose host contains the wakey dir is refused.
 
 ### 6.5 GPUs and load
 - Tests never use a GPU. `nvidia-smi` read-only queries are allowed for digests.
 - Test jobs: CPU only, at most 1 core each, at most 4 at once, each under 3 minutes.
 - One ssh stream per laptop, reconnect backoff at least 1 s (cap 30 s). No new listening ports.
+- `gpus.allowed` names the cards this project may use (`[0, 1, 2, 3]` for dense); a card is free
+  only when it has no compute processes (anyone's) and at least `min_free_mib` free on two
+  consecutive polls. Foreign processes make a card not free and are never touched. A multi-card job
+  reserves the whole set. The queue never preempts, never falls back to another card, and never runs
+  more than `gpus.max_concurrent` jobs. After a launch the daemon re-checks the card and reports
+  `gpu_contended` once; it does not stop or move the job. GPU jobs need an approved plan (family +
+  config hash + seeds + card-hours), recorded in the project file; a submit without one is refused.
 
 ### 6.6 Enforcement and audit
-- Server-side code must enforce 6.1–6.4 itself (path `realpath` allowlist, pid owner + start-time
+- Server-side code must enforce 6.1–6.5 itself (path `realpath` allowlist, pid owner + start-time
   check, docker label + prefix check, refuse to run as root), with a test for every refusal.
 - Every action wakey takes on the server is appended to `<wakey dir>/audit.log`
   (time, laptop session id, action, target).
@@ -128,4 +151,16 @@ every command sent over ssh and to every line of server-side wakey code.
   without touching jobs. `wakey uninstall --remote` creates it, then moves the dir into `.trash`.
 - Before the first real use of any new remote command, show its exact server-side command and
   wait for the user's approval.
+- The daemon enforces 6.1–6.5 itself, with a refusal test for each: a mount outside `data_root` or
+  exposing the wakey dir, a GPU outside the allow-list, an image not on the server, a stop of a
+  container whose labels do not match, a dispatch while a foreign watcher or the cron guard owns
+  the queue, a GPU submit without an approved plan. Every launch appends one audit line (time,
+  session, `action=launch`, job, container, image ID, GPU ids, command hash); cancel, timeout,
+  stop and archive append their own.
+
+### 6.7 Queue ownership
+- Only one owner may dispatch for a project. The queue refuses to launch while
+  `migration.watcher_pid_file` names a live watcher whose args match, and while
+  `migration.cron_contains` appears in `crontab -l`. A second daemon is refused by the existing
+  one-per-project guard. Cutover is recorded in `audit.log` (`action=queue-owner`).
 
