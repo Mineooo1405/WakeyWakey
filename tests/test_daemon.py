@@ -312,6 +312,13 @@ def test_a_status_row_outside_the_plan_is_not_mirrored():
     assert [item["name"] for item in queue.all_rows("dense")] == ["smoke"]
 
 
+def test_a_single_line_plan_mirrors_every_name_on_it():
+    plan = "grid_1e5_002 grid_1e5_005 grid_1e4_002 d_qf_s0 d_both_s2\n"
+    make(config(), texts={"/runlogs/watcher.plan": plan}).tick()
+    names = sorted(item["name"] for item in queue.all_rows("dense"))
+    assert names == ["d_both_s2", "d_qf_s0", "grid_1e4_002", "grid_1e5_002", "grid_1e5_005"]
+
+
 def test_a_shadow_row_leaving_the_plan_is_archived_not_deleted():
     texts = {"/runlogs/watcher.plan": "smoke\nencode\n"}
     inst = make(config(), texts=texts)

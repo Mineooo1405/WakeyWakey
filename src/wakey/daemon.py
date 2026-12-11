@@ -492,12 +492,11 @@ class Daemon:
         seen: set[str] = set()
         for line in (text or "").splitlines():
             for token in line.split():
-                if (token and not token.startswith("#")
-                        and token not in ("QUEUE_EMPTY", "plan", "default")
-                        and token not in seen):
-                    seen.add(token)
-                    plan.append(token)
-                break
+                if (token.startswith("#") or token in ("QUEUE_EMPTY", "plan", "default")
+                        or token in seen):
+                    continue
+                seen.add(token)
+                plan.append(token)
         existing = {str(row.get("name")): row for row in queue.all_rows(self.project)
                     if row.get("shadow")}
         # rows for jobs the watcher no longer has pending leave the table (archived)
