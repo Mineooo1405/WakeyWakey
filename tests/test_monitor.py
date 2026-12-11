@@ -37,6 +37,7 @@ class FakeDocker:
         self.inspect: dict[str, str] = {}
         self.gone: set[str] = set()
         self.logs = lambda name, argv: ""
+        self.tail = "tail line\n"
         self.util = "0, 0\n1, 0\n2, 0\n3, 0\n"
         self.df = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 1000000 500000 500000 50% /\n"
         self.ps = ""
@@ -53,7 +54,7 @@ class FakeDocker:
             return ok(self.inspect[name])
         if argv[:2] == ["docker", "logs"]:
             if "--tail" in argv:
-                return ok("tail line\n")
+                return ok(self.tail)
             return ok(self.logs(argv[-1], argv))
         if argv[:1] == ["nvidia-smi"]:
             return ok(self.util)
@@ -95,12 +96,14 @@ class Clock:
 
 def make_monitor(docker: FakeDocker, clock: Clock, emitted: list, *,
                  job_id: str = "m-test-0001", exclude: list[str] | None = None,
-                 rules: dict | None = None) -> monitor.Monitor:
+                 rules: dict | None = None, extra: dict | None = None) -> monitor.Monitor:
     config = {"name_regex": "^da_", "exclude": exclude or ["ejpark_cl"],
               "empty_min": 10.0, "stall_min": 30.0, "poll": 60.0,
               "target": "da_orchestrator", "project": "dense"}
     if rules is not None:
         config["rules"] = rules
+    if extra:
+        config.update(extra)
     return monitor.Monitor(config, job_id, runner=monitor.Runner(docker),
                            emit=emitted.append, clock=clock.call, sleep=lambda _s: None)
 
@@ -507,6 +510,117 @@ def test_container_exited_reports_removed_container() -> None:
     assert evidence["status"] == "removed"
     assert "exit code unknown (container removed)" in evidence["note"]
     assert emitted[0]["log_tail"] == []
+
+
+def test_container_exited_carries_a_wide_scan_and_a_short_tail() -> None:
+    """The digest gets 500 lines to find the cause; the tail stays 20."""
+    docker = FakeDocker()
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(docker, clock, emitted)
+    docker.names = ["da_run"]
+    docker.inspect["da_run"] = inspect_line()
+    clock.now = BASE
+    mon.tick()
+    docker.names = []
+    docker.inspect["da_run"] = inspect_line(running=False, status="exited", exit_code=1,
+                                            finished=started_at(BASE + 60.0))
+    docker.tail = "\n".join("step %d" % index for index in range(300)) + "\n"
+    clock.now = BASE + 60.0
+    mon.tick()
+    event = emitted[0]
+    assert len(event["log_scan"]) == 300
+    assert event["log_tail"] == ["step %d" % index for index in range(280, 300)]
+
+
+def test_job_name_for_strips_a_prefix() -> None:
+    assert monitor.job_name_for("da_grid_1e4_005", "strip prefix da_") == "grid_1e4_005"
+    assert monitor.job_name_for("da_grid", "strip_prefix:da_") == "grid"
+    assert monitor.job_name_for("other_x", "strip prefix da_") == "other_x"
+    assert monitor.job_name_for("da_x", "") == "da_x"
+
+
+def test_status_row_reads_the_last_match() -> None:
+    text = ("time_utc\tjob\tdevice\texit\tseconds\tstate\n"
+            "2026-12-10T18:46:09Z\tgrid_1e4_002\t3\t1\t34483\tfailed\n"
+            "2026-12-10T18:48:10Z\td_qf_s0\t1\t0\t363\tdone\n"
+            "2026-12-11T00:38:19Z\tgrid_1e4_005\t0\t137\t29385\tfailed\n")
+    rows = monitor.parse_status_rows(text)
+    assert monitor.status_row(rows, "grid_1e4_005") == {
+        "job": "grid_1e4_005", "exit_code": 137, "state": "failed",
+        "time_utc": "2026-12-11T00:38:19Z"}
+    assert monitor.status_row(rows, "d_qf_s0")["exit_code"] == 0
+    assert monitor.status_row(rows, "nope") is None
+
+
+def test_container_exited_removed_uses_status_file_and_job_log(tmp_path) -> None:
+    """--rm from dogfood night 1: exit/state from queue_status.tsv, lines from the
+    job log, and the digest names both sources."""
+    status = tmp_path / "queue_status.tsv"
+    status.write_text("time_utc\tjob\tdevice\texit\tseconds\tstate\n"
+                      "2026-12-11T00:38:19Z\tgrid_1e4_005\t0\t137\t29385\tfailed\n",
+                      encoding="utf-8")
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    (jobs / "grid_1e4_005.log").write_text(
+        "\n".join(["step 1", "step 2", "RuntimeError: boom"]) + "\n", encoding="utf-8")
+    docker = FakeDocker()
+    docker.names = ["da_grid_1e4_005"]
+    docker.inspect["da_grid_1e4_005"] = inspect_line()
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(docker, clock, emitted,
+                       extra={"status_file": str(status),
+                              "job_log_glob": str(jobs / "{job}.log"),
+                              "container_to_job": "strip prefix da_"})
+    clock.now = BASE
+    mon.tick()
+    docker.names = []
+    docker.gone.add("da_grid_1e4_005")
+    clock.now = BASE + 60.0
+    mon.tick()
+    assert len(emitted) == 1
+    event = emitted[0]
+    assert event["evidence"]["exit_code"] == 137
+    assert event["evidence"]["status"] == "failed"
+    assert event["job"] == "grid_1e4_005"
+    assert "status_file" in event["source"] and "job log" in event["source"]
+    assert event["log_scan"] == ["step 1", "step 2", "RuntimeError: boom"]
+    assert "exit=137" in event["digest"].splitlines()[0]
+    assert "RuntimeError: boom" in event["digest"].splitlines()[0]
+    assert "job: grid_1e4_005" in event["digest"]
+    assert "source: status_file" in event["digest"]
+
+
+def test_container_exited_unknown_exit_code_takes_the_status_row(tmp_path) -> None:
+    """A container that still exists but reports no exit code (crashed/restarted):
+    the status file supplies the exit code, the job log the lines."""
+    status = tmp_path / "queue_status.tsv"
+    status.write_text("time_utc\tjob\tdevice\texit\tseconds\tstate\n"
+                      "2026-12-11T00:38:19Z\tgrid_1e4_005\t0\t2\t10\tfailed\n",
+                      encoding="utf-8")
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    (jobs / "grid_1e4_005.log").write_text("RuntimeError: boom\n", encoding="utf-8")
+    docker = FakeDocker()
+    docker.names = ["da_grid_1e4_005"]
+    docker.inspect["da_grid_1e4_005"] = inspect_line()
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(docker, clock, emitted,
+                       extra={"status_file": str(status),
+                              "job_log_glob": str(jobs / "{job}.log"),
+                              "container_to_job": "strip prefix da_"})
+    clock.now = BASE
+    mon.tick()
+    docker.names = []
+    docker.inspect["da_grid_1e4_005"] = inspect_line(running=False, status="exited",
+                                                     exit_code=None)
+    clock.now = BASE + 60.0
+    mon.tick()
+    assert len(emitted) == 1
+    assert emitted[0]["evidence"]["exit_code"] == 2
+    assert emitted[0]["evidence"]["status"] == "failed"
 
 
 def test_job_scoped_stop_file_ends_the_monitor() -> None:

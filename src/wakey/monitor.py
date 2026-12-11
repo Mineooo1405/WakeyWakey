@@ -93,6 +93,69 @@ def select_containers(names: list[str], name_regex: str, exclude: list[str]) -> 
             if pattern.search(name) and not any(item and item in name for item in exclude)]
 
 
+# ---------------------------------------------------------------------------
+# project status sources (rules file: status_file / job_log_glob / container_to_job)
+# ---------------------------------------------------------------------------
+
+STATUS_MAX_BYTES = 2 * 1024 * 1024
+_STRIP_PREFIX_RE = re.compile(r"^strip[ _]prefix[:= ]\s*(\S.*)$", re.I)
+
+
+def job_name_for(container: str, spec: str) -> str:
+    """Map a container name to the project's job name ("strip prefix da_")."""
+    match = _STRIP_PREFIX_RE.match((spec or "").strip())
+    if not match:
+        return container
+    prefix = match.group(1).strip().strip("'\"")
+    if prefix and container.startswith(prefix):
+        return container[len(prefix):]
+    return container
+
+
+def parse_status_rows(text: str) -> list[dict[str, str]]:
+    """Parse a TSV status table with a header row (tab or 2+-space separated)."""
+    lines = [line for line in (text or "").splitlines() if line.strip()]
+    if len(lines) < 2:
+        return []
+    splitter = "\t" if "\t" in lines[0] else None
+    header = ([part.strip().lower() for part in lines[0].split(splitter)]
+              if splitter else [part.strip().lower() for part in re.split(r"\s{2,}", lines[0])])
+    rows: list[dict[str, str]] = []
+    for raw in lines[1:]:
+        parts = ([part.strip() for part in raw.split(splitter)]
+                 if splitter else [part.strip() for part in re.split(r"\s{2,}", raw)])
+        if len(parts) != len(header):
+            continue
+        rows.append(dict(zip(header, parts)))
+    return rows
+
+
+def _pick(row: dict[str, str], names: tuple[str, ...]) -> str:
+    for name in names:
+        if name in row and row[name] != "":
+            return row[name]
+    return ""
+
+
+def status_row(rows: list[dict[str, str]], job: str) -> dict[str, Any] | None:
+    """Last status row for ``job``: exit code, state and time, when present."""
+    if not job:
+        return None
+    for row in reversed(rows):
+        if _pick(row, ("job", "name", "container", "run")) != job:
+            continue
+        raw_exit = _pick(row, ("exit", "exit_code", "code"))
+        try:
+            exit_code: int | None = int(float(raw_exit)) if raw_exit else None
+        except ValueError:
+            exit_code = None
+        return {"job": job, "exit_code": exit_code,
+                "state": _pick(row, ("state", "status", "result")),
+                "time_utc": _pick(row, ("time_utc", "time", "ended_utc"))}
+    return None
+
+
+
 _INSPECT_FORMAT = ("{{.LogPath}}|{{json .State.Running}}|{{json .State.Status}}|"
                    "{{json .State.OOMKilled}}|{{json .State.Restarting}}|"
                    "{{.State.StartedAt}}|{{json .State.ExitCode}}|{{.State.FinishedAt}}|"
@@ -529,6 +592,11 @@ class Monitor:
         proc = self.runner.run(["docker", "logs", "--tail", str(TAIL_LINES), name])
         return _text(proc).splitlines()[-TAIL_LINES:]
 
+    def _scan(self, name: str) -> list[str]:
+        """Wider tail for a failure: the last 500 lines, capped bytes."""
+        proc = self.runner.run(["docker", "logs", "--tail", str(digest.KEY_SCAN_LINES), name])
+        return digest.clip_lines(_text(proc).splitlines())
+
     # -- rules -------------------------------------------------------------
 
     def _check_queue_empty(self, now, infos, util, activity, running) -> list[dict[str, Any]]:
@@ -834,19 +902,41 @@ class Monitor:
                 info["consistent_by"] = "queue_log"
         return info
 
-    def _tail_lines(self, path: str, count: int) -> list[str]:
+    def _tail_lines(self, path: str, count: int,
+                    max_bytes: int = digest.KEY_SCAN_BYTES) -> list[str]:
         """Read-only tail of a log path named by the rules file."""
         if not path:
             return []
         try:
             size = os.path.getsize(path)
             with open(path, "rb") as handle:
-                handle.seek(max(0, size - 64 * 1024))
+                handle.seek(max(0, size - max_bytes))
                 data = handle.read().decode("utf-8", errors="replace")
         except OSError:
             return []
-        lines = [line.strip() for line in data.splitlines() if line.strip()]
+        lines = [line.rstrip() for line in data.splitlines() if line.strip()]
         return lines[-count:]
+
+    def _job_log(self, job: str) -> str:
+        pattern = str(self.config.get("job_log_glob") or "")
+        if not pattern or not job:
+            return ""
+        path = pattern.replace("{job}", job)
+        return path if os.path.isfile(path) else ""
+
+    def _status_lookup(self, job: str) -> dict[str, Any] | None:
+        path = str(self.config.get("status_file") or "")
+        if not path or not job:
+            return None
+        try:
+            size = os.path.getsize(path)
+            with open(path, "rb") as handle:
+                handle.seek(max(0, size - STATUS_MAX_BYTES))
+                text = handle.read().decode("utf-8", errors="replace")
+        except OSError:
+            return None
+        return status_row(parse_status_rows(text), job)
+
 
     def _feed_queue_empty(self, now: float) -> None:
         """A drained watcher proves the queue is empty: let queue_empty fire once."""
@@ -904,29 +994,26 @@ class Monitor:
                                 matching: list[str]) -> list[dict[str, Any]]:
         """A matching container that stopped running since the last tick.
 
-        The exit is reported once, with ``docker inspect`` evidence when the
-        container still exists, and with ``exit code unknown (container removed)``
-        when it is gone (``--rm``).  A restarted container with the same name
-        counts as a new run, so its later exit is a new event.
+        Known exit: ``docker inspect`` evidence plus the key lines from the last
+        500 lines of the container log.  Vanished (``--rm``) or unknown exit: the
+        project's status file supplies exit/state and the job log supplies the
+        lines.  The event records which source was used.
         """
         previous = list(self.state.running)
         self.state.running = list(matching)
         if self._rule("container_exited") is None:
             return []
+        strip_spec = str(self.config.get("container_to_job") or "")
         emitted: list[dict[str, Any]] = []
         for name in previous:
             if name in matching:
                 continue
+            job = job_name_for(name, strip_spec)
+            job_log = self._job_log(job)
             try:
                 info = inspect_container(self.runner, name)
             except MonitorError:
-                event = self._emit_rule(
-                    "container_exited", now,
-                    evidence={"container": name, "exit_code": None,
-                              "status": "removed",
-                              "note": "exit code unknown (container removed)"})
-                if event:
-                    emitted.append(event)
+                emitted.extend(self._report_vanished(now, name, job, job_log))
                 continue
             if info.get("running"):
                 # inspect raced docker ps: it is still up, keep tracking it
@@ -934,19 +1021,63 @@ class Monitor:
                 continue
             entry = self.state.early_armed.pop(str(info.get("id") or ""), None)
             early_count = int((entry or {}).get("count") or 0)
+            exit_code = info.get("exit_code")
+            state = info.get("status") or "exited"
+            source = "docker inspect + docker logs --tail 500"
+            if exit_code is None:
+                status = self._status_lookup(job)
+                if status:
+                    exit_code = status.get("exit_code")
+                    state = status.get("state") or state
+                    source = (f"status_file {self.config.get('status_file')}"
+                              f" + job log {job_log or '(none)'}")
+                    scan = (self._tail_lines(job_log, digest.KEY_SCAN_LINES)
+                            if job_log else [])
+                else:
+                    scan = self._scan(name)
+            else:
+                scan = self._scan(name)
             evidence = {"container": name,
-                        "exit_code": info.get("exit_code"),
-                        "status": info.get("status") or "exited",
+                        "exit_code": exit_code,
+                        "status": state,
                         "started_at": info.get("started_at"),
                         "finished_at": info.get("finished_at")}
+            if job != name:
+                evidence["job"] = job
             if early_count:
                 evidence["early_error_matches"] = early_count
             event = self._emit_rule(
-                "container_exited", now, evidence=evidence,
-                log_tail=self._tail(name))
+                "container_exited", now, evidence=evidence, job=job, source=source,
+                log_tail=scan[-TAIL_LINES:], log_scan=scan)
             if event:
                 emitted.append(event)
         return emitted
+
+    def _report_vanished(self, now: float, name: str, job: str,
+                         job_log: str) -> list[dict[str, Any]]:
+        """A container that is already gone (``--rm``): ask the project's sources."""
+        status = self._status_lookup(job)
+        scan = self._tail_lines(job_log, digest.KEY_SCAN_LINES) if job_log else []
+        if status:
+            evidence = {"container": name, "job": job,
+                        "exit_code": status.get("exit_code"),
+                        "status": status.get("state") or "removed",
+                        "note": "container removed; exit/state from the status file"}
+            if status.get("time_utc"):
+                evidence["status_time_utc"] = status.get("time_utc")
+            source = f"status_file {self.config.get('status_file')}"
+            if job_log:
+                source += f" + job log {job_log}"
+        else:
+            evidence = {"container": name, "exit_code": None, "status": "removed",
+                        "note": "exit code unknown (container removed)"}
+            source = "docker inspect (container removed); no status file row"
+            if job_log:
+                source += f"; job log {job_log}"
+        event = self._emit_rule(
+            "container_exited", now, evidence=evidence, job=job, source=source,
+            log_tail=scan[-TAIL_LINES:], log_scan=scan)
+        return [event] if event else []
 
     # -- loop --------------------------------------------------------------
 

@@ -14,6 +14,9 @@ Schema::
       "poll": 60,
       "target": "da_orchestrator",
       "cap_per_rule_per_hour": 3,
+      "status_file": "/data/michael/runlogs/queue_status.tsv",
+      "job_log_glob": "/data/michael/runlogs/jobs/{job}.log",
+      "container_to_job": "strip prefix da_",
       "rules": {
         "queue_empty": {"enabled": true, "empty_min": 10},
         "stall": {"enabled": true, "stall_min": 30},
@@ -144,6 +147,21 @@ def normalize_rules(config: dict[str, Any]) -> dict[str, Any]:
         "cap_per_rule_per_hour": _as_float(config.get("cap_per_rule_per_hour", 3), "cap"),
         "rules": rules,
     }
+    # Optional read-only project sources, for exits whose container is gone.
+    # Accepted at the top level or inside a "status" object.
+    status_cfg = config.get("status") if isinstance(config.get("status"), dict) else {}
+
+    def _source_text(key: str) -> str:
+        value = config.get(key, status_cfg.get(key))
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise RulesError(f"{key} must be a string")
+        return value.strip()
+
+    out["status_file"] = _source_text("status_file")
+    out["job_log_glob"] = _source_text("job_log_glob")
+    out["container_to_job"] = _source_text("container_to_job")
     if legacy:
         out["name_regex"] = str(config.get("name_regex") or "")
     return out

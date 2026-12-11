@@ -3,7 +3,7 @@ import json
 import time
 
 from wakey import state
-from wakey.digest import build_digest, render_digest, render_monitor_event
+from wakey.digest import (build_digest, clip_lines, render_digest, render_monitor_event)
 
 
 def _seed(directory, log_lines, argv=None, env=None, status="failed", exit_code=1):
@@ -140,6 +140,82 @@ def test_monitor_digest_container_exited_clean_has_no_error_line() -> None:
     first = render_monitor_event(event).splitlines()[0]
     assert first == ("[wakey] container_exited da_z exit=0 (completed)"
                      "; early_error matched 2 times")
+
+
+def test_container_exited_key_lines_find_first_error_context_and_final() -> None:
+    """Case from dogfood night 1: a 768-vs-1024 mismatch whose cause (the config
+    line) printed before the traceback, far above the 20-line tail."""
+    scan = ["step %d loss 2.1" % index for index in range(20)]
+    scan += ["config: dim=768 hidden=1024",
+             "Traceback (most recent call last):",
+             '  File "train.py", line 88, in run',
+             "AssertionError: size mismatch: expected 1024, got 768",
+             "  during handling of the above exception, another occurred",
+             "RuntimeError: shape [768] vs [1024]"]
+    scan += ["heartbeat step %d" % index for index in range(40)]
+    event = _monitor_event(rule="container_exited", label="container_exited",
+                           containers=["da_dim"],
+                           evidence={"container": "da_dim", "exit_code": 1,
+                                     "status": "exited"},
+                           log_scan=scan, log_tail=scan[-20:])
+    text = render_monitor_event(event)
+    assert text.splitlines()[0] == (
+        "[wakey] container_exited da_dim exit=1: RuntimeError: shape [768] vs [1024]")
+    assert "key lines (last 66 lines):" in text
+    assert "first error 42 lines from the end:" in text
+    assert "    config: dim=768 hidden=1024" in text
+    assert "    >> AssertionError: size mismatch: expected 1024, got 768" in text
+    assert "  final exception: RuntimeError: shape [768] vs [1024]" in text
+
+
+def test_container_exited_device_side_assert_far_above_the_tail() -> None:
+    """Case from dogfood night 1: the CUDA assert was hundreds of lines up."""
+    scan = ["step %d t=%ds" % (index, index) for index in range(300)]
+    scan += ["CUDA error: device-side assert triggered", "Traceback (most recent call last):"]
+    scan += ["step %d t=%ds" % (index, index) for index in range(197)]
+    scan += ["RuntimeError: CUDA error: device-side assert triggered"]
+    event = _monitor_event(rule="container_exited", label="container_exited",
+                           containers=["da_cuda"],
+                           evidence={"container": "da_cuda", "exit_code": 1,
+                                     "status": "exited"},
+                           log_scan=scan, log_tail=scan[-20:])
+    text = render_monitor_event(event)
+    assert text.splitlines()[0].endswith(
+        "RuntimeError: CUDA error: device-side assert triggered")
+    assert "key lines (last 500 lines):" in text
+    assert ">> CUDA error: device-side assert triggered" in text
+    assert "first error 199 lines from the end:" in text
+
+
+def test_container_exited_clean_exit_adds_no_key_lines() -> None:
+    event = _monitor_event(rule="container_exited", label="container_exited",
+                           containers=["da_ok"],
+                           evidence={"container": "da_ok", "exit_code": 0,
+                                     "status": "exited"},
+                           log_scan=["warnings.warn(", "done"])
+    text = render_monitor_event(event)
+    assert "key lines" not in text
+
+
+def test_monitor_digest_names_the_source_and_job() -> None:
+    event = _monitor_event(rule="container_exited", label="container_exited",
+                           containers=["da_grid_1e4_005"],
+                           evidence={"container": "da_grid_1e4_005",
+                                     "exit_code": 137, "status": "failed"},
+                           job="grid_1e4_005",
+                           source="status_file /data/michael/runlogs/queue_status.tsv"
+                                  " + job log /data/michael/runlogs/jobs/grid_1e4_005.log",
+                           log_scan=["RuntimeError: boom"], log_tail=["RuntimeError: boom"])
+    text = render_monitor_event(event)
+    assert "job: grid_1e4_005" in text
+    assert "source: status_file /data/michael/runlogs/queue_status.tsv" in text
+
+
+def test_clip_lines_keeps_the_newest_lines_within_the_byte_cap() -> None:
+    lines = ["line %04d " % index + "x" * 400 for index in range(600)]
+    clipped = clip_lines(lines, max_bytes=8192)
+    assert 0 < len(clipped) <= 20
+    assert clipped[-1] == lines[-1]
 
 
 def test_monitor_digest_container_removed_has_no_exit_code() -> None:

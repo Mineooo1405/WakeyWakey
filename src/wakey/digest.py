@@ -121,6 +121,56 @@ def _fmt_evidence(value: Any) -> str:
 ERROR_HINTS = re.compile(
     r"(traceback|error|exception|fail|nan|oom|killed|denied|refused|abort)", re.I)
 
+# A failed container's cause is often far above the last 20 lines (a CUDA
+# device-side assert, a config line printed before the traceback).  Scan a
+# larger, byte-capped tail and pull out the two lines a reader needs.
+KEY_SCAN_LINES = 500
+KEY_SCAN_BYTES = 128 * 1024
+CONTEXT_LINES = 3
+
+_FIRST_ERROR_RE = re.compile(
+    r"(\bassert\b|assertionerror|runtimeerror|valueerror|typeerror|keyerror|"
+    r"indexerror|attributeerror|importerror|modulenotfounderror|notimplementederror|"
+    r"overflowerror|zerodivisionerror|memoryerror|oserror|filenotfounderror|"
+    r"cuda error|device-side assert|out of memory|size mismatch|shape mismatch|"
+    r"\berror:|\bexception\b|not found|no such file|\bkilled\b)", re.I)
+
+_EXCEPTION_RE = re.compile(
+    r"(\b\w*(?:Error|Exception)\b|device-side assert|out of memory|\bkilled\b|"
+    r"^\s*assert\b)", re.I)
+
+
+def clip_lines(lines: list[Any], max_bytes: int = KEY_SCAN_BYTES) -> list[str]:
+    """Keep the newest lines that fit in ``max_bytes`` (from the end backwards)."""
+    kept: list[str] = []
+    total = 0
+    for line in reversed([str(item) for item in lines or []]):
+        size = len(line.encode("utf-8", "replace")) + 1
+        if kept and total + size > max_bytes:
+            break
+        kept.append(line)
+        total += size
+    kept.reverse()
+    return kept
+
+
+def key_line_report(lines: list[Any] | None, limit: int = KEY_SCAN_LINES) -> dict[str, Any]:
+    """First error-like line with its context, and the final exception line."""
+    scan = [str(line) for line in (lines or []) if str(line).strip()][-limit:]
+    first_index = next((index for index, line in enumerate(scan)
+                        if _FIRST_ERROR_RE.search(line)), None)
+    final_index = next((index for index in range(len(scan) - 1, -1, -1)
+                        if _EXCEPTION_RE.search(scan[index])), None)
+    report: dict[str, Any] = {"scanned": len(scan), "first": "", "final": "",
+                              "from_end": None, "context": []}
+    if first_index is not None:
+        report["first"] = scan[first_index]
+        report["from_end"] = len(scan) - first_index - 1
+        report["context"] = scan[max(0, first_index - CONTEXT_LINES):first_index]
+    if final_index is not None:
+        report["final"] = scan[final_index]
+    return report
+
 
 def _one_line(value: Any, limit: int = 240) -> str:
     text = " ".join(redact(str(value or "")).split())
@@ -133,6 +183,25 @@ def _last_error_line(lines: list[Any] | None) -> str:
         if ERROR_HINTS.search(line):
             return line
     return cleaned[-1] if cleaned else ""
+
+
+def _key_line_block(lines: list[Any] | None) -> list[str]:
+    """First error with 3 lines of context, then the final exception line."""
+    report = key_line_report(lines)
+    if not report["scanned"]:
+        return []
+    out = [f"key lines (last {report['scanned']} lines):"]
+    if not report["first"]:
+        out.append("  no error-like line in the scan")
+    else:
+        out.append(f"  first error {report['from_end']} lines from the end:")
+        out.extend("    " + redact(str(line))[:LINE_MAX] for line in report["context"])
+        out.append("    >> " + redact(str(report["first"]))[:LINE_MAX])
+    if report["final"]:
+        out.append("  final exception: " + redact(str(report["final"]))[:LINE_MAX])
+    elif report["first"]:
+        out.append("  final exception: (none)")
+    return out
 
 
 def _monitor_headline(event: dict[str, Any]) -> str:
@@ -159,7 +228,10 @@ def _monitor_headline(event: dict[str, Any]) -> str:
         if exit_code in (0, "0"):
             # A clean exit has no error line: do not quote a trailing warning at it.
             return f"[wakey] container_exited {container} exit=0 (completed){suffix}"
-        line = _last_error_line(event.get("log_tail") or []) or _one_line(evidence.get("note"))
+        report = key_line_report(event.get("log_scan") or event.get("log_tail") or [])
+        line = (report["final"] or _last_error_line(event.get("log_tail") or [])
+                or _one_line(evidence.get("note")))
+        line = _one_line(line) if line else ""
         head = f"[wakey] container_exited {container} exit={exit_code if exit_code is not None else '?'}"
         return f"{head}: {line}{suffix}" if line else f"{head}{suffix}"
     if rule == "queue_empty":
@@ -206,6 +278,10 @@ def render_monitor_event(event: dict[str, Any]) -> str:
              f"monitor: {monitor_id}  rule: {rule}"
              f"  project: {event.get('project') or '-'}"
              f"  target: {event.get('target') or '?'}"]
+    if event.get("job"):
+        lines.append(f"job: {_one_line(event['job'], 120)}")
+    if event.get("source"):
+        lines.append(f"source: {_one_line(event['source'], 200)}")
     headline_used_idle = rule in ("queue_empty", "stall", "log_silent", "eta_exceeded")
     if event.get("idle_min") is not None and not headline_used_idle:
         lines.append(f"idle: {event.get('idle_min')} min")
@@ -234,6 +310,10 @@ def render_monitor_event(event: dict[str, Any]) -> str:
     if event.get("unknown_gpus"):
         lines.append("note: GPU mapping unknown for " + ", ".join(event["unknown_gpus"])
                      + " - no stall detection for those containers")
+    if (rule == "container_exited"
+            and str(evidence.get("status") or "") != "removed"
+            and evidence.get("exit_code") not in (0, "0", None)):
+        lines.extend(_key_line_block(event.get("log_scan") or event.get("log_tail") or []))
     tail = [redact(str(line))[:LINE_MAX] for line in (event.get("log_tail") or [])][-TAIL_LINES:]
     if tail:
         lines.append(f"last {len(tail)} log lines:")
