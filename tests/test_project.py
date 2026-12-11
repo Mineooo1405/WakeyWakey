@@ -472,8 +472,10 @@ def test_monitor_rules_derive_from_the_project_config_alone():
     prefix = cfg["container"]["prefix"]
     rules = project.monitor_rules(cfg)
     assert rules["project"] == "dense"
-    assert rules["name_regex"].startswith(prefix + "[")
+    assert rules["name_regex"].startswith("^(")
     assert "da_(?:" in rules["name_regex"]
+    assert monitor.select_containers(["dense_a", "xxda_1", "da_b"], rules["name_regex"],
+                                     rules["exclude"]) == ["dense_a", "da_b"]
     assert rules["exclude"] == ["ejpark_cl"]
     assert rules["poll"] == 45.0
     assert rules["cap_per_rule_per_hour"] == 5

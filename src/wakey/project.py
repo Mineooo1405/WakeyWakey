@@ -417,12 +417,16 @@ def _as_posix_or_empty(value: Any, name: str) -> str:
 
 
 def monitor_regex(config: dict[str, Any]) -> str:
-    """One ``search`` regex for the monitor/daemon: the prefix plus every legacy name."""
+    """One anchored ``search`` regex: the prefix plus every legacy name.
+
+    Anchored deliberately: an unanchored alternation would let ``xxda_1``
+    through and the monitor would inspect a container that is not ours.
+    """
     parts = [re.escape(name_prefix(config)) + r"[A-Za-z0-9_.-]+"]
     for pattern in config["container"]["legacy_patterns"]:
         body = pattern.strip("^$")
         parts.append(re.sub(r"\(\?P<job>", "(?:", body))
-    return "|".join(parts)
+    return "^(?:" + "|".join(parts) + ")$"
 
 
 def monitor_rules(config: dict[str, Any], *, poll: float | None = None) -> dict[str, Any]:

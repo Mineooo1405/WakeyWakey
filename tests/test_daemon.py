@@ -7,7 +7,7 @@ import subprocess
 
 import pytest
 
-from wakey import daemon, preflight, project, queue, state, stream
+from wakey import daemon, monitor, preflight, project, queue, state, stream
 
 DENSE = {
     "version": 2,
@@ -456,3 +456,42 @@ def test_daemon_refuses_a_rules_file():
         daemon.rules_for(cfg, "/tmp/rules.json")
     assert "--rules" in str(caught.value)
     assert daemon.rules_for(cfg)["container_to_job"] == "strip prefix: da_"
+
+
+def test_derived_rules_read_a_removed_container_from_the_status_file(tmp_path):
+    """The rules the daemon derives must carry the status table and job-log glob."""
+    status = tmp_path / "queue_status.tsv"
+    status.write_text("time_utc\tjob\tdevice\texit\tseconds\tstate\n"
+                      "2026-12-11T05:00:00Z\tgrid_x\t0\t7\t30\tfailed\n", encoding="utf-8")
+    raw = dict(DENSE, migration={**DENSE["migration"], "status_file": "/runlogs/queue_status.tsv"})
+    cfg = project.normalize(raw)
+    rules_cfg = project.monitor_rules(cfg)
+    assert rules_cfg["status_file"] == "/runlogs/queue_status.tsv"
+    assert rules_cfg["job_log_glob"] == "/runlogs/jobs/{job}.log"
+    # the same config with real local paths (the shape is what is under test)
+    rules_cfg["status_file"] = str(status)
+
+    emitted: list[dict] = []
+
+    class GoneDocker:
+        def run(self, argv: list[str]) -> subprocess.CompletedProcess:
+            if argv[:2] == ["docker", "ps"]:
+                return subprocess.CompletedProcess([], 0, "", "")
+            if argv[:2] == ["docker", "inspect"]:
+                return subprocess.CompletedProcess([], 1, "", "Error: No such object")
+            if argv[:2] == ["docker", "logs"]:
+                return subprocess.CompletedProcess([], 1, "", "")
+            raise AssertionError(f"unexpected: {argv}")
+
+    mon = monitor.Monitor(rules_cfg, "m-derived", runner=GoneDocker(),
+                          emit=emitted.append, clock=lambda: 1796963000.0,
+                          sleep=lambda seconds: None)
+    mon.state.running = ["da_grid_x"]
+    mon.tick()
+    exits = [event for event in emitted if event.get("rule") == "container_exited"]
+    assert len(exits) == 1
+    event = exits[0]
+    assert event["evidence"]["exit_code"] == 7
+    assert event["evidence"]["status"] == "failed"
+    assert event["job"] == "grid_x"
+    assert "status_file" in event["source"]
