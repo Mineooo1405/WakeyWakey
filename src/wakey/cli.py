@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 from wakey import (__version__, digest as digest_mod, guard, installer, mcp_server, reap,
                    state, stream as stream_mod, supervisor)
@@ -391,6 +393,300 @@ def cmd_uninstall(argv: list[str]) -> int:
     return installer.uninstall(_profile_path(args.profile), dry_run=args.dry_run)
 
 
+def _project_shell(remote_record: dict) -> Any:
+    """Adapt ``remote.ssh_shell`` to the ``(rc, out, err)`` seam."""
+    from wakey import remote as remote_mod
+
+    def shell(script: str) -> tuple[int, str, str]:
+        proc = remote_mod.ssh_shell(remote_record, script)
+        out = proc.stdout.decode(errors="replace") if isinstance(proc.stdout, bytes) else proc.stdout
+        err = proc.stderr.decode(errors="replace") if isinstance(proc.stderr, bytes) else proc.stderr
+        return int(proc.returncode), out or "", err or ""
+
+    return shell
+
+
+def cmd_project(argv: list[str]) -> int:
+    from wakey import project
+
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print("usage: wakey project init|show|validate [options]")
+        return 0
+    action, rest = argv[0], argv[1:]
+    if action == "init":
+        parser = argparse.ArgumentParser(prog="wakey project init")
+        parser.add_argument("--project", default="")
+        parser.add_argument("--repo", default=None, help="project repo (default: cwd)")
+        parser.add_argument("--file", default=None,
+                            help="where to write wakey.project.json (default: <repo>/)")
+        parser.add_argument("--remote", default=None, metavar="HOST")
+        parser.add_argument("--data-root", default="")
+        parser.add_argument("--workdir", default="")
+        parser.add_argument("--target", default="")
+        parser.add_argument("--gpus", default="all", help="all, none, or e.g. 2,3")
+        parser.add_argument("--images", default="", help="comma-separated image tags already on the server")
+        parser.add_argument("--inputs", action="append", default=[])
+        parser.add_argument("--outputs", action="append", default=[])
+        parser.add_argument("--caches", action="append", default=[])
+        parser.add_argument("--mount-ro", action="append", default=[], metavar="HOST[:TARGET]",
+                            help="read-only mount; the default target is the same path")
+        parser.add_argument("--mount-rw", action="append", default=[], metavar="HOST[:TARGET]",
+                            help="read-write mount for outputs or caches")
+        parser.add_argument("--env", action="append", default=[], metavar="KEY=VALUE")
+        parser.add_argument("--legacy-pattern", action="append", default=[],
+                            help="watch-only container regex with a (?P<job>...) group")
+        parser.add_argument("--min-free-gb", type=int, default=None)
+        parser.add_argument("--timeout-min", type=int, default=None)
+        parser.add_argument("--force", action="store_true")
+        args = parser.parse_args(rest)
+
+        repo = str(Path(args.repo).resolve()) if args.repo else str(Path.cwd().resolve())
+        project_name = args.project or Path(repo).name.lower().replace(".", "-")
+        target = str(Path(args.file)) if args.file else str(Path(repo) / project.FILE_NAME)
+        if Path(target).exists() and not args.force:
+            print(f"project: {target} already exists; pass --force to overwrite", file=sys.stderr)
+            return 3
+
+        from wakey import project_probe, remote as remote_mod
+
+        remotes = remote_mod.load_remotes()
+        remote_name = args.remote or (next(iter(remotes)) if len(remotes) == 1 else "")
+        if not remote_name:
+            print("project: pass --remote (configured: %s)"
+                  % (", ".join(sorted(remotes)) or "none"), file=sys.stderr)
+            return 2
+        try:
+            record = remote_mod.get(remote_name)
+            probed = project_probe.probe(_project_shell(record), repo=repo,
+                                         data_root=args.data_root, workdir="")
+        except (remote_mod.RemoteError, project_probe.ProbeError) as err:
+            print(f"project: {err}", file=sys.stderr)
+            return 1
+
+        if args.gpus == "all":
+            gpus: Any = "all"
+        elif args.gpus in ("none", "", "0"):
+            gpus = [] if args.gpus in ("none", "") else [0]
+        else:
+            try:
+                gpus = [int(item) for item in args.gpus.split(",") if item.strip()]
+            except ValueError:
+                print(f"project: --gpus must be 'all', 'none' or indices, got {args.gpus!r}",
+                      file=sys.stderr)
+                return 2
+        if gpus == "all" and probed["gpu_ids"]:
+            gpus = list(probed["gpu_ids"])
+
+        images = [item.strip() for item in args.images.split(",") if item.strip()]
+        if not images:
+            pool = [item for item in probed["images"] if project_name in item.split(":")[0].lower()]
+            if len(pool) == 1:
+                images = pool
+            elif probed["images"]:
+                print("project: pass --images, candidates on the server: "
+                      + ", ".join(probed["images"][:10]), file=sys.stderr)
+                return 2
+            else:
+                print("project: no images found on the server; pass --images", file=sys.stderr)
+                return 2
+
+        env: dict[str, str] = {}
+        for item in args.env:
+            if "=" not in item:
+                print(f"project: --env expects KEY=VALUE, got {item!r}", file=sys.stderr)
+                return 2
+            key, value = item.split("=", 1)
+            env[key.strip()] = value
+
+        config: dict[str, Any] = {
+            "version": project.VERSION,
+            "project": project_name,
+            "owner": probed["owner"],
+            "repo": repo,
+            "remote": remote_name,
+            "target": args.target,
+            "data_root": probed["data_root"],
+            "workdir": args.workdir or probed["workdir"] or probed["data_root"],
+            "mounts": {"ro": args.mount_ro, "rw": args.mount_rw},
+            "resources": {"cpus": "6", "memory": "48g", "shm": "16g"},
+            "gpus": {"allowed": gpus, "min_free_mib": 20000, "free_polls": 2,
+                     "max_concurrent": 0,
+                     "timeout_min": args.timeout_min or 720},
+            "images": {"allow": images, "pull": "never"},
+            "inputs": args.inputs,
+            "outputs": args.outputs,
+            "caches": args.caches,
+            "min_free_gb": args.min_free_gb if args.min_free_gb is not None else 50,
+            "env": env,
+            "env_whitelist": sorted(env),
+            "rules": {},
+            "wake": {"cap_per_hour": 6},
+            "legacy_patterns": args.legacy_pattern,
+            "migration": {"mode": "shadow", "status_file": "", "watcher_pid_file": ""},
+        }
+        try:
+            saved = project.save(target, config)
+        except project.ProjectError as err:
+            print(f"project: {err}", file=sys.stderr)
+            return 2
+        print(f"project file: {saved}")
+        loaded = project.load(saved)
+        for line in project.summary(loaded):
+            print(f"  {line}")
+        if not probed["gpu_ids"]:
+            print("  warning: nvidia-smi listed no GPUs (or is missing); a real job will refuse")
+        host_workdir = project.host_path(loaded, loaded["workdir"]) or loaded["workdir"]
+        try:
+            rc, out, _ = _project_shell(record)(f"test -d {host_workdir} && echo yes || echo no")
+            exists = (out or "").strip().endswith("yes")
+        except remote_mod.RemoteError as err:
+            print(f"  warning: could not check {host_workdir}: {err}")
+        else:
+            if not exists:
+                print(f"  warning: {host_workdir} (host path of workdir "
+                      f"{loaded['workdir']}) does not exist on the server yet")
+        print("probes (read-only):")
+        for item in probed["probes"]:
+            print(f"  [{item['rc']}] {item['script']}")
+            if item["out"]:
+                print(f"       -> {item['out'].splitlines()[0][:120]}")
+        return 0
+
+    if action in ("show", "validate"):
+        parser = argparse.ArgumentParser(prog=f"wakey project {action}")
+        parser.add_argument("file", nargs="?", default=None)
+        parser.add_argument("--json", action="store_true")
+        args = parser.parse_args(rest)
+        path = Path(args.file) if args.file else project.find()
+        if path is None or not Path(path).is_file():
+            print("project: no wakey.project.json found (pass a path)", file=sys.stderr)
+            return 2
+        try:
+            config = project.load(path)
+        except project.ProjectError as err:
+            print(f"project: {err}", file=sys.stderr)
+            return 2
+        if action == "validate":
+            print(f"project file: {path}")
+            for line in project.summary(config):
+                print(f"  {line}")
+            print("project: OK")
+            return 0
+        if args.json:
+            print(json.dumps(config, indent=2))
+        else:
+            print(f"project file: {path}")
+            for line in project.summary(config):
+                print(line)
+        return 0
+    print(f"unknown project action: {action}", file=sys.stderr)
+    return 2
+
+
+def _parse_gpu_flag(raw: str) -> list[int] | None:
+    """``none`` -> [], ``all`` -> None (default), ``2,3`` -> [2, 3]."""
+    if raw == "all":
+        return None
+    if raw in ("none", ""):
+        return []
+    try:
+        return [int(item) for item in raw.split(",") if item.strip()]
+    except ValueError:
+        raise ValueError(f"gpus must be 'all', 'none' or indices, got {raw!r}") from None
+
+
+def cmd_submit(argv: list[str]) -> int:
+    from wakey import preflight, project, remote as remote_mod
+
+    options, command = _split_dash(argv)
+    parser = argparse.ArgumentParser(prog="wakey submit")
+    parser.add_argument("--project-file", default=None)
+    parser.add_argument("--remote", default=None, metavar="HOST")
+    parser.add_argument("--name", default="")
+    parser.add_argument("--cmd-file", default=None)
+    parser.add_argument("--gpus", default="all", help="all, none, or e.g. 2,3")
+    parser.add_argument("--cpu-only", action="store_true")
+    parser.add_argument("--timeout-min", type=int, default=0)
+    parser.add_argument("--input", action="append", default=[], dest="inputs")
+    parser.add_argument("--output", action="append", default=[], dest="outputs")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="phase 1: the only mode; nothing is queued or launched")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(options)
+
+    if not args.dry_run:
+        print("submit: phase 1 supports --dry-run only; the queue lands in phase 2",
+              file=sys.stderr)
+        return 2
+    if args.cmd_file:
+        if command:
+            parser.error("use either --cmd-file or a command after --, not both")
+        try:
+            command = remote_mod.read_cmd_file(args.cmd_file)
+        except (OSError, remote_mod.RemoteError) as err:
+            parser.error(str(err))
+    if not command:
+        parser.error("missing command after -- (or --cmd-file)")
+
+    path = Path(args.project_file) if args.project_file else project.find()
+    if path is None or not Path(path).is_file():
+        print("submit: no wakey.project.json found (run wakey project init)", file=sys.stderr)
+        return 2
+    try:
+        config = project.load(path)
+        gpus = _parse_gpu_flag(args.gpus)
+    except (project.ProjectError, ValueError) as err:
+        print(f"submit: {err}", file=sys.stderr)
+        return 2
+    if args.cpu_only:
+        gpus = []
+    if args.timeout_min:
+        config["gpus"]["timeout_min"] = args.timeout_min
+
+    job = args.name or (Path(args.cmd_file).stem if args.cmd_file else "job")
+    remote_name = args.remote or config["remote"]
+    if not remote_name:
+        print("submit: no remote in the project file and no --remote", file=sys.stderr)
+        return 2
+    try:
+        record = remote_mod.get(remote_name)
+    except remote_mod.RemoteError as err:
+        print(f"submit: {err}", file=sys.stderr)
+        return 2
+
+    print(f"project: {config['project']}  job: {job}  remote: {remote_name}")
+    print("mode: dry run (read-only preflight; nothing queued, nothing launched)")
+    try:
+        result = preflight.run(_project_shell(record), config, command, job,
+                               gpus=gpus, wakey_dir=str(record.get("dir") or ""),
+                               inputs=args.inputs or None, outputs=args.outputs or None)
+    except project.ProjectError as err:
+        print(f"submit: {err}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0 if result["ok"] else 1
+
+    print("preflight:")
+    for check in result["checks"]:
+        print(f"  {'OK  ' if check['ok'] else 'FAIL'} {check['name']}: {check['detail']}")
+    print("gpus:")
+    for row in result["gpus"]["rows"]:
+        state = "free" if row["free"] else ("busy" if row["busy"] else "low memory")
+        procs = ", ".join(f"{proc['pid']}:{proc['name']}" for proc in row["procs"]) or "-"
+        print(f"  gpu{row['index']}: {state}  free {row['free_mib']} MiB  procs {procs}")
+    print(f"  {result['gpus']['verdict']}")
+    if result["argv"]:
+        quoted = " ".join(shlex.quote(part) for part in result["argv"])
+        print("docker argv (not run):")
+        print(f"  docker {quoted}")
+        if result["unchecked_command"]:
+            print("  note: no .py/.sh entry point to syntax-check (unchecked_command)")
+    print(f"submit: {'preflight passed' if result['ok'] else 'preflight FAILED'}")
+    return 0 if result["ok"] else 1
+
+
 def cmd_doctor(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="wakey doctor")
     _profile_arg(parser)
@@ -594,6 +890,9 @@ HELP = """usage: wakey <command> [options]
   remote monitor <HOST> ... --dry-run                    print the exact launch argv
   remote list                                            configured remotes
   monitor --id ID --name-regex R --target T [--rules F]   project monitor (server side)
+  project init [--project N] [--remote HOST] [--images T] per-project wakey.project.json
+  project show|validate [FILE]                             print / check a project file
+  submit [--project-file F] --cmd-file F --dry-run        preflight a job (phase 1: dry run only)
   hook stop --wait S --remote HOST --consumer C [--format copilot|exit2]  Stop hook body
   playbook validate <file>                                check a playbook file
   playbook dry-run <file> [--sample RULE]                 render one sample wake
@@ -623,6 +922,8 @@ def main(argv: list[str] | None = None) -> int:
         "mcp": cmd_mcp,
         "monitor": cmd_monitor,
         "monitor-status": cmd_monitor_status,
+        "project": cmd_project,
+        "submit": cmd_submit,
         "hook": cmd_hook,
         "playbook": cmd_playbook,
         "_supervise": cmd_supervise,
