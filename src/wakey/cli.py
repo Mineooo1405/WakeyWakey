@@ -757,14 +757,14 @@ def cmd_submit(argv: list[str]) -> int:
     parser.add_argument("--input", action="append", default=[], dest="inputs")
     parser.add_argument("--output", action="append", default=[], dest="outputs")
     parser.add_argument("--dry-run", action="store_true",
-                        help="phase 1: the only mode; nothing is queued or launched")
+                        help="run the read-only preflight and print the argv; queue nothing")
+    parser.add_argument("--chain", default="", help="chain name this job belongs to")
+    parser.add_argument("--after", action="append", default=[], dest="after",
+                        metavar="JOB_ID", help="queue the job behind this job (repeatable)")
+    parser.add_argument("--mode", default="", choices=["", "agent", "chain"])
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(options)
 
-    if not args.dry_run:
-        print("submit: phase 1 supports --dry-run only; the queue lands in phase 2",
-              file=sys.stderr)
-        return 2
     if args.cmd_file:
         if command:
             parser.error("use either --cmd-file or a command after --, not both")
@@ -819,6 +819,8 @@ def cmd_submit(argv: list[str]) -> int:
     print(f"family: {family}  timeout {project.timeout_for(config, family)} min  "
           f"disk floor {project.disk_threshold_gb(config, family):.1f} GB")
     print(f"plan: {plan_reason}")
+    if not args.dry_run:
+        return _submit_live(args, config, command, wanted, family, remote_name, record, job)
     print("mode: dry run (read-only preflight; nothing queued, nothing launched)")
     try:
         result = preflight.run(_project_shell(record), config, command, job,
@@ -850,6 +852,58 @@ def cmd_submit(argv: list[str]) -> int:
             print("  note: no .py/.sh entry point to syntax-check (unchecked_command)")
     print(f"submit: {'preflight passed' if result['ok'] else 'preflight FAILED'}")
     return 0 if result["ok"] else 1
+
+
+def _tuple(proc: Any) -> tuple[int, str, str]:
+    return int(getattr(proc, "returncode", 1)), str(getattr(proc, "stdout", "") or ""), \
+        str(getattr(proc, "stderr", "") or "")
+
+
+def _submit_live(args: argparse.Namespace, config: dict, command: list[str],
+                 gpus: list[int], family: str, remote_name: str, record: dict,
+                 job: str) -> int:
+    """Submit for real: upload one envelope, let the server record the row."""
+    from wakey import queue as queue_mod
+    from wakey import remote as remote_mod
+
+    spec = {
+        "job_id": queue_mod.new_job_id(config["project"]),
+        "name": job,
+        "family": family,
+        "command": command,
+        "gpus": list(gpus or []),
+        "env": {},
+        "chain": args.chain,
+        "deps": list(args.after),
+        "mode": args.mode or "",
+        "inputs": args.inputs,
+        "outputs": args.outputs,
+        "submitted_by": f"{remote_mod.CLIENT_HOST}:"
+                        f"{os.environ.get('DSH_SESSION_ID') or 'terminal'}",
+        "submitted_at": queue_mod.iso(),
+    }
+    if args.timeout_min:
+        spec["timeout_min"] = int(args.timeout_min)
+    shell = lambda script: _tuple(remote_mod.ssh_shell(record, script, timeout=60))
+    run = lambda argv: _tuple(remote_mod.ssh_exec(record, argv, timeout=600))
+    try:
+        row = queue_mod.submit(shell, run, config, spec)
+    except queue_mod.QueueError as err:
+        print(f"submit: {err}", file=sys.stderr)
+        return err.code
+    if args.json:
+        print(json.dumps(row, indent=2, sort_keys=True))
+    else:
+        print(f"job: {row['job_id']}")
+        print(f"  status: {row['status']}  family: {row['family']}  "
+              f"gpus: {row['gpus'] or 'cpu'}  container: {row['container']}")
+        print(f"  reason: {row['reason']}")
+        print("  note: no dispatcher yet — the row waits, nothing is launched")
+    if row["status"] in ("ready", "pending"):
+        return 0
+    print(f"submit: the job is {row['status']}; fix the reason above and resubmit",
+          file=sys.stderr)
+    return 1
 
 
 def cmd_doctor(argv: list[str]) -> int:
@@ -896,6 +950,171 @@ def cmd_docker(argv: list[str]) -> int:
     raise SystemExit(f"unknown docker action: {action}")
 
 
+def _queue_project(name: str) -> str:
+    """Resolve ``--project``: the named queue dir, or the only one that exists."""
+    from wakey import queue as queue_mod
+
+    root = state.home() / queue_mod.QUEUE_DIR
+    names = sorted(path.name for path in root.iterdir() if path.is_dir()) \
+        if root.is_dir() else []
+    if name:
+        if name not in names:
+            raise queue_mod.QueueError(
+                f"no queue for project {name!r} on this host (have: "
+                f"{', '.join(names) or 'none'})", 2)
+        return name
+    if len(names) == 1:
+        return names[0]
+    raise queue_mod.QueueError(
+        f"pass --project (queues here: {', '.join(names) or 'none'})", 2)
+
+
+def _queue_add(args: argparse.Namespace) -> int:
+    from wakey import project as project_mod
+    from wakey import queue as queue_mod
+
+    try:
+        row = queue_mod.add_from_file(args.file)
+    except queue_mod.QueueError as err:
+        print(f"queue: {err}", file=sys.stderr)
+        return err.code
+    except (project_mod.ProjectError, ValueError) as err:
+        print(f"queue: {err}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(row, indent=2, sort_keys=True))
+    else:
+        print(f"job: {row['job_id']}")
+        print(f"  status: {row['status']}  family: {row['family']}  "
+              f"gpus: {row['gpus'] or 'cpu'}  container: {row['container']}")
+        print(f"  reason: {row['reason']}")
+        print("  note: nothing is launched until the dispatcher exists (phase 3)")
+    return 0 if row["status"] in ("ready", "pending") else 1
+
+
+def cmd_queue(argv: list[str]) -> int:
+    from wakey import queue as queue_mod
+
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print("usage: wakey queue add --file F [--json]\n"
+              "       wakey queue list [--project P] [--json]\n"
+              "       wakey queue pause|resume [--project P] [--reason TEXT]")
+        return 0
+    action, rest = argv[0], argv[1:]
+    if action == "add":
+        parser = argparse.ArgumentParser(prog="wakey queue add")
+        parser.add_argument("--file", required=True,
+                            help="uploaded submit envelope (config + spec)")
+        parser.add_argument("--json", action="store_true")
+        return _queue_add(parser.parse_args(rest))
+    if action in ("list", "ls"):
+        parser = argparse.ArgumentParser(prog="wakey queue list")
+        parser.add_argument("--project", default="")
+        parser.add_argument("--json", action="store_true")
+        args = parser.parse_args(rest)
+        try:
+            name = _queue_project(args.project)
+            data = queue_mod.summary(name)
+        except queue_mod.QueueError as err:
+            print(f"queue: {err}", file=sys.stderr)
+            return err.code
+        if args.json:
+            print(json.dumps(data, indent=2, sort_keys=True))
+        else:
+            print(queue_mod.render_status(data))
+        return 0
+    if action in ("pause", "resume"):
+        parser = argparse.ArgumentParser(prog=f"wakey queue {action}")
+        parser.add_argument("--project", default="")
+        parser.add_argument("--reason", default="")
+        args = parser.parse_args(rest)
+        try:
+            name = _queue_project(args.project)
+            data = (queue_mod.pause if action == "pause" else queue_mod.resume)(
+                name, reason=args.reason)
+        except queue_mod.QueueError as err:
+            print(f"queue: {err}", file=sys.stderr)
+            return err.code
+        print(f"queue {name}: paused={data['paused']} at {data['at']}")
+        return 0
+    print(f"queue: unknown action {action!r}", file=sys.stderr)
+    return 2
+
+
+def cmd_status(argv: list[str]) -> int:
+    from wakey import queue as queue_mod
+
+    parser = argparse.ArgumentParser(prog="wakey status")
+    parser.add_argument("job_id", nargs="?", default="")
+    parser.add_argument("--project", default="")
+    parser.add_argument("--chain", default="")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        name = _queue_project(args.project)
+        if args.chain:
+            print(json.dumps(queue_mod.chain_status(name, args.chain), indent=2,
+                             sort_keys=True))
+            return 0
+        if args.job_id:
+            row = queue_mod.find_job(name, args.job_id)
+            if args.json:
+                print(json.dumps(row, indent=2, sort_keys=True))
+            else:
+                print(queue_mod.render_status(
+                    {"project": name, "queue_dir": str(queue_mod.queue_root(name)),
+                     "paused": queue_mod.is_paused(name),
+                     "counts": {str(row["status"]): 1}, "jobs": [row], "chains": []},
+                    job_id=args.job_id))
+            return 0
+        data = queue_mod.summary(name)
+    except queue_mod.QueueError as err:
+        print(f"status: {err}", file=sys.stderr)
+        return err.code
+    print(json.dumps(data, indent=2, sort_keys=True) if args.json
+          else queue_mod.render_status(data))
+    return 0
+
+
+def cmd_cancel(argv: list[str]) -> int:
+    from wakey import queue as queue_mod
+
+    parser = argparse.ArgumentParser(prog="wakey cancel")
+    parser.add_argument("job_id")
+    parser.add_argument("--project", default="")
+    parser.add_argument("--reason", default="")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        name = _queue_project(args.project)
+        row = queue_mod.cancel_job(name, args.job_id, reason=args.reason)
+    except queue_mod.QueueError as err:
+        print(f"cancel: {err}", file=sys.stderr)
+        return err.code
+    if args.json:
+        print(json.dumps(row, indent=2, sort_keys=True))
+    else:
+        print(f"cancel: {row['job_id']} is now {row['status']} ({row['reason']})")
+        print(f"  flag: {state.job_dir(row['job_id']) / 'CANCEL'} (the daemon stops the "
+              "container; nothing is killed)")
+    return 0
+
+
+def _run_remote_wakey(remote_name: str, args: list[str]) -> int:
+    """Run one ``wakey <args>`` on the server and pass through its output."""
+    from wakey import remote as remote_mod
+
+    try:
+        proc = remote_mod.ssh_exec(remote_mod.get(remote_name), args, timeout=180)
+    except remote_mod.RemoteError as err:
+        print(f"remote: {err}", file=sys.stderr)
+        return 2
+    sys.stdout.write(proc.stdout or "")
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+    return int(proc.returncode)
+
+
 def cmd_remote(argv: list[str]) -> int:
     from wakey import remote as remote_mod  # lazy: the core never imports the transport
 
@@ -912,6 +1131,53 @@ def cmd_remote(argv: list[str]) -> int:
             print(f"{name}: ssh {item.get('ssh')} dir {item.get('dir')} "
                   f"home {item.get('home')} pyz {item.get('pyz')}")
         return 0
+    if action == "status":
+        parser = argparse.ArgumentParser(prog="wakey remote status")
+        parser.add_argument("remote")
+        parser.add_argument("job_id", nargs="?", default="")
+        parser.add_argument("--project", default="")
+        parser.add_argument("--json", action="store_true")
+        args = parser.parse_args(rest)
+        forwarded = ["status"]
+        if args.project:
+            forwarded += ["--project", args.project]
+        if args.json:
+            forwarded.append("--json")
+        if args.job_id:
+            forwarded.append(args.job_id)
+        return _run_remote_wakey(args.remote, forwarded)
+    if action == "cancel":
+        parser = argparse.ArgumentParser(prog="wakey remote cancel")
+        parser.add_argument("remote")
+        parser.add_argument("job_id")
+        parser.add_argument("--project", default="")
+        parser.add_argument("--reason", default="")
+        parser.add_argument("--json", action="store_true")
+        args = parser.parse_args(rest)
+        forwarded = ["cancel", args.job_id]
+        if args.project:
+            forwarded += ["--project", args.project]
+        if args.reason:
+            forwarded += ["--reason", args.reason]
+        if args.json:
+            forwarded.append("--json")
+        return _run_remote_wakey(args.remote, forwarded)
+    if action == "queue":
+        parser = argparse.ArgumentParser(prog="wakey remote queue")
+        parser.add_argument("remote")
+        parser.add_argument("queue_action", choices=["list", "pause", "resume"])
+        parser.add_argument("--project", default="")
+        parser.add_argument("--reason", default="")
+        parser.add_argument("--json", action="store_true")
+        args = parser.parse_args(rest)
+        forwarded = ["queue", args.queue_action]
+        if args.project:
+            forwarded += ["--project", args.project]
+        if args.reason:
+            forwarded += ["--reason", args.reason]
+        if args.json:
+            forwarded.append("--json")
+        return _run_remote_wakey(args.remote, forwarded)
     if action == "run":
         options, command = _split_dash(rest)
         parser = argparse.ArgumentParser(prog="wakey remote run")
@@ -1057,7 +1323,15 @@ HELP = """usage: wakey <command> [options]
   monitor --id ID --name-regex R --target T [--rules F]   project monitor (server side)
   project init [--project N] [--remote HOST] [--images T] per-project wakey.project.json
   project show|validate [FILE]                             print / check a project file
-  submit [--project-file F] --cmd-file F --dry-run        preflight a job (phase 1: dry run only)
+  submit --cmd-file F [--chain C] [--after JOB_ID]        queue a job on the server
+  submit --dry-run --cmd-file F                           preflight only, print the argv
+  status [--project P] [JOB_ID] [--json]                  queue and job status
+  cancel JOB_ID [--reason TEXT]                           cancel a job (CANCEL flag)
+  queue list|pause|resume [--project P]                   queue state
+  queue add --file F                                      server side: add one envelope
+  remote status <HOST> [JOB_ID] [--json]                   queue status on the server
+  remote cancel <HOST> JOB_ID [--reason TEXT]              cancel a server job
+  remote queue <HOST> list|pause|resume                    server queue state
   hook stop --wait S --remote HOST --consumer C [--format copilot|exit2]  Stop hook body
   playbook validate <file>                                check a playbook file
   playbook dry-run <file> [--sample RULE]                 render one sample wake
@@ -1089,6 +1363,9 @@ def main(argv: list[str] | None = None) -> int:
         "monitor-status": cmd_monitor_status,
         "project": cmd_project,
         "submit": cmd_submit,
+        "status": cmd_status,
+        "cancel": cmd_cancel,
+        "queue": cmd_queue,
         "hook": cmd_hook,
         "playbook": cmd_playbook,
         "_supervise": cmd_supervise,

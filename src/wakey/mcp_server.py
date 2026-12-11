@@ -62,6 +62,62 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "wakey_submit",
+        "description": (
+            "Submit a job to the project queue. Returns the job id. Blocks nothing; use "
+            "wait_for_event for the wake. Nothing launches until the dispatcher exists, so a "
+            "row stays pending/ready/blocked. Needs the server: run `wakey mcp --remote HOST`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cmd_file": {"type": "string",
+                             "description": "file with the server argv (JSON list or one per line)"},
+                "name": {"type": "string"},
+                "family": {"type": "string"},
+                "chain": {"type": "string"},
+                "after": {"type": "array", "items": {"type": "string"}},
+                "gpus": {"type": "array", "items": {"type": "integer"}},
+                "env": {"type": "object"},
+                "mode": {"type": "string", "enum": ["agent", "chain"]},
+                "project_file": {"type": "string"},
+                "dry_run": {"type": "boolean", "default": True},
+            },
+            "required": ["cmd_file"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "wakey_status",
+        "description": (
+            "Queue and job status for one project: ready/blocked/running rows, the paused flag, "
+            "chain progress. Pass job_id for one row."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string"},
+                "chain": {"type": "string"},
+                "project": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "wakey_cancel",
+        "description": (
+            "Cancel a job: sets a CANCEL flag and moves a queued row to cancelled. The daemon "
+            "stops its container; nothing is killed."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"job_id": {"type": "string"}, "reason": {"type": "string"},
+                           "project": {"type": "string"}},
+            "required": ["job_id"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -85,6 +141,16 @@ def _feed_text(proc: Any) -> str:
     return out
 
 
+def _proc_tuple(proc: Any) -> tuple[int, str, str]:
+    out = getattr(proc, "stdout", "") or ""
+    err = getattr(proc, "stderr", "") or ""
+    if isinstance(out, bytes):
+        out = out.decode(errors="replace")
+    if isinstance(err, bytes):
+        err = err.decode(errors="replace")
+    return int(getattr(proc, "returncode", 1)), str(out), str(err)
+
+
 class RemoteFeed:
     """``wait_for_event`` over ssh against a remote's stream, per-consumer cursor.
 
@@ -95,11 +161,13 @@ class RemoteFeed:
     """
 
     def __init__(self, remote_name: str, consumer: str, home: Path | None = None,
-                 ssh_exec: Any = None, clock: Any = None, sleep: Any = None):
+                 ssh_exec: Any = None, clock: Any = None, sleep: Any = None,
+                 ssh_shell: Any = None):
         self.remote_name = remote_name
         self.consumer = consumer
         self.home = Path(home) if home is not None else state.home()
         self._ssh = ssh_exec
+        self._shell = ssh_shell
         self._clock = clock or time.time
         self._sleep = sleep or time.sleep
 
@@ -124,6 +192,20 @@ class RemoteFeed:
         if self._ssh is not None:
             return self._ssh(args, timeout=timeout)
         return remote_mod.ssh_exec(remote_mod.get(self.remote_name), args, timeout=timeout)
+
+    def record(self) -> dict[str, Any]:
+        return remote_mod.get(self.remote_name)
+
+    def shell(self, script: str, timeout: float = 60.0) -> tuple[int, str, str]:
+        """Run one shell line on the server (uploads); tuple-shaped for the queue."""
+        if self._shell is not None:
+            proc = self._shell(script, timeout=timeout)
+        else:
+            proc = remote_mod.ssh_shell(self.record(), script, timeout=timeout)
+        return _proc_tuple(proc)
+
+    def run(self, args: list[str], timeout: float = 600.0) -> tuple[int, str, str]:
+        return _proc_tuple(self._exec(args, timeout))
 
     def wait(self, timeout: float) -> dict[str, Any] | None:
         cursor = self.load_cursor()
@@ -218,13 +300,140 @@ def hook_stop(remote_name: str, consumer: str, wait_s: float,
     return 0
 
 
-def _text(proc: Any) -> str:
-    return _feed_text(proc)
+def _local_queue_project(arguments: dict[str, Any]) -> str:
+    """One project name: the argument, or the only queue that exists on this host."""
+    from wakey import queue as queue_mod
+
+    root = state.home() / queue_mod.QUEUE_DIR
+    names = sorted(path.name for path in root.iterdir() if path.is_dir()) \
+        if root.is_dir() else []
+    wanted = str(arguments.get("project") or "").strip()
+    if wanted:
+        if wanted not in names:
+            raise queue_mod.QueueError(
+                f"no queue for project {wanted!r} (have: {', '.join(names) or 'none'})")
+        return wanted
+    if len(names) == 1:
+        return names[0]
+    raise queue_mod.QueueError(f"pass project (queues here: {', '.join(names) or 'none'})")
+
+
+def _tool_submit(feed: RemoteFeed | None, arguments: dict[str, Any]) -> str:
+    from wakey import preflight as preflight_mod, project, queue as queue_mod
+
+    if feed is None:
+        return ("error: wakey_submit needs the server: run "
+                "`wakey mcp --remote HOST --consumer NAME`")
+    cmd_file = str(arguments.get("cmd_file") or "").strip()
+    if not cmd_file:
+        return "error: cmd_file is required (a JSON list or one argv per line)"
+    path = Path(str(arguments.get("project_file") or "") or (project.find() or ""))
+    if not path.is_file():
+        return f"error: no wakey.project.json at {path} (pass project_file)"
+    try:
+        config = project.load(path)
+        command = remote_mod.read_cmd_file(cmd_file)
+        gpus = arguments.get("gpus")
+        if gpus is not None and not isinstance(gpus, list):
+            return "error: gpus must be a list of integers"
+        spec = {
+            "job_id": queue_mod.new_job_id(config["project"]),
+            "name": str(arguments.get("name") or Path(cmd_file).stem),
+            "family": str(arguments.get("family") or ""),
+            "command": command,
+            "gpus": [int(card) for card in (gpus or [])],
+            "env": arguments.get("env") or {},
+            "chain": str(arguments.get("chain") or ""),
+            "deps": [str(item) for item in (arguments.get("after") or [])],
+            "mode": str(arguments.get("mode") or ""),
+            "submitted_by": f"{remote_mod.CLIENT_HOST}:mcp:{feed.consumer}",
+            "submitted_at": queue_mod.iso(),
+        }
+        if arguments.get("dry_run", True):
+            result = preflight_mod.run(feed.shell, config, command, spec["name"],
+                                       gpus=spec["gpus"],
+                                       wakey_dir=str(feed.record().get("dir") or ""),
+                                       family=spec["family"], env=spec["env"])
+            kind = "passed" if result["ok"] else "FAILED"
+            failures = [f"{check['name']}: {check['detail']}"
+                        for check in result["checks"] if not check["ok"]]
+            argv = " ".join(result["argv"])
+            return (f"dry run: preflight {kind}  family {result['family']}  "
+                    f"timeout {result['timeout_min']} min\n"
+                    + ("".join(f"  FAIL {item}\n" for item in failures))
+                    + (f"docker {argv}\n" if argv else "")
+                    + "nothing queued (pass dry_run=false to submit)")
+        row = queue_mod.submit(feed.shell, feed.run, config, spec)
+    except (queue_mod.QueueError, project.ProjectError, OSError,
+            remote_mod.RemoteError) as err:
+        return f"error: {err}"
+    return (f"job: {row['job_id']}\nstatus: {row['status']}\nfamily: {row['family']}\n"
+            f"container: {row['container']}\nreason: {row['reason']}\n"
+            "note: no dispatcher yet — the row waits, nothing is launched")
+
+
+def _tool_status(feed: RemoteFeed | None, arguments: dict[str, Any]) -> str:
+    from wakey import queue as queue_mod
+
+    job_id = str(arguments.get("job_id") or "").strip()
+    chain = str(arguments.get("chain") or "").strip()
+    if feed is not None:
+        forwarded = ["status", "--json"]
+        if chain:
+            forwarded += ["--chain", chain]
+        project = str(arguments.get("project") or "").strip()
+        if project:
+            forwarded += ["--project", project]
+        if job_id:
+            forwarded.append(job_id)
+        rc, out, err = feed.run(forwarded)
+        return out if int(rc) == 0 else (err or out or f"status failed (exit {rc})")
+    try:
+        project_name = _local_queue_project(arguments)
+        if chain:
+            return json.dumps(queue_mod.chain_status(project_name, chain), indent=2,
+                              sort_keys=True)
+        if job_id:
+            return json.dumps(queue_mod.find_job(project_name, job_id), indent=2,
+                              sort_keys=True)
+        return json.dumps(queue_mod.summary(project_name), indent=2, sort_keys=True)
+    except queue_mod.QueueError as err:
+        return f"error: {err}"
+
+
+def _tool_cancel(feed: RemoteFeed | None, arguments: dict[str, Any]) -> str:
+    from wakey import queue as queue_mod
+
+    job_id = str(arguments.get("job_id") or "").strip()
+    if not job_id:
+        return "error: job_id is required"
+    reason = str(arguments.get("reason") or "")
+    if feed is not None:
+        forwarded = ["cancel", job_id, "--json"]
+        project = str(arguments.get("project") or "").strip()
+        if project:
+            forwarded += ["--project", project]
+        if reason:
+            forwarded += ["--reason", reason]
+        rc, out, err = feed.run(forwarded)
+        return out if int(rc) == 0 else (err or out or f"cancel failed (exit {rc})")
+    try:
+        row = queue_mod.cancel_job(_local_queue_project(arguments), job_id, reason=reason)
+    except queue_mod.QueueError as err:
+        return f"error: {err}"
+    return json.dumps({"job_id": row["job_id"], "status": row["status"],
+                       "reason": row["reason"]}, indent=2, sort_keys=True)
 
 
 def call_tool(name: str, arguments: dict[str, Any]) -> str:
     feed = _REMOTE_FEED
     if feed is not None:
+        if name == "wakey_submit":
+            return _tool_submit(feed, arguments)
+        if name == "wakey_status":
+            return _tool_status(feed, arguments)
+        if name == "wakey_cancel":
+            return _tool_cancel(feed, arguments)
         if name == "wait_for_event":
             raw = arguments.get("timeout_s")
             try:
@@ -244,6 +453,12 @@ def call_tool(name: str, arguments: dict[str, Any]) -> str:
             if not job_id:
                 return "error: job_id is required"
             return feed.job_digest(job_id)
+    if name == "wakey_submit":
+        return _tool_submit(None, arguments)
+    if name == "wakey_status":
+        return _tool_status(None, arguments)
+    if name == "wakey_cancel":
+        return _tool_cancel(None, arguments)
     if name == "wait_for_event":
         raw = arguments.get("timeout_s")
         try:

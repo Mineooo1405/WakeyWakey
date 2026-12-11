@@ -289,7 +289,7 @@ def test_submit_dry_run_prints_the_argv_and_never_writes_state(tmp_path, monkeyp
     assert not state.jobs_dir().exists() or not list(state.jobs_dir().iterdir())
 
 
-def test_submit_refuses_anything_but_dry_run(tmp_path, monkeypatch, capsys):
+def test_submit_live_gpu_refused_without_a_plan(tmp_path, monkeypatch, capsys):
     from wakey import cli
 
     path = tmp_path / project.FILE_NAME
@@ -297,8 +297,8 @@ def test_submit_refuses_anything_but_dry_run(tmp_path, monkeypatch, capsys):
     cmd = tmp_path / "cmd.json"
     cmd.write_text(json.dumps(["python", "x.py"]), encoding="utf-8")
     code = cli.main(["submit", "--project-file", str(path), "--cmd-file", str(cmd)])
-    assert code == 2
-    assert "supports --dry-run only" in capsys.readouterr().err
+    assert code == 3
+    assert "has no approved plan" in capsys.readouterr().err
 
 
 def test_submit_exits_one_on_a_failed_check(tmp_path, monkeypatch, capsys):

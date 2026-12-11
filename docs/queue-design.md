@@ -581,20 +581,26 @@ Implemented in phase 1 (✅) and designed for later phases:
    (the approval text is required; the session that ran it is recorded in the plan
     and the audit log, and doctor warns when it was an agent session)
 
-✅ wakey submit --dry-run [--project-file FILE] [--remote HOST]
+✅ wakey submit [--dry-run] [--project-file FILE] [--remote HOST]
                (--cmd-file FILE | -- CMD [ARG...])
                [--name NAME] [--family F] [--gpus 0,1 | --cpu-only]
+               [--chain CHAIN] [--after JOB_ID ...] [--mode agent|chain]
                [--input GLOB ...] [--output PATH ...] [--json]
-   (any submit without --dry-run exits 2 in phase 1; a GPU submit without an
-    approved plan exits 3)
+   (a GPU submit without an approved plan exits 3; with --remote the spec is
+    uploaded to the server queue; without a dispatcher nothing launches)
 
-   wakey submit ... [--chain CHAIN] [--after JOB_ID ...] [--mode agent|chain]  # phase 2
-   wakey status [--project NAME] [--remote HOST | --local] [JOB_ID] [--json]
-   wakey cancel [--project NAME] [--remote HOST | --local] JOB_ID [--reason TEXT]
-   wakey queue list|pause|resume|import ...
-   wakey daemon run --project NAME [--poll 30] [--dry-run]     # server, internal
+✅ wakey status [--project NAME] [--chain CHAIN] [JOB_ID] [--json]
+✅ wakey cancel [--project NAME] JOB_ID [--reason TEXT] [--json]
+✅ wakey queue add --file PATH [--json]              # server, internal
+✅ wakey queue list [--project NAME] [--json]
+✅ wakey queue pause|resume [--reason TEXT]
+✅ wakey remote HOST status|cancel|queue list|queue pause|queue resume
+   wakey daemon run --project NAME [--poll 30] [--dry-run]     # phase 3, server
    wakey daemon status [--project NAME] [--remote HOST]
 ```
+
+Phase 2 writes rows (`pending`, `ready`, `blocked`, then `cancelled` on cancel) and
+never dispatches: there is no daemon yet, so no job is launched.
 
 Exit codes: 0 ok / 1 failure / 2 usage / 3 refused. `submit --dry-run` prints the
 family, the plan check, the full docker argv and the preflight result without
@@ -602,7 +608,8 @@ uploading or launching anything — the §6.6 "show the exact command first" pat
 
 ## 14. MCP tool signatures
 
-New tools on the existing stdio server (`wakey mcp`, local or `--remote`):
+New tools on the existing stdio server (`wakey mcp`, local or `--remote`). All three
+are implemented in phase 2; the remote form uses the ssh seams of the feed.
 
 ```json
 {"name": "wakey_submit",
@@ -660,10 +667,25 @@ Implemented (phase 1):
 - Tests: `tests/test_project.py` (59), `tests/test_preflight.py` (20),
   `tests/test_trash.py` (7); full suite 327 collected, 1 skipped on 3.12 and 3.10.
 
-Not implemented: queue state, dispatch, chains, `status`/`cancel`, MCP tools,
-daemon heartbeat in the stream + `daemon_dead`, `gpu_contended`, import/cutover.
-Nothing on the lab is changed by phase 1 — preflight only reads. The AGENTS.md §6
-diff in §12 is written but **not applied**.
+Implemented (phase 2):
+
+- `src/wakey/queue.py` — server-side state under `<wakey home>/queue/<project>/`:
+  `jobs/`, `chains/`, `incoming/`, `queue.log`, `paused`, `archive/<yyyy-mm>/`;
+  atomic JSON writes, mode 600, an audit line per action. Rows go to `pending`,
+  `ready` or `blocked` (with the preflight result and the blocked reasons);
+  `cancel` writes a `CANCEL` flag and moves a not-yet-launched row to `cancelled`;
+  `pause`/`resume` write a flag file (nothing is deleted).
+- `wakey submit` without `--dry-run` uploads the spec to `incoming/` and calls
+  `queue add`; with `--remote` the upload and add run on the lab. No dispatcher
+  exists, so nothing is launched.
+- `wakey status`, `wakey cancel`, `wakey queue list|pause|resume`, and the remote
+  passthroughs `wakey remote HOST status|cancel|queue ...`.
+- MCP tools `wakey_submit` (dry-run by default), `wakey_status`, `wakey_cancel`.
+- Tests: `tests/test_queue.py` (11), `tests/test_queue_cli.py` (10).
+
+Not implemented: dispatch/daemon, timeouts and reaping by a daemon, `import`/cutover,
+`daemon_dead`, `gpu_contended`, digest for queue rows. Phase 1–2 only read the lab;
+the AGENTS.md §6 diff in §12 is **applied** (user approval, phase 2 start).
 
 Open items for the user, and for the DenseAnalysis agent (`[verify]` above):
 
@@ -679,7 +701,9 @@ Open items for the user, and for the DenseAnalysis agent (`[verify]` above):
    uid:gid`; host RAM and the peak RSS of the ColBERT k-means and e5-large
    GradCache runs, before any `resources` cap is set.
 5. Does AGENTS.md get the §12 diff (including plan-level GPU approval) now, or
-   with phase 2?
+   with phase 2? — Answered: applied to the repository AGENTS.md at phase 2 start.
+   The §9/§10 approval paragraph is applied by the DenseAnalysis side to the global
+   file at cutover; agents still never run `wakey project approve`.
 
 Prompt for the DenseAnalysis agent to fill the `[verify]` items:
 
