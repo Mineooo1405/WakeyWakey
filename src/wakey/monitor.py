@@ -253,6 +253,7 @@ class MonitorState:
 
     FIELDS = (
         "empty_since", "armed_empty", "stall_armed", "silent_armed", "watcher_armed",
+        "watcher_restarted",
         "disk_armed", "results_armed", "eta_armed", "eta_started", "early_armed",
         "oom_armed", "restart_armed", "log_ts", "log_size", "unknown_gpus",
         "containers", "running", "drained_seen", "rule_wakes",
@@ -264,6 +265,7 @@ class MonitorState:
         self.stall_armed: dict[str, bool] = {}
         self.silent_armed: dict[str, bool] = {}
         self.watcher_armed = True
+        self.watcher_restarted = False
         self.disk_armed = True
         self.results_armed = True
         self.eta_armed: dict[str, bool] = {}
@@ -292,8 +294,8 @@ class MonitorState:
             value = raw[name]
             if name in ("empty_since",):
                 self.empty_since = float(value) if value is not None else None
-            elif name in ("armed_empty", "watcher_armed", "disk_armed", "results_armed",
-                          "drained_seen"):
+            elif name in ("armed_empty", "watcher_armed", "watcher_restarted", "disk_armed",
+                          "results_armed", "drained_seen"):
                 setattr(self, name, bool(value))
             elif name in ("stall_armed", "silent_armed", "oom_armed", "restart_armed"):
                 setattr(self, name, {str(k): bool(v) for k, v in (value or {}).items()})
@@ -728,39 +730,60 @@ class Monitor:
         pid_file = str(cfg.get("pid_file") or "")
         if not pid_file:
             return []
+        # Fresh read every tick: a kill-first restart replaces the pid file, so the
+        # pid seen on an earlier tick proves nothing about the watcher now.
         pid: int | None = None
         try:
             raw = Path(pid_file).read_text(encoding="utf-8").strip()
             pid = int(raw.split()[0]) if raw else None
         except (OSError, ValueError):
             pid = None
-        alive = pid is not None and pid_alive(pid)
-        heartbeat_age_min: float | None = None
+        pid_gone = pid is None or not pid_alive(pid)
+        pattern = str(cfg.get("process_pattern") or "")
+        if not pid_gone and pattern and not _pid_matches(self.runner, pid, pattern):
+            pid_gone = True
         heartbeat_file = str(cfg.get("heartbeat_file") or "")
+        heartbeat_age_min: float | None = None
         if heartbeat_file:
             try:
                 heartbeat_age_min = (now - os.path.getmtime(heartbeat_file)) / 60.0
             except OSError:
                 heartbeat_age_min = None
-        if (alive and heartbeat_age_min is not None
-                and heartbeat_age_min > float(cfg.get("max_age_min") or 10.0)):
-            alive = False
-        pattern = str(cfg.get("process_pattern") or "")
-        if alive and pattern and not _pid_matches(self.runner, pid, pattern):
-            alive = False
+        max_age_min = float(cfg.get("max_age_min") or 10.0)
+        # A death needs both halves: the pid gone AND a heartbeat older than
+        # max_age_min.  A fresh heartbeat means a new watcher already runs; the pid
+        # file is just stale until the next restart rewrites it.
+        heartbeat_fresh = (bool(heartbeat_file) and heartbeat_age_min is not None
+                           and heartbeat_age_min <= max_age_min)
+        heartbeat_old = (not heartbeat_file or heartbeat_age_min is None
+                         or heartbeat_age_min > max_age_min)
         marker = self._drained_marker(cfg)
-        if alive:
+        if not pid_gone:
             self.state.watcher_armed = True
+            self.state.watcher_restarted = False
             self.state.drained_seen = False
             return []
         if marker.get("consistent"):
             # D-232: the queue watcher exited after draining the queue.  That is a
             # normal end, not a failure: it feeds queue_empty once per transition.
             self.state.watcher_armed = True
+            self.state.watcher_restarted = False
             if not self.state.drained_seen:
                 self.state.drained_seen = True
                 self._feed_queue_empty(now)
             return []
+        if heartbeat_fresh and not heartbeat_old:
+            # Kill-first restart: the pid is gone from the file we just read while
+            # the heartbeat is still fresh.  Not a death; log it, wake nobody.
+            self.state.watcher_armed = True
+            self.state.drained_seen = False
+            if not self.state.watcher_restarted:
+                self.state.watcher_restarted = True
+                print(f"monitor: watcher restarted (pid {pid} gone from {pid_file}, "
+                      f"heartbeat {round(heartbeat_age_min, 1)} min fresh)", file=sys.stderr,
+                      flush=True)
+            return []
+        self.state.watcher_restarted = False
         self.state.drained_seen = False
         if not self.state.watcher_armed:
             return []

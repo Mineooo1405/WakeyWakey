@@ -149,8 +149,6 @@ def _monitor_headline(event: dict[str, Any]) -> str:
         if str(evidence.get("status") or "") == "removed":
             return f"[wakey] container_exited {container} (container removed)"
         exit_code = evidence.get("exit_code")
-        line = _last_error_line(event.get("log_tail") or []) or _one_line(evidence.get("note"))
-        head = f"[wakey] container_exited {container} exit={exit_code if exit_code is not None else '?'}"
         suffix = ""
         try:
             early_count = int(evidence.get("early_error_matches") or 0)
@@ -158,6 +156,11 @@ def _monitor_headline(event: dict[str, Any]) -> str:
             early_count = 0
         if early_count:
             suffix = f"; early_error matched {early_count} times"
+        if exit_code in (0, "0"):
+            # A clean exit has no error line: do not quote a trailing warning at it.
+            return f"[wakey] container_exited {container} exit=0 (completed){suffix}"
+        line = _last_error_line(event.get("log_tail") or []) or _one_line(evidence.get("note"))
+        head = f"[wakey] container_exited {container} exit={exit_code if exit_code is not None else '?'}"
         return f"{head}: {line}{suffix}" if line else f"{head}{suffix}"
     if rule == "queue_empty":
         regex = event.get("name_regex") or "matching"

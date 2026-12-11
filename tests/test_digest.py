@@ -131,6 +131,17 @@ def test_monitor_digest_container_exited_shows_exit_and_last_error() -> None:
     assert first == "[wakey] container_exited da_x exit=1: RuntimeError: boom"
 
 
+def test_monitor_digest_container_exited_clean_has_no_error_line() -> None:
+    event = _monitor_event(
+        rule="container_exited", label="container_exited", containers=["da_z"],
+        evidence={"container": "da_z", "exit_code": 0, "status": "exited",
+                  "early_error_matches": 2},
+        log_tail=["step 1", "warnings.warn("])
+    first = render_monitor_event(event).splitlines()[0]
+    assert first == ("[wakey] container_exited da_z exit=0 (completed)"
+                     "; early_error matched 2 times")
+
+
 def test_monitor_digest_container_removed_has_no_exit_code() -> None:
     event = _monitor_event(
         rule="container_exited", label="container_exited", containers=["da_y"],

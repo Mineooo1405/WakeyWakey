@@ -468,7 +468,7 @@ def test_doctor_remotes_reports_orphans_and_stale_pyz(fake, monkeypatch, tmp_pat
             return cp(0)
         if script.startswith("sha256sum"):
             return cp(0, f"{server_sha}  {fake.dir}/wakey.pyz\n")
-        if "grep -c" in script:
+        if "events.jsonl" in script:
             return cp(0, "2\n")
         return cp(0)
     monkeypatch.setattr(remote, "ssh_shell", shell)
@@ -485,10 +485,26 @@ def test_doctor_remotes_reports_orphans_and_stale_pyz(fake, monkeypatch, tmp_pat
     def shell_ok(spec, script, *, data=None, timeout=120.0):
         if script.startswith("sha256sum"):
             return cp(0, f"{local_sha}  {fake.dir}/wakey.pyz\n")
-        if "grep -c" in script:
+        if "events.jsonl" in script:
             return cp(0, "0\n")
         return cp(0)
     monkeypatch.setattr(remote, "ssh_shell", shell_ok)
     lines = []
     assert remote_install.doctor_remotes(log=lines.append) == []
     assert "WARN" not in "\n".join(lines)
+
+
+def test_orphan_probe_counts_only_events_with_neither_session_nor_target(tmp_path):
+    """A monitor event carries target, so it must not be counted as an orphan."""
+    events = tmp_path / "events.jsonl"
+    events.write_text("\n".join([
+        json.dumps({"seq": 1, "session": "session-a", "type": "finished"}),
+        json.dumps({"seq": 2, "session": "", "type": "monitor",
+                    "target": "workspace:D:\\workspace\\CD-QueryPredict"}),
+        json.dumps({"seq": 3, "session": "", "type": "smoke"}),
+        "not json at all",
+        json.dumps({"seq": 4, "target": "da_orchestrator"}),
+    ]) + "\n", encoding="utf-8")
+    proc = subprocess.run([sys.executable, "-c", remote_install._ORPHAN_CODE, str(events)],
+                          capture_output=True, text=True, check=True)
+    assert proc.stdout.strip() == "1"

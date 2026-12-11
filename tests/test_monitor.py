@@ -581,15 +581,15 @@ def _write_at(path, epoch: float, text: str = "1") -> None:
 
 
 def _drained_rules(tmp_path, *, drained: bool = True, marker_age_s: float = 5.0,
-                   queue_tail: str = "QUEUE_EMPTY") -> dict:
+                   heartbeat_age_s: float = 5.0, queue_tail: str = "QUEUE_EMPTY",
+                   now: float = BASE) -> dict:
     pid_file = tmp_path / "watcher.pid"
     pid_file.write_text("489331", encoding="utf-8")
-    now_real = time.time()
     heartbeat = tmp_path / "watcher_heartbeat"
-    _write_at(heartbeat, now_real - 5.0)
+    _write_at(heartbeat, now - heartbeat_age_s)
     drained_file = tmp_path / "watcher.drained"
     if drained:
-        _write_at(drained_file, now_real - marker_age_s)
+        _write_at(drained_file, now - marker_age_s)
     queue_log = tmp_path / "queue.log"
     lines = ["2026-12-10T04:40:00Z starting job 12",
              "2026-12-10T04:44:00Z job 12 done",
@@ -625,6 +625,7 @@ def test_watcher_dead_without_drained_marker(tmp_path, monkeypatch) -> None:
     emitted: list = []
     mon = make_monitor(FakeDocker(), clock, emitted,
                        rules=_drained_rules(tmp_path, drained=False,
+                                            heartbeat_age_s=2400.0,
                                             queue_tail="starting job 13"))
     monkeypatch.setattr(monitor, "pid_alive", lambda *_a: False)
     clock.now = BASE
@@ -641,7 +642,8 @@ def test_watcher_dead_inconsistent_marker_shows_marker_and_log(tmp_path, monkeyp
     clock = Clock()
     emitted: list = []
     mon = make_monitor(FakeDocker(), clock, emitted,
-                       rules=_drained_rules(tmp_path, marker_age_s=3600.0,
+                       rules=_drained_rules(tmp_path, marker_age_s=7200.0,
+                                            heartbeat_age_s=2400.0,
                                             queue_tail="starting job 13"))
     monkeypatch.setattr(monitor, "pid_alive", lambda *_a: False)
     clock.now = BASE
@@ -664,6 +666,33 @@ def test_drained_by_queue_log_alone(tmp_path, monkeypatch) -> None:
     clock.now = BASE
     mon.tick()
     assert emitted == [], "QUEUE_EMPTY in the queue log feeds queue_empty instead"
+
+
+def test_watcher_pid_gone_with_a_fresh_heartbeat_is_a_restart(
+        tmp_path, monkeypatch, capsys) -> None:
+    """A kill-first restart leaves the old pid in the file while the new watcher
+    already beats: that is a restart, not a death (seq 36/42 on the lab)."""
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(FakeDocker(), clock, emitted,
+                       rules=_drained_rules(tmp_path, drained=False,
+                                            heartbeat_age_s=5.0,
+                                            queue_tail="free: [0, 1, 2, 3]"))
+    monkeypatch.setattr(monitor, "pid_alive", lambda *_a: False)
+    clock.now = BASE
+    assert mon.tick() == []
+    assert emitted == [], "pid gone but the heartbeat is 5 min fresh: no wake"
+    err = capsys.readouterr().err
+    assert "watcher restarted" in err and "fresh" in err
+    clock.now = BASE + 60.0
+    assert mon.tick() == []
+    assert capsys.readouterr().err == "", "the restart is logged once per episode"
+    # Same stale pid, but now the heartbeat has gone quiet: that is a death.
+    os.utime(tmp_path / "watcher_heartbeat", (BASE - 2400.0, BASE - 2400.0))
+    clock.now = BASE + 120.0
+    events = mon.tick()
+    assert [event["rule"] for event in events] == ["watcher_dead"]
+    assert events[0]["evidence"]["heartbeat_age_min"] == pytest.approx(42.0, abs=0.2)
 
 
 def test_sigterm_handler_raises_monitor_stopped() -> None:

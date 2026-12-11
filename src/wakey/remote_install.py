@@ -34,6 +34,22 @@ from wakey import guard, remote, state
 
 TOTAL_STEPS = 6
 
+# An orphan is an event with neither a dsh session nor a delivery target: nothing
+# can receive it.  Monitor events carry target=..., so they are not orphans.
+_ORPHAN_CODE = "\n".join([
+    "import json, sys",
+    "n = 0",
+    'for line in open(sys.argv[1], encoding="utf-8"):',
+    "    try:",
+    "        event = json.loads(line)",
+    "    except ValueError:",
+    "        continue",
+    '    if not event.get("session") and not event.get("target"):',
+    "        n += 1",
+    "print(n)",
+])
+_ORPHAN_PROBE = "python3 -c '" + _ORPHAN_CODE + "' "
+
 
 def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S")
@@ -227,8 +243,7 @@ def doctor_remotes(log=print) -> list[str]:
                 try:
                     grep_proc = remote.ssh_shell(
                         spec,
-                        "grep -c '\"session\": \"\"' "
-                        f"{shlex.quote(home + '/events.jsonl')} 2>/dev/null || true")
+                        _ORPHAN_PROBE + shlex.quote(home + "/events.jsonl"))
                     text = (grep_proc.stdout or "").strip()
                     orphans = int(text) if text.isdigit() else 0
                 except Exception:  # noqa: BLE001
