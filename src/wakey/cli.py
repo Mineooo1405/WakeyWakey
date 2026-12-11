@@ -1275,7 +1275,8 @@ def cmd_remote(argv: list[str]) -> int:
 
         parser = argparse.ArgumentParser(prog="wakey remote daemon")
         parser.add_argument("remote")
-        parser.add_argument("--project", required=True)
+        parser.add_argument("--project", default="",
+                            help="project name; --status uses the only configured project")
         parser.add_argument("--shadow", action="store_true",
                             help="phase 3a: decisions only (required)")
         parser.add_argument("--poll", type=float, default=None)
@@ -1286,6 +1287,9 @@ def cmd_remote(argv: list[str]) -> int:
                             help="stop one daemon through its job-scoped STOP file")
         parser.add_argument("--dry-run", action="store_true")
         args = parser.parse_args(rest)
+        if not args.project and not args.status:
+            print("wakey: --project is required to start or dry-run a daemon", file=sys.stderr)
+            return 2
         if args.status:
             try:
                 print(remote_mod.daemon_status_remote(args.remote))
@@ -1428,7 +1432,7 @@ HELP = """usage: wakey <command> [options]
   daemon run --project P --shadow --once                  one tick, print the decisions
   daemon status [--project P]                             daemon heartbeats and age
   remote daemon <HOST> --project P --shadow [--dry-run]    start a shadow daemon on the server
-  remote daemon <HOST> --status                            daemon heartbeats on the server
+  remote daemon <HOST> --status                            daemon heartbeats on the server (no --project)
   project init [--project N] [--remote HOST] [--images T] per-project wakey.project.json
   project show|validate [FILE]                             print / check a project file
   submit --cmd-file F [--chain C] [--after JOB_ID]        queue a job on the server

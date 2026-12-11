@@ -1242,6 +1242,29 @@ def find_running_monitor(target: str, name_regex: str) -> dict[str, Any] | None:
     return None
 
 
+def running_engine(project_name: str, kind: str) -> dict[str, Any] | None:
+    """A live rules engine (``monitor`` or ``daemon``) for one project."""
+    if not project_name:
+        return None
+    try:
+        directories = sorted(state.jobs_dir().iterdir())
+    except OSError:
+        return None
+    for directory in directories:
+        if not (directory / "meta.json").is_file():
+            continue
+        meta = state.load_meta(directory) or {}
+        if str(meta.get("kind") or "") != kind:
+            continue
+        if str(meta.get("project") or "") != project_name:
+            continue
+        if str(meta.get("status") or "") != "running":
+            continue
+        if pid_alive(meta.get("pid"), meta.get("pid_start")):
+            return meta
+    return None
+
+
 def run(monitor_ref: str, *, name_regex: str = "", exclude: list[str] | None = None,
         empty_min: float = 10.0, stall_min: float = 30.0, poll: float = 60.0,
         target: str = "", project: str = "", rules_path: str = "") -> int:
@@ -1256,6 +1279,13 @@ def run(monitor_ref: str, *, name_regex: str = "", exclude: list[str] | None = N
         config = {"name_regex": name_regex, "exclude": list(exclude or []),
                   "empty_min": float(empty_min), "stall_min": float(stall_min),
                   "poll": float(poll), "target": target, "project": project}
+    project_name = str(config.get("project") or project or "")
+    engine = running_engine(project_name, "daemon")
+    if engine is not None:
+        print(f"monitor: project {project_name!r} already has a daemon running as "
+              f"{engine.get('id')}; one rules engine per project (stop the daemon first)",
+              file=sys.stderr)
+        return 3
     existing = find_running_monitor(config.get("target", ""), config.get("name_regex", ""))
     if existing is not None and existing.get("id") != monitor_ref:
         print(f"monitor: a monitor for target={config.get('target')} "

@@ -694,6 +694,10 @@ Implemented (phase 3a — shadow daemon only):
 - `wakey daemon run --project P --shadow` replaces the project monitor: one process
   per project, same rules, same event stream, plus dispatch decisions. `--shadow` is
   the only accepted mode; without it the CLI exits 3.
+- **One rules engine per project.** A daemon refuses to start while a monitor of the
+  same project is alive (pid + start check) and a monitor refuses while the daemon
+  runs; both exit 3 with the running id. The order is stop → `status=stopped` → start,
+  so the event stream never has two rules engines or a coverage gap.
 - **Rules come from the project file only.** `project.monitor_rules()` builds the
   monitor/daemon rule config from `container` (match pattern), `monitor` (poll,
   exclusions, per-rule cap), `migration` (status table, job-log glob, watcher pid /
@@ -713,12 +717,19 @@ Implemented (phase 3a — shadow daemon only):
   `pending` (`deps`), `blocked` (`preflight`), no approved plan (`plan`),
   `max_concurrent`, GPU not free on `free_polls` consecutive polls (`gpu_busy`), else
   `launch`. A multi-card job books its whole set, and two ready rows in one tick
-  cannot claim the same card. Every decision goes to `queue.log` as
-  `would_launch job=… gpus=… reason=…` or `would_wait job=… reason=…`.
-- Shadow input (read-only): `migration.plan_file` and `migration.status_file`; their
-  pending names become rows with `shadow: true` that are counted and reported but
-  never dispatchable. Running containers that match the prefix are adopted as
-  `running` rows (adopted rows are not dispatch candidates).
+  cannot claim the same card. A decision is written to `queue.log` only when it
+  changes for that job (`would_launch job=… gpus=… reason=…` /
+  `would_wait job=… reason=…`), plus one `summary` line per hour (`rows`,
+  `shadow_rows`, `active`, `free`, `changed`); an unchanged tick writes nothing.
+- Shadow input (read-only): only the jobs the watcher still has pending in
+  `migration.plan_file`, as rows with `shadow: true` that are counted and reported
+  but never dispatchable. A `queue_status.tsv` row outside the current plan is not
+  mirrored (the first version mirrored all 133 historical non-terminal rows and
+  produced ~190k log lines a day). A mirrored job that leaves the plan moves to
+  `queue/archive/<yyyy-mm>/rows/` (`shadow-prune`), never deleted. Running containers
+  that match the prefix are adopted as `running` rows (not dispatch candidates).
+- `queue.log` is append-only and rotates at 20 MB into
+  `queue/archive/<yyyy-mm>/queue-<stamp>.log`; nothing is truncated.
 - `_launch` raises instead of running: phase 3b is a deliberate code change, not a
   flag. Nothing is launched, stopped or signalled; nothing is written outside the
   wakey dir.
@@ -727,10 +738,12 @@ Implemented (phase 3a — shadow daemon only):
   keepalive carries those rows; the laptop plugin wakes `daemon_dead` once per daemon
   incarnation when `age_s > 3 × poll_s`, re-arms when it ticks again.
 - `wakey daemon status [--project P]`, `wakey remote daemon HOST --project P
-  --shadow [--dry-run]`, `wakey remote daemon HOST --status`, and
-  `wakey remote daemon HOST --stop ID` (job-scoped `STOP` file, no signal).
-- Tests: `tests/test_daemon.py` (23), `tests/test_project.py` monitor-rules
-  derivation, node keepalive/`daemon_dead` tests; full suite green on 3.12 and 3.10.
+  --shadow [--dry-run]`, `wakey remote daemon HOST --status` (no `--project`: the only
+  configured project, error when several), and `wakey remote daemon HOST --stop ID`
+  (job-scoped `STOP` file, no signal).
+- Tests: `tests/test_daemon.py` (33), `tests/test_project.py` monitor-rules
+  derivation, `tests/test_queue.py` rotation, node keepalive/`daemon_dead` tests; full
+  suite green on 3.12 and 3.10.
 
 Not implemented (phase 3b): launching, timeouts, reaping, `gpu_contended`, digest for
 queue rows, `import`/cutover, the watcher-ownership refusal (`crontab -l` check).

@@ -24,6 +24,7 @@ STATUSES = ("pending", "ready", "blocked", "launching", "running",
             "done", "failed", "timed_out", "cancelled", "skipped")
 ACTIVE = ("pending", "ready", "blocked", "launching", "running")
 TERMINAL = ("done", "failed", "timed_out", "cancelled", "skipped")
+LOG_MAX_BYTES = 20 * 1024 * 1024
 
 Shell = Callable[[str], "tuple[int, str, str]"]
 Args = Callable[[list[str]], "tuple[int, str, str]"]
@@ -103,10 +104,34 @@ def new_job_id(project_name: str, *, now: float | None = None,
     return f"{project_name}-{stamp}-{(token or secrets.token_hex(2))[:4]}"
 
 
+def _rotate_log(project_name: str, path: Path) -> "Path | None":
+    """Move an oversized queue.log into archive/ (never truncate)."""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return None
+    if size <= LOG_MAX_BYTES:
+        return None
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    target_dir = archive_dir(project_name, time.strftime("%Y-%m", time.gmtime()))
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(target_dir, 0o700)
+    except OSError:
+        return None
+    target = target_dir / f"queue-{stamp}.log"
+    try:
+        os.replace(path, target)
+    except OSError:
+        return None
+    return target
+
+
 def append_log(project_name: str, action: str, **fields: Any) -> None:
-    """One JSON line per transition; append-only, 600."""
+    """One JSON line per transition; append-only, 600, rotated at 20 MB."""
     path = queue_log_path(project_name)
     path.parent.mkdir(parents=True, exist_ok=True)
+    _rotate_log(project_name, path)
     row = {"at": iso(), "action": action, **{k: v for k, v in fields.items() if v is not None}}
     line = json.dumps(row, sort_keys=True) + "\n"
     with open(path, "a", encoding="utf-8") as handle:
@@ -189,6 +214,34 @@ def list_rows(project_name: str) -> list[dict[str, Any]]:
             rows.append(row)
     rows.sort(key=lambda item: (str(item.get("submitted_at") or ""), str(item["job_id"])))
     return rows
+
+
+def archive_row(project_name: str, job_id: str) -> Path:
+    """Move one finished row into archive/<yyyy-mm>/rows/ (never deleted)."""
+    path = row_path(project_name, job_id)
+    target_dir = archive_dir(project_name, iso()[:7]) / "rows"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(target_dir, 0o700)
+    except OSError:
+        pass
+    target = target_dir / path.name
+    os.replace(path, target)
+    return target
+
+
+def default_project() -> str:
+    """The only configured project, for commands that may omit --project."""
+    try:
+        names = sorted(path.stem for path in projects_dir().glob("*.json"))
+    except OSError:
+        names = []
+    if len(names) == 1:
+        return names[0]
+    if not names:
+        raise QueueError(f"no project configs in {projects_dir()}; run wakey project init",
+                         2)
+    raise QueueError(f"several projects ({', '.join(names)}); pass --project", 2)
 
 
 def _transition(row: dict[str, Any], status: str, reason: str = "") -> dict[str, Any]:

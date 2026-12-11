@@ -72,13 +72,18 @@ The daemon replaces the per-project monitor: one process per project, the same r
 event stream, plus dispatch decisions. **Its rules come from the project file alone** —
 `container` (match pattern), `monitor` (poll, exclusions, cap), `migration` (status table, job-log
 glob, watcher pid/heartbeat/drained/queue-log paths) and `rules` (rule parameters); `--rules` is
-refused, so a hand-kept rules file cannot drift from the config that launches jobs. Its first tick
+refused, so a hand-kept rules file cannot drift from the config that launches jobs. Only one rules
+engine per project: a daemon refuses to start while a monitor of the project is alive, and a monitor
+refuses while the daemon runs. Its first tick
 reconciles: jobs whose status row ended after the previous monitor/daemon heartbeat are reported
 once as `container_exited`, and a restart never repeats one. In shadow mode it writes only decisions to
 `<wakey dir>/queue/<project>/queue.log` (`would_launch job=… gpus=… reason=…`,
-`would_wait job=… reason=gpu_busy|preflight|plan|deps|max_concurrent|shadow`); the launch path is
-absent from the code, not hidden behind a flag. It reads the watcher's plan file and
-`queue_status.tsv` read-only and mirrors those names as `shadow` rows, adopts running `da_*`
+`would_wait job=… reason=gpu_busy|preflight|plan|deps|max_concurrent|shadow`), and only when a job's
+decision changes, plus one hourly `summary` line; the file rotates at 20 MB into `archive/`. The
+launch path is
+absent from the code, not hidden behind a flag. It reads the watcher's plan file read-only and
+mirrors only the jobs still pending there as `shadow` rows (a job that leaves the plan is archived),
+adopts running `da_*`
 containers as `running`, and writes a heartbeat each tick. Every stream keepalive carries that
 heartbeat; the plugin wakes `daemon_dead` once per daemon incarnation after three missed polls.
 

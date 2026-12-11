@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 
 import pytest
 
-from wakey import daemon, monitor, preflight, project, queue, state, stream
+from wakey import cli, daemon, monitor, preflight, project, queue, state, stream
+from wakey import remote as remote_mod
 
 DENSE = {
     "version": 2,
@@ -286,10 +288,11 @@ def test_a_row_with_the_same_name_is_marked_running_instead_of_duplicated():
     assert rows[0]["status"] == "running" and rows[0]["container"] == "da_train_x"
 
 
-def test_the_watcher_plan_and_status_table_are_mirrored_as_shadow_rows():
-    texts = {"/runlogs/watcher.plan": "smoke\nQUEUE_EMPTY\n",
+def test_only_the_current_watcher_plan_is_mirrored_as_shadow_rows():
+    texts = {"/runlogs/watcher.plan": "smoke\nencode\nQUEUE_EMPTY\n",
              "/runlogs/queue_status.tsv": (
-                 "job\tstatus\nsmoke\tdone\nencode\tpending\n")}
+                 "job\tstatus\nsmoke\tdone\nencode\tpending\n"
+                 "old_a\tdone\nold_b\tpending\n")}
     inst = make(config(), texts=texts)
     decisions = inst.tick()
     assert decisions == []
@@ -300,6 +303,106 @@ def test_the_watcher_plan_and_status_table_are_mirrored_as_shadow_rows():
     assert log_actions().count("shadow-add") == 2
     # mirrored rows are reported, never dispatched
     assert {item["reason"] for item in inst.tick()} == {"shadow"}
+
+
+def test_a_status_row_outside_the_plan_is_not_mirrored():
+    texts = {"/runlogs/watcher.plan": "smoke\n",
+             "/runlogs/queue_status.tsv": "job\tstatus\nsmoke\tpending\nencode\tpending\n"}
+    make(config(), texts=texts).tick()
+    assert [item["name"] for item in queue.all_rows("dense")] == ["smoke"]
+
+
+def test_a_shadow_row_leaving_the_plan_is_archived_not_deleted():
+    texts = {"/runlogs/watcher.plan": "smoke\nencode\n"}
+    inst = make(config(), texts=texts)
+    inst.tick()
+    assert len(queue.all_rows("dense")) == 2
+    inst.read_text = lambda path: "smoke\n"
+    inst.tick()
+    rows = [item["name"] for item in queue.all_rows("dense")]
+    assert rows == ["smoke"]
+    pruned = [row for row in log_rows() if row["action"] == "shadow-prune"]
+    assert [row["job"] for row in pruned] == ["dense-shadow-encode"]
+    archived = list((queue.queue_root("dense") / "archive").rglob("dense-shadow-encode.json"))
+    assert len(archived) == 1 and archived[0].is_file()
+
+
+def test_decisions_are_logged_only_when_they_change():
+    inst = make(config())
+    row(status="ready", gpus=[0])
+    inst.tick()
+    assert log_actions().count("would_wait") == 1
+    assert log_actions().count("summary") == 1
+    inst.tick()
+    assert log_actions().count("would_wait") == 1  # unchanged: no new line
+    assert log_actions().count("summary") == 1     # hourly summary only
+    row(status="blocked", gpus=[0])
+    inst.tick()
+    waits = [item for item in log_rows() if item["action"] == "would_wait"]
+    assert [item["reason"] for item in waits] == ["plan", "preflight"]
+
+
+def test_the_hourly_summary_repeats_after_an_hour():
+    now = [1_700_000_000.0]
+    inst = make(config(), clock=lambda: now[0])
+    row(status="ready")
+    inst.tick()
+    now[0] += 1800
+    inst.tick()
+    assert log_actions().count("summary") == 1
+    now[0] += 1801
+    inst.tick()
+    assert log_actions().count("summary") == 2
+
+
+def test_the_daemon_refuses_to_start_while_a_monitor_of_the_project_runs():
+    directory = state.job_dir("m-live")
+    directory.mkdir(parents=True, exist_ok=True)
+    state.save_meta(directory, {"id": "m-live", "kind": "monitor", "project": "dense",
+                                "status": "running", "pid": os.getpid()})
+    inst = make(config())
+    with pytest.raises(daemon.DaemonError, match="one rules engine per project"):
+        inst.run()
+    assert not (inst.directory / "meta.json").exists()
+
+
+def test_a_monitor_refuses_to_start_while_the_daemon_runs():
+    directory = state.job_dir("d-live")
+    directory.mkdir(parents=True, exist_ok=True)
+    state.save_meta(directory, {"id": "d-live", "kind": "daemon", "project": "dense",
+                                "status": "running", "pid": os.getpid()})
+    code = monitor.run("m-ref", project="dense", name_regex="^da_", target="workspace:X")
+    assert code == 3
+
+
+def test_the_queue_log_rotates_instead_of_growing_past_twenty_megabytes():
+    path = queue.queue_log_path("dense")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x" * (queue.LOG_MAX_BYTES + 1))
+    queue.append_log("dense", "summary", detail="after rotation")
+    rotated = list((queue.queue_root("dense") / "archive").rglob("queue-*.log"))
+    assert len(rotated) == 1
+    assert rotated[0].stat().st_size > queue.LOG_MAX_BYTES
+    assert len(path.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_status_and_default_project_resolve_without_a_project_flag():
+    queue.config_path("dense").parent.mkdir(parents=True, exist_ok=True)
+    queue.config_path("dense").write_text("{}", encoding="utf-8")
+    assert queue.default_project() == "dense"
+    assert "daemon" in daemon.status("")
+    queue.config_path("other").write_text("{}", encoding="utf-8")
+    with pytest.raises(queue.QueueError, match="several projects"):
+        queue.default_project()
+
+
+def test_remote_daemon_status_needs_no_project_flag(monkeypatch):
+    def fake_status(remote: str) -> str:
+        return f"daemon dense mode=shadow (remote {remote})"
+
+    monkeypatch.setattr(remote_mod, "daemon_status_remote", fake_status)
+    assert cli.main(["remote", "daemon", "lab", "--status"]) == 0
+    assert cli.main(["remote", "daemon", "lab", "--dry-run"]) == 2
 
 
 def test_mirroring_is_idempotent_across_ticks():

@@ -37,6 +37,7 @@ from wakey.util import pid_alive, proc_start, read_json, write_json
 SHADOW_REASON = "shadow mode: decisions only"
 TERMINAL = ("done", "failed", "timed_out", "cancelled", "skipped")
 ACTIVE = ("launching", "running")
+SUMMARY_SECONDS = 3600.0
 
 
 class DaemonError(RuntimeError):
@@ -73,13 +74,15 @@ def _shell(script: str) -> "tuple[int, str, str]":
 class DaemonState:
     """Small, persisted tick memory: card polls, reserved sets, warned keys."""
 
-    FIELDS = ("polls", "cards", "ticks", "skipped")
+    FIELDS = ("polls", "cards", "ticks", "skipped", "decisions", "last_summary_at")
 
     def __init__(self) -> None:
         self.polls: dict[str, int] = {}
         self.cards: list[dict[str, Any]] = []
         self.ticks = 0
         self.skipped: dict[str, str] = {}
+        self.decisions: dict[str, str] = {}
+        self.last_summary_at = 0.0
 
     def load(self, data: dict[str, Any]) -> None:
         if not isinstance(data, dict):
@@ -89,10 +92,16 @@ class DaemonState:
         self.cards = list(data.get("cards") or [])
         self.ticks = int(data.get("ticks") or 0)
         self.skipped = {str(k): str(v) for k, v in (data.get("skipped") or {}).items()}
+        self.decisions = {str(k): str(v) for k, v in (data.get("decisions") or {}).items()}
+        try:
+            self.last_summary_at = float(data.get("last_summary_at") or 0.0)
+        except (TypeError, ValueError):
+            self.last_summary_at = 0.0
 
     def as_dict(self) -> dict[str, Any]:
         return {"polls": self.polls, "cards": self.cards, "ticks": self.ticks,
-                "skipped": self.skipped}
+                "skipped": self.skipped, "decisions": self.decisions,
+                "last_summary_at": self.last_summary_at}
 
 
 # ---------------------------------------------------------------------------
@@ -206,12 +215,7 @@ class Daemon:
         self._update_polls(cards)
         rows = queue.all_rows(self.project)
         decisions = self._decide(rows, cards)
-        for decision in decisions:
-            queue.append_log(self.project,
-                             "would_launch" if decision["action"] == "launch" else "would_wait",
-                             job=decision["job"], gpus=decision["gpus"],
-                             reason=decision["reason"], shadow=self.shadow,
-                             daemon=self.job_id)
+        self._log_decisions(now, decisions, rows, cards)
         # 5. shadow input: mirror the watcher's pending work (never dispatchable)
         self._mirror(now)
         # 6. persist + heartbeat
@@ -316,6 +320,36 @@ class Daemon:
             if status_by_id.get(str(dep)) not in ("done",):
                 return True
         return False
+
+    def _log_decisions(self, now: float, decisions: list[dict[str, Any]],
+                       rows: list[dict[str, Any]], cards: list[dict[str, Any]]) -> None:
+        """Log a decision only when it changes for that job, plus one summary per hour."""
+        seen: set[str] = set()
+        changed = 0
+        for decision in decisions:
+            job = str(decision["job"])
+            seen.add(job)
+            key = "%s|%s|%s" % (decision["action"], decision["reason"],
+                                ",".join(str(item) for item in decision["gpus"]))
+            if self.state.decisions.get(job) == key:
+                continue
+            self.state.decisions[job] = key
+            changed += 1
+            queue.append_log(self.project,
+                             "would_launch" if decision["action"] == "launch" else "would_wait",
+                             job=job, gpus=decision["gpus"], reason=decision["reason"],
+                             shadow=self.shadow, daemon=self.job_id)
+        for job in list(self.state.decisions):
+            if job not in seen:
+                del self.state.decisions[job]
+        if now - float(self.state.last_summary_at or 0.0) < SUMMARY_SECONDS:
+            return
+        self.state.last_summary_at = now
+        shadow_rows = sum(1 for row in rows if row.get("shadow"))
+        queue.append_log(self.project, "summary", daemon=self.job_id, shadow=self.shadow,
+                         detail=f"rows={len(rows)} shadow_rows={shadow_rows} "
+                                f"active={self._active(rows)} "
+                                f"free={sorted(self._free_cards(cards))} changed={changed}")
 
     # -- adopt -------------------------------------------------------------
 
@@ -448,32 +482,43 @@ class Daemon:
     # -- shadow ------------------------------------------------------------
 
     def _mirror(self, now: float) -> None:
-        """Mirror the watcher's pending work as shadow rows (never dispatchable)."""
+        """Mirror only the jobs the watcher still has pending in its current plan."""
         migration = self.config.get("migration") or {}
+        plan_file = str(migration.get("plan_file") or "")
+        text = self.read_text(plan_file) if plan_file else None
+        plan: list[str] = []
+        seen: set[str] = set()
+        for line in (text or "").splitlines():
+            for token in line.split():
+                if (token and not token.startswith("#")
+                        and token not in ("QUEUE_EMPTY", "plan", "default")
+                        and token not in seen):
+                    seen.add(token)
+                    plan.append(token)
+                break
         existing = {str(row.get("name")): row for row in queue.all_rows(self.project)
                     if row.get("shadow")}
-        wanted: list[tuple[str, str]] = []
-        plan_file = str(migration.get("plan_file") or "")
-        if plan_file:
-            for line in (self.read_text(plan_file) or "").splitlines():
-                for token in line.split():
-                    if token and not token.startswith("#") and token not in (
-                            "QUEUE_EMPTY", "plan", "default"):
-                        wanted.append((token, f"shadow: watcher plan {plan_file}"))
-                        break
-        status_file = str(migration.get("status_file") or "")
-        if status_file:
-            for row in monitor.parse_status_rows(self.read_text(status_file) or ""):
-                name = row.get("job") or row.get("name") or ""
-                if not name:
+        # rows for jobs the watcher no longer has pending leave the table (archived)
+        if text is not None:
+            for name in sorted(existing):
+                row = existing[name]
+                if name in seen:
                     continue
-                if (row.get("status") or "").lower() in ("done", "failed", "running"):
+                if str(row.get("status") or "") not in ("pending", "ready"):
                     continue
-                wanted.append((name, f"shadow: watcher {status_file}"))
-        for name, reason in wanted:
+                try:
+                    queue.archive_row(self.project, str(row.get("job_id")))
+                except OSError:  # pragma: no cover - defensive
+                    continue
+                queue.append_log(self.project, "shadow-prune",
+                                 job=str(row.get("job_id")),
+                                 reason="not in the current watcher plan")
+                existing.pop(name, None)
+        for name in plan:
             if name in existing:
                 continue
             job_id = f"{self.project}-shadow-{name}"
+            reason = f"shadow: watcher plan {plan_file}"
             try:
                 queue.write_row({
                     "job_id": job_id, "project": self.project, "name": name,
@@ -496,6 +541,11 @@ class Daemon:
                           f"refusing to start {job}")
 
     def run(self) -> int:
+        engine = monitor.running_engine(self.project, "monitor")
+        if engine is not None:
+            raise DaemonError(f"project {self.project!r} already has a monitor running as "
+                              f"{engine.get('id')}; one rules engine per project "
+                              f"(stop the monitor first)")
         previous: Any = None
         if threading.current_thread() is threading.main_thread():
             try:
@@ -607,6 +657,11 @@ def run(project_name: str, *, shadow: bool = True, poll: float | None = None,
 
 def status(project_name: str = "") -> str:
     """One line per daemon heartbeat; stale ages are called out."""
+    if not project_name:
+        try:
+            project_name = queue.default_project()
+        except queue.QueueError:
+            project_name = ""
     rows = state.read_daemons()
     if project_name:
         rows = [row for row in rows if row["project"] == project_name]
