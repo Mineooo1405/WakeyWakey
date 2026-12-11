@@ -46,6 +46,7 @@ derives one from job output.
 """
 from __future__ import annotations
 
+import fnmatch
 import json
 import re
 from pathlib import Path
@@ -59,6 +60,10 @@ ESCALATE_TEXT = ("[wakey] escalate: the playbook for this job is used up.\n"
 MODES = ("report", "fix_and_rerun")
 PLACEHOLDERS = ("container", "job", "log", "rule", "label", "attempt", "max_attempts")
 DEFAULT_MAX_ATTEMPTS = 2
+# Smoke runs as da_smoke_<job>, which the project monitor also matches: without
+# this they would get their own attempt budget and a second automatic fix.
+DEFAULT_EXCLUDE_JOBS = ("smoke_*",)
+DEFAULT_MAX_TOTAL_ATTEMPTS = 2
 REPEAT_RE = re.compile(r"same failure as the previous \d+ runs?", re.I)
 
 
@@ -113,7 +118,17 @@ def normalize_playbooks(config: dict[str, Any]) -> dict[str, Any]:
                                 f"{', '.join(unknown)}; allowed: {', '.join(PLACEHOLDERS)}")
         entry["prompt"] = prompt
         out[str(name)] = entry
-    return {"version": 1, "project": str(config.get("project") or ""), "playbooks": out}
+    exclude_jobs = config.get("exclude_jobs", list(DEFAULT_EXCLUDE_JOBS))
+    if not isinstance(exclude_jobs, list) or not all(
+            isinstance(item, str) and item for item in exclude_jobs):
+        raise PlaybookError("exclude_jobs must be a list of non-empty glob strings")
+    max_total = _as_int(config.get("max_total_attempts_per_job", DEFAULT_MAX_TOTAL_ATTEMPTS),
+                        "max_total_attempts_per_job")
+    if not 1 <= max_total <= 20:
+        raise PlaybookError("max_total_attempts_per_job must be 1..20")
+    return {"version": 1, "project": str(config.get("project") or ""), "playbooks": out,
+            "exclude_jobs": [str(item) for item in exclude_jobs],
+            "max_total_attempts_per_job": max_total}
 
 
 def load_file(path: str | Path) -> dict[str, Any]:
@@ -156,6 +171,17 @@ def allows(entry: dict[str, Any], label: str, rule: str) -> bool:
 
 def attempt_key(project: str, job: str, label: str) -> str:
     return f"{project or '_default'}|{job or 'job'}|{label or 'event'}"
+
+
+def job_excluded(event: dict[str, Any], exclude_jobs: list[str] | tuple[str, ...] | None) -> bool:
+    """True when the project job matches an exclude glob (default ``smoke_*``).
+
+    Checked on ``job_name`` (the project job), never on the monitor id: a smoke
+    run is ``da_smoke_<job>`` -> ``smoke_<job>``.
+    """
+    patterns = list(DEFAULT_EXCLUDE_JOBS if exclude_jobs is None else exclude_jobs)
+    job = event_values(event, 0, 0).get("job") or ""
+    return any(fnmatch.fnmatchcase(job.lower(), str(pattern).lower()) for pattern in patterns)
 
 
 def event_values(event: dict[str, Any], attempt: int, max_attempts: int) -> dict[str, str]:
@@ -210,14 +236,26 @@ def render_message(blocks: list[dict[str, Any]]) -> str:
     return "\n\n".join(block["text"] for block in blocks)
 
 
-def compose_block(entry: dict[str, Any] | None, event: dict[str, Any], attempts: int) -> dict[str, Any]:
-    """One block of a message: playbook, escalation, or plain report."""
+def compose_block(entry: dict[str, Any] | None, event: dict[str, Any], attempts: int,
+                  *, exclude_jobs: list[str] | tuple[str, ...] | None = None,
+                  max_total_attempts: int = DEFAULT_MAX_TOTAL_ATTEMPTS,
+                  total_attempts: int = 0) -> dict[str, Any]:
+    """One block of a message: playbook, escalation, or plain report.
+
+    ``attempts`` is how many playbook wakes this (project, job, label) already
+    had; ``total_attempts`` counts every label of the job together.  An excluded
+    job (smoke runs by default) and an unlisted label are always report-only.
+    """
     rule = str(event.get("rule") or "")
     label = str(event.get("label") or event.get("type") or "")
+    if job_excluded(event, exclude_jobs):
+        return _report_block(event)
     if entry is None or entry.get("mode") != "fix_and_rerun" or not allows(entry, label, rule):
         return _report_block(event)
     max_attempts = int(entry.get("max_attempts") or DEFAULT_MAX_ATTEMPTS)
     if attempts >= max_attempts or is_repeat(event):
+        return {"kind": "escalate", "text": ESCALATE_TEXT + "\n\n" + data_block(event)}
+    if max_total_attempts > 0 and total_attempts >= max_total_attempts:
         return {"kind": "escalate", "text": ESCALATE_TEXT + "\n\n" + data_block(event)}
     values = event_values(event, attempts + 1, max_attempts)
     prompt = render_prompt(str(entry.get("prompt") or ""), values)

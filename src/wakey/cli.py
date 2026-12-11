@@ -190,7 +190,7 @@ def cmd_playbook(argv: list[str]) -> int:
     if not argv or argv[0] not in ("validate", "dry-run"):
         print("usage: wakey playbook validate <file>\n"
               "       wakey playbook dry-run <file> [--event JSON|FILE] [--sample RULE] "
-              "[--attempt N] [--project P]", file=sys.stderr)
+              "[--attempt N] [--total-attempts N] [--project P]", file=sys.stderr)
         return 2
     action, rest = argv[0], argv[1:]
     parser = argparse.ArgumentParser(prog=f"wakey playbook {action}")
@@ -202,6 +202,8 @@ def cmd_playbook(argv: list[str]) -> int:
                         help="built-in sample event when --event is omitted")
     parser.add_argument("--attempt", type=int, default=0,
                         help="attempts already used for this job (0 = first attempt)")
+    parser.add_argument("--total-attempts", type=int, default=0,
+                        help="playbook wakes already delivered for this job, any label")
     parser.add_argument("--project", default="")
     args = parser.parse_args(rest)
 
@@ -215,6 +217,8 @@ def cmd_playbook(argv: list[str]) -> int:
     if action == "validate":
         print(f"playbook file: {Path(args.file).resolve()}")
         print(f"project: {book['project'] or '-'}  entries: {len(book['playbooks'])}")
+        print(f"exclude_jobs: {', '.join(book['exclude_jobs']) or '-'}  "
+              f"max_total_attempts_per_job: {book['max_total_attempts_per_job']}")
         for name, entry in sorted(book["playbooks"].items()):
             labels = ", ".join(entry["labels"]) or "any label"
             print(f"  {name}: mode={entry['mode']} labels={labels} "
@@ -250,9 +254,13 @@ def cmd_playbook(argv: list[str]) -> int:
     label = str(event.get("label") or event.get("type") or "")
     entry = playbook.match(book["playbooks"], rule, label)
     attempts = max(0, args.attempt)
-    block = playbook.compose_block(entry, event, attempts)
+    total = max(0, args.total_attempts)
+    block = playbook.compose_block(
+        entry, event, attempts, exclude_jobs=book["exclude_jobs"],
+        max_total_attempts=book["max_total_attempts_per_job"], total_attempts=total)
     print(f"playbook: mode={block['kind']} rule={rule or '-'} label={label or '-'} "
-          f"used={attempts}", file=sys.stderr)
+          f"used={attempts} total={total}/{book['max_total_attempts_per_job']}",
+          file=sys.stderr)
     print(playbook.render_message([block]))
     return 0
 
@@ -589,7 +597,7 @@ HELP = """usage: wakey <command> [options]
   hook stop --wait S --remote HOST --consumer C [--format copilot|exit2]  Stop hook body
   playbook validate <file>                                check a playbook file
   playbook dry-run <file> [--sample RULE]                 render one sample wake
-  playbook dry-run <file> --event JSON [--attempt N]       render a given event
+  playbook dry-run <file> --event JSON [--attempt N] [--total-attempts N]
   mcp [--remote HOST --consumer C]                        MCP stdio server
   install [--dry-run] [--profile DIR]                     add the MCP row + plugin bundle
   install --remote HOST [--dry-run] [--upload-only]        install on an ssh server

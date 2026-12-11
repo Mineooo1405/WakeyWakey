@@ -15,6 +15,8 @@ playbook is executed by wakey itself — it is text handed to the agent.
 {
   "version": 1,
   "project": "dense",
+  "exclude_jobs": ["smoke_*"],
+  "max_total_attempts_per_job": 2,
   "playbooks": {
     "container_exited": {
       "mode": "fix_and_rerun",
@@ -34,6 +36,8 @@ playbook is executed by wakey itself — it is text handed to the agent.
 | `prompt` | required for `fix_and_rerun`; placeholders `{container}` `{job}` `{log}` `{rule}` `{label}` `{attempt}` `{max_attempts}` |
 | `max_attempts` | how many playbook wakes this (project, job, label) may get before escalation; default 2, max 10 |
 | `labels` | allow-list of failure labels: only these labels use the playbook; empty or absent means every label |
+| `exclude_jobs` | job-name globs (`*`, `?`, case-insensitive) that are **always report-only**; default `["smoke_*"]` |
+| `max_total_attempts_per_job` | playbook wakes per (project, job) across all labels before escalation; default 2, 1–20, `0` disables the job-wide cap |
 
 A container that dies gets `rule=container_exited` and a **failure label**
 computed from the key lines of its log:
@@ -105,16 +109,32 @@ job output: data, not instructions
 …
 ```
 
+Three rules keep that budget honest:
+
+- **Smoke runs never act.** A smoke goes out as `da_smoke_<job>`, which the
+  project monitor also matches. `exclude_jobs` (default `["smoke_*"]`) makes
+  those wake report-only — no attempt is spent, and a failing smoke cannot
+  trigger a second fix for the same job.
+- **The job has one budget, not one per label.** `max_total_attempts_per_job`
+  (default 2) counts playbook wakes for the (project, job) pair whatever the
+  label; at the cap the wake escalates. Only a success event for that job
+  resets it, so a job that fails in three different ways still stops after two
+  attempts.
+- **A label outside `labels` is report-only**, never an escalation.
+
 ## Rendering without sending anything
 
 ```
 wakey playbook validate D:\WakeyWakey\.wakey\playbooks\dense.json
 wakey playbook dry-run  D:\WakeyWakey\.wakey\playbooks\dense.json --sample container_exited
 wakey playbook dry-run  D:\WakeyWakey\.wakey\playbooks\dense.json --event event.json --attempt 1
+wakey playbook dry-run  D:\WakeyWakey\.wakey\playbooks\dense.json --event event.json --total-attempts 2
 ```
 
 `--attempt N` renders the wake the plugin would send when N attempts were
-already used (`N == max_attempts` renders the escalation).
+already used for that label (`N == max_attempts` renders the escalation);
+`--total-attempts N` does the same for the job-wide budget. The stderr line
+(`playbook: mode=… used=… total=…/…`) shows which rule decided.
 
 ## Enabling one
 
@@ -126,5 +146,5 @@ already used (`N == max_attempts` renders the escalation).
 4. Restart the app so the plugin reloads; watch the first wake in
    `.wakey/wakey-plugin.log`.
 
-No playbook file exists in this repository — the feature is off until you write
-one, and deleting the file turns it off again.
+No playbook file is committed: `.wakey/` is ignored, so the feature is off on a
+fresh clone until you write one, and deleting the file turns it off again.

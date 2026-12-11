@@ -52,6 +52,9 @@ def test_normalize_fills_defaults_and_rejects_bad_files():
         "stall": {"mode": "report"}, "queue_empty": {"mode": "fix_and_rerun", "prompt": "go"}}})
     assert book["playbooks"]["stall"]["max_attempts"] == playbook.DEFAULT_MAX_ATTEMPTS
     assert book["playbooks"]["stall"]["labels"] == []
+    # smoke runs and the per-job total are on by default
+    assert book["exclude_jobs"] == ["smoke_*"]
+    assert book["max_total_attempts_per_job"] == 2
     with pytest.raises(playbook.PlaybookError, match="unknown placeholder"):
         playbook.normalize_playbooks({"playbooks": {"a": {"mode": "fix_and_rerun",
                                                           "prompt": "use {nope}"}}})
@@ -61,6 +64,35 @@ def test_normalize_fills_defaults_and_rejects_bad_files():
         playbook.normalize_playbooks({"playbooks": {"a": {"mode": "report", "max_attempts": 99}}})
     with pytest.raises(playbook.PlaybookError, match="needs a prompt"):
         playbook.normalize_playbooks({"playbooks": {"a": {"mode": "fix_and_rerun"}}})
+    with pytest.raises(playbook.PlaybookError, match="exclude_jobs"):
+        playbook.normalize_playbooks({"exclude_jobs": [""]})
+    with pytest.raises(playbook.PlaybookError, match="max_total_attempts_per_job"):
+        playbook.normalize_playbooks({"max_total_attempts_per_job": 0})
+
+
+def test_smoke_jobs_are_always_report_only():
+    """A failing smoke must not get its own attempt budget and a second fix."""
+    entry = {"mode": "fix_and_rerun", "labels": ["exception"], "max_attempts": 2,
+             "prompt": "fix {job}"}
+    smoke = dict(EVENT, job_name="smoke_grid_1e4_007", label="import_error")
+    assert playbook.job_excluded(smoke, ["smoke_*"]) is True
+    block = playbook.compose_block(entry, smoke, 0, exclude_jobs=["smoke_*"])
+    assert block["kind"] == "report"
+    assert playbook.PLAYBOOK_MARKER not in block["text"]
+    assert playbook.compose_block(entry, EVENT, 0, exclude_jobs=["smoke_*"])["kind"] == "playbook"
+    assert playbook.job_excluded(EVENT, []) is False
+
+
+def test_total_attempts_across_labels_escalate():
+    entry = {"mode": "fix_and_rerun", "labels": [], "max_attempts": 3, "prompt": "fix {job}"}
+    # two playbook wakes already happened for this job, under other labels
+    block = playbook.compose_block(entry, EVENT, 0, max_total_attempts=2, total_attempts=2)
+    assert block["kind"] == "escalate"
+    assert playbook.compose_block(entry, EVENT, 0, max_total_attempts=2,
+                                  total_attempts=1)["kind"] == "playbook"
+    # 0 disables the job-wide cap
+    assert playbook.compose_block(entry, EVENT, 0, max_total_attempts=0,
+                                  total_attempts=99)["kind"] == "playbook"
 
 
 def test_match_prefers_label_then_rule_then_wildcard():
@@ -140,10 +172,30 @@ def test_cli_validate(tmp_path, capsys):
     assert cli.main(["playbook", "validate", good]) == 0
     out = capsys.readouterr().out
     assert "playbook: OK" in out
+    assert "exclude_jobs: smoke_*  max_total_attempts_per_job: 2" in out
     assert "container_exited: mode=fix_and_rerun labels=exception, early_error" in out
     bad = write_book(tmp_path, {"playbooks": {"a": {"mode": "silent"}}})
     assert cli.main(["playbook", "validate", bad]) == 2
     assert "mode must be" in capsys.readouterr().err
+
+
+def test_cli_dry_run_counts_total_attempts_across_labels(tmp_path, capsys):
+    good = write_book(tmp_path, BOOK)
+    listed = json.dumps(EVENT)
+    assert cli.main(["playbook", "dry-run", good, "--event", listed,
+                     "--total-attempts", "1"]) == 0
+    out = capsys.readouterr()
+    assert "mode=playbook" in out.err
+    assert "total=1/2" in out.err
+    assert cli.main(["playbook", "dry-run", good, "--event", listed,
+                     "--total-attempts", "2"]) == 0
+    out = capsys.readouterr()
+    assert "mode=escalate" in out.err
+    assert "total=2/2" in out.err
+    smoke = json.dumps(dict(EVENT, job_name="smoke_grid_1e4_007"))
+    assert cli.main(["playbook", "dry-run", good, "--event", smoke]) == 0
+    out = capsys.readouterr()
+    assert "mode=report" in out.err
 
 
 def test_cli_dry_run_renders_a_sample_and_an_escalation(tmp_path, capsys):

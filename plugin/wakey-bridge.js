@@ -44,6 +44,29 @@ export function eventJob(event) {
 }
 
 /**
+ * Smoke runs go out as da_smoke_<job>, which the project monitor also matches.
+ * Without an exclusion a failing smoke would get its own attempt budget and a
+ * second automatic fix, so these jobs are always report-only.
+ */
+export const DEFAULT_EXCLUDE_JOBS = ['smoke_*']
+export const DEFAULT_MAX_TOTAL_ATTEMPTS = 2
+
+/** Glob with * and ?, case-insensitive (project job names are not case-sensitive). */
+export function globToRegExp(glob) {
+  const source = String(glob)
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*/g, '.*')
+    .replace(/\?/g, '.')
+  return new RegExp(`^${source}$`, 'i')
+}
+
+/** True when the event's project job matches an exclude glob (never the monitor id). */
+export function isJobExcluded(event, excludeJobs = DEFAULT_EXCLUDE_JOBS) {
+  const job = eventJob(event)
+  return (excludeJobs || []).some((glob) => globToRegExp(glob).test(job))
+}
+
+/**
  * Playbooks live on the laptop next to the wakey home:
  * <home>/playbooks/<project>.json. They are written by the user, never
  * generated from job output, and they only change the *text* of a wake:
@@ -108,7 +131,21 @@ export function normalizePlaybooks(config) {
     }
     out[name] = { mode, labels: [...labels], maxAttempts, prompt }
   }
-  return { project: String(config.project ?? ''), playbooks: out }
+  const excludeJobs = config.exclude_jobs ?? DEFAULT_EXCLUDE_JOBS
+  if (!Array.isArray(excludeJobs)
+      || excludeJobs.some((item) => typeof item !== 'string' || !item)) {
+    throw new Error('exclude_jobs must be a list of non-empty glob strings')
+  }
+  const maxTotal = Number(config.max_total_attempts_per_job ?? DEFAULT_MAX_TOTAL_ATTEMPTS)
+  if (!Number.isInteger(maxTotal) || maxTotal < 1 || maxTotal > 20) {
+    throw new Error('max_total_attempts_per_job must be 1..20')
+  }
+  return {
+    project: String(config.project ?? ''),
+    playbooks: out,
+    excludeJobs: [...excludeJobs],
+    maxTotalAttemptsPerJob: maxTotal,
+  }
 }
 
 /** Read <directory>/<project>.json; null when the project has no playbook. */
@@ -189,9 +226,19 @@ export function reportBlock(event) {
   }
 }
 
-/** One block of a wake: playbook text, escalation, or today's plain report. */
-export function composeBlock(entry, event, attempts) {
+/** One block of a wake: playbook text, escalation, or today's plain report.
+ *
+ * `attempts` counts playbook wakes for this (project, job, label);
+ * `options.totalAttempts` counts every playbook wake for the job, any label, and
+ * `options.maxTotalAttemptsPerJob` caps it.  An excluded job (smoke runs by
+ * default) and an unlisted label are always report-only.
+ */
+export function composeBlock(entry, event, attempts, options = {}) {
   const label = String(event.label || event.type || '')
+  const excludeJobs = options.excludeJobs ?? DEFAULT_EXCLUDE_JOBS
+  const maxTotal = Number(options.maxTotalAttemptsPerJob ?? DEFAULT_MAX_TOTAL_ATTEMPTS)
+  const totalUsed = Number(options.totalAttempts ?? 0)
+  if (isJobExcluded(event, excludeJobs)) return reportBlock(event)
   if (!entry || entry.mode !== 'fix_and_rerun') return reportBlock(event)
   const maxAttempts = entry.maxAttempts || DEFAULT_MAX_ATTEMPTS
   // Only a failure label can authorise acting: a monitor event's rule stays
@@ -200,6 +247,9 @@ export function composeBlock(entry, event, attempts) {
   const allowed = !entry.labels.length || entry.labels.includes(label)
   if (!allowed) return reportBlock(event)
   if (attempts >= maxAttempts || isRepeat(event)) {
+    return { kind: 'escalate', text: `${ESCALATE_TEXT}\n\n${dataBlock(event)}` }
+  }
+  if (maxTotal > 0 && totalUsed >= maxTotal) {
     return { kind: 'escalate', text: `${ESCALATE_TEXT}\n\n${dataBlock(event)}` }
   }
   const values = eventValues(event, attempts + 1, maxAttempts)
@@ -383,7 +433,7 @@ export class WakeyBridge {
 
   _fresh() {
     return { offset: 0, pending: {}, wakes: {}, capped: {}, sessionWakes: {}, sessionCapped: {},
-      delivered: [], orphans: 0, workspacePending: [], attempts: {} }
+      delivered: [], orphans: 0, workspacePending: [], attempts: {}, attemptTotals: {} }
   }
 
   loadState() {
@@ -401,6 +451,8 @@ export class WakeyBridge {
         workspacePending: Array.isArray(raw.workspacePending) ? raw.workspacePending : [],
         attempts: raw.attempts && typeof raw.attempts === 'object' && !Array.isArray(raw.attempts)
           ? raw.attempts : {},
+        attemptTotals: raw.attemptTotals && typeof raw.attemptTotals === 'object'
+          && !Array.isArray(raw.attemptTotals) ? raw.attemptTotals : {},
       }
     } catch {
       this.state = this._fresh()
@@ -731,13 +783,21 @@ export class WakeyBridge {
     this._log(`not acknowledged for ${session} (${err.message}); retry ${attempt} in ${delay}ms`)
   }
 
-  /** Playbook entry for this event, or null (report mode / no file / bad file). */
-  _playbookEntry(event) {
-    if (!this.playbooksEnabled) return null
+  /** Playbook entry and file-level options for this event (nulls when unusable). */
+  _playbookFor(event) {
+    const none = { entry: null, options: {} }
+    if (!this.playbooksEnabled) return none
     const book = this._loadPlaybooks(event.project)
-    if (!book) return null
-    return matchPlaybook(book.playbooks, String(event.rule || ''),
+    if (!book) return none
+    const entry = matchPlaybook(book.playbooks, String(event.rule || ''),
       String(event.label || event.type || ''))
+    return {
+      entry,
+      options: {
+        excludeJobs: book.excludeJobs,
+        maxTotalAttemptsPerJob: book.maxTotalAttemptsPerJob,
+      },
+    }
   }
 
   _loadPlaybooks(project) {
@@ -770,6 +830,7 @@ export class WakeyBridge {
     const notes = []
     const jobs = new Set()
     const attemptsUsed = []
+    const totalsUsed = []
     const recentSession = (this.state.sessionWakes[session] || [])
       .filter((ts) => now - ts < CAP_WINDOW_MS)
     const sessionFull = recentSession.length >= this.sessionCapPerHour
@@ -798,8 +859,15 @@ export class WakeyBridge {
       const label = String(event.label || event.type || '')
       const counter = attemptKey(event.project, job, label)
       const used = (this.state.attempts[counter] || {}).count || 0
-      const block = composeBlock(this._playbookEntry(event), event, used)
-      if (block.kind === 'playbook') attemptsUsed.push(counter)
+      const totalKey = `${event.project || '_default'}|${job}`
+      const totalUsed = (this.state.attemptTotals[totalKey] || {}).count || 0
+      const playbook = this._playbookFor(event)
+      const block = composeBlock(playbook.entry, event, used,
+        { ...playbook.options, totalAttempts: totalUsed })
+      if (block.kind === 'playbook') {
+        attemptsUsed.push(counter)
+        totalsUsed.push(totalKey)
+      }
       blocks.push(block)
       jobs.add(key)
     }
@@ -808,7 +876,7 @@ export class WakeyBridge {
     if (blocks.length) parts.push(renderMessage(blocks))
     if (notes.length) parts.push(notes.map((note) => note.text).join('\n'))
     return { text: parts.join('\n\n'), jobs, notes, attempts: attemptsUsed,
-      delivered: blocks.length }
+      attemptsTotal: totalsUsed, delivered: blocks.length }
   }
 
   _ack(session, batch, composed) {
@@ -822,12 +890,17 @@ export class WakeyBridge {
       const count = (this.state.attempts[key] || {}).count || 0
       this.state.attempts[key] = { count: count + 1, last: now }
     }
+    for (const key of composed.attemptsTotal || []) {
+      const count = (this.state.attemptTotals[key] || {}).count || 0
+      this.state.attemptTotals[key] = { count: count + 1, last: now }
+    }
     for (const event of batch) {
       if (event.status !== 'success') continue
       const prefix = `${event.project || '_default'}|${eventJob(event)}|`
       for (const key of Object.keys(this.state.attempts)) {
         if (key.startsWith(prefix)) delete this.state.attempts[key]
       }
+      delete this.state.attemptTotals[`${event.project || '_default'}|${eventJob(event)}`]
     }
     for (const key of composed.jobs) {
       const wakes = (this.state.wakes[key] || []).filter((ts) => now - ts < CAP_WINDOW_MS)

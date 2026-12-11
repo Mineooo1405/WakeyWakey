@@ -14,6 +14,8 @@ import {
   composeBlock,
   eventJob,
   eventValues,
+  globToRegExp,
+  isJobExcluded,
   matchPlaybook,
   normalizePlaybooks,
   renderMessage,
@@ -302,4 +304,103 @@ test('normalizePlaybooks rejects an unknown placeholder and a bad mode', () => {
   assert.throws(() => normalizePlaybooks({ playbooks: { a: { mode: 'fix_and_rerun',
     prompt: 'use {nope}' } } }), /unknown placeholder/)
   assert.throws(() => normalizePlaybooks({ playbooks: { a: { mode: 'silent' } } }), /mode must be/)
+})
+
+test('normalizePlaybooks defaults the smoke exclusion and the per-job cap', () => {
+  const book = normalizePlaybooks({ project: 'dense', playbooks: BOOK.playbooks })
+  assert.deepEqual(book.excludeJobs, ['smoke_*'])
+  assert.equal(book.maxTotalAttemptsPerJob, 2)
+  assert.throws(() => normalizePlaybooks({ exclude_jobs: [''] }), /exclude_jobs/)
+  assert.throws(() => normalizePlaybooks({ max_total_attempts_per_job: 0 }),
+    /max_total_attempts_per_job/)
+})
+
+test('glob helpers match the smoke job names case-insensitively', () => {
+  assert.ok(globToRegExp('smoke_*').test('smoke_grid_1e4_007'))
+  assert.ok(globToRegExp('SMOKE_?rid*').test('smoke_grid_1e4_007'))
+  assert.ok(!globToRegExp('smoke_*').test('grid_1e4_007'))
+  assert.ok(isJobExcluded(monitorEvent({ job_name: 'smoke_grid_1e4_007' })))
+  assert.ok(!isJobExcluded(monitorEvent()))
+})
+
+test('a failing smoke run is report-only and never gets a playbook', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  writePlaybook(home, 'dense', BOOK)
+  appendEvent(home, monitorEvent({
+    job_name: 'smoke_grid_1e4_007',
+    label: 'import_error',
+    evidence: { container: 'da_smoke_grid_1e4_007', exit_code: 1 },
+    digest: 'container_exited da_smoke_grid_1e4_007 exit=1: ImportError: no module named dense',
+  }))
+  const bridge = makeBridge(home, new Map([['session-a', agent]]))
+  bridge.start()
+  try {
+    await waitFor(() => agent.received.length === 1)
+    const text = textOf(agent.received[0].message)
+    assert.ok(!text.includes(PLAYBOOK_MARKER), text)
+    // report mode: no data block, just the event line
+    assert.ok(!text.includes(DATA_MARKER), text)
+    assert.match(text, /automated job notification/)
+    assert.match(text, /ImportError/)
+    // report-only means no attempt was spent
+    assert.deepEqual(bridge.state.attempts, {})
+    assert.deepEqual(bridge.state.attemptTotals, {})
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('the per-job cap escalates across labels, and a success resets it', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const book = {
+    version: 1,
+    project: 'dense',
+    max_total_attempts_per_job: 2,
+    playbooks: {
+      import_error: { mode: 'fix_and_rerun', labels: ['import_error'], max_attempts: 3,
+        prompt: 'fix import {job} (attempt {attempt}/{max_attempts})' },
+      missing_file: { mode: 'fix_and_rerun', labels: ['missing_file'], max_attempts: 3,
+        prompt: 'fix missing file for {job} (attempt {attempt}/{max_attempts})' },
+      '*': { mode: 'report' },
+    },
+  }
+  writePlaybook(home, 'dense', book)
+  const bridge = makeBridge(home, new Map([['session-a', agent]]))
+  bridge.start()
+  const deliveries = []
+  bridge.onDelivered = (batch) => deliveries.push(batch.map((event) => event.label))
+  try {
+    appendEvent(home, monitorEvent({ label: 'import_error' }))
+    await waitFor(() => agent.received.length === 1)
+    assert.ok(textOf(agent.received[0].message).includes(PLAYBOOK_MARKER))
+    assert.equal(bridge.state.attempts['dense|grid_1e4_005|import_error'].count, 1)
+    assert.equal(bridge.state.attemptTotals['dense|grid_1e4_005'].count, 1)
+
+    appendEvent(home, monitorEvent({ label: 'missing_file' }))
+    await waitFor(() => agent.received.length === 2)
+    assert.ok(textOf(agent.received[1].message).includes(PLAYBOOK_MARKER))
+    assert.equal(bridge.state.attemptTotals['dense|grid_1e4_005'].count, 2)
+
+    // third failure, a third label: per-label budget is fresh, the job budget is not
+    appendEvent(home, monitorEvent({ label: 'import_error' }))
+    await waitFor(() => agent.received.length === 3)
+    const text = textOf(agent.received[2].message)
+    assert.ok(!text.includes(PLAYBOOK_MARKER), text)
+    assert.ok(text.includes(ESCALATE_TEXT), text)
+    assert.equal(bridge.state.attemptTotals['dense|grid_1e4_005'].count, 2)
+
+    // a success for that job clears the job-wide counter
+    appendEvent(home, {
+      id: 'j1:finished:success', ts: new Date().toISOString(), job: 'grid_1e4_005',
+      job_name: 'grid_1e4_005', session: 'session-a', type: 'finished', status: 'success',
+      project: 'dense', seq: 900, digest: 'status: success',
+    })
+    await waitFor(() => !bridge.state.attemptTotals['dense|grid_1e4_005'])
+    assert.deepEqual(bridge.state.attemptTotals, {})
+  } finally {
+    bridge.stop()
+  }
+  assert.equal(deliveries.length, 4)
 })
