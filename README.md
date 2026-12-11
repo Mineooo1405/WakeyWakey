@@ -69,7 +69,12 @@ wakey remote daemon lab --project dense --shadow --dry-run   # exact server argv
 ```
 
 The daemon replaces the per-project monitor: one process per project, the same rules and the same
-event stream, plus dispatch decisions. In shadow mode it writes only decisions to
+event stream, plus dispatch decisions. **Its rules come from the project file alone** —
+`container` (match pattern), `monitor` (poll, exclusions, cap), `migration` (status table, job-log
+glob, watcher pid/heartbeat/drained/queue-log paths) and `rules` (rule parameters); `--rules` is
+refused, so a hand-kept rules file cannot drift from the config that launches jobs. Its first tick
+reconciles: jobs whose status row ended after the previous monitor/daemon heartbeat are reported
+once as `container_exited`, and a restart never repeats one. In shadow mode it writes only decisions to
 `<wakey dir>/queue/<project>/queue.log` (`would_launch job=… gpus=… reason=…`,
 `would_wait job=… reason=gpu_busy|preflight|plan|deps|max_concurrent|shadow`); the launch path is
 absent from the code, not hidden behind a flag. It reads the watcher's plan file and

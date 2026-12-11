@@ -368,3 +368,91 @@ def test_cli_refuses_to_start_without_the_shadow_flag(monkeypatch):
     monkeypatch.setattr(daemon, "run", lambda *a, **k: called.append("run") or 0)
     assert cli.main(["daemon", "run", "--project", "dense"]) == 3
     assert called == []
+
+
+# ---------------------------------------------------------------------------
+# first-tick reconcile: jobs that ended while nobody was watching
+# ---------------------------------------------------------------------------
+
+STATUS = "/runlogs/queue_status.tsv"
+STATUS_TEXT = ("time_utc\tjob\tdevice\texit\tseconds\tstate\n"
+               "2026-12-11T01:00:00Z\tgrid_1e4\t0\t1\t60\tfailed\n")
+
+
+def reconcile_daemon(emitted: list, texts: dict, clock, job_id: str = "d-recon") -> daemon.Daemon:
+    cfg = config()
+    return daemon.Daemon("dense", cfg, project.monitor_rules(cfg), job_id=job_id,
+                         runner=FakeDocker(), shell=free_cards(),
+                         read_text=lambda path: texts.get(path),
+                         emit=emitted.append, clock=clock, sleep=lambda seconds: None)
+
+
+def previous_monitor(heartbeat: float, job_id: str = "d-prev") -> None:
+    directory = state.job_dir(job_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    state.save_meta(directory, {"id": job_id, "kind": "monitor", "status": "running",
+                                "project": "dense", "heartbeat_at": heartbeat,
+                                "started_at": heartbeat - 60.0})
+
+
+def test_first_tick_reconciles_a_job_that_ended_unwatched():
+    emitted: list[dict] = []
+    now = 1796962000.0
+    watched = reconcile_daemon(emitted, {STATUS: STATUS_TEXT}, lambda: now)
+    watched._start_meta()
+    watched.tick()
+    exits = [event for event in emitted if event.get("rule") == "container_exited"]
+    assert len(exits) == 1
+    event = exits[0]
+    assert event["job"] == "grid_1e4"
+    assert event["evidence"]["container"] == "da_grid_1e4"
+    assert event["evidence"]["exit_code"] == 1
+    assert event["evidence"]["status"] == "failed"
+    assert event["source"].startswith("status_file ")
+    assert watched.reconciled is True
+
+
+def test_first_tick_ignores_rows_that_ended_before_the_previous_heartbeat():
+    emitted: list[dict] = []
+    previous_monitor(1796962300.0)
+    now = 1796962400.0
+    daemon_obj = reconcile_daemon(emitted, {STATUS: STATUS_TEXT}, lambda: now)
+    daemon_obj._start_meta()
+    daemon_obj.tick()
+    assert [event for event in emitted if event.get("rule") == "container_exited"] == []
+    assert daemon_obj.since == 1796962300.0
+
+
+def test_a_second_restart_does_not_repeat_a_reconciled_exit():
+    first: list[dict] = []
+    clock = [1796962000.0]
+    watched = reconcile_daemon(first, {STATUS: STATUS_TEXT}, lambda: clock[0], job_id="d-one")
+    watched._start_meta()
+    watched.tick()
+    assert len([e for e in first if e.get("rule") == "container_exited"]) == 1
+
+    clock[0] += 60.0
+    second: list[dict] = []
+    again = reconcile_daemon(second, {STATUS: STATUS_TEXT}, lambda: clock[0], job_id="d-two")
+    again._start_meta()
+    again.tick()
+    assert [e for e in second if e.get("rule") == "container_exited"] == []
+    assert again.since is not None and again.since >= 1796962000.0
+
+
+def test_first_tick_without_status_rows_emits_nothing():
+    emitted: list[dict] = []
+    empty = "time_utc\tjob\tdevice\texit\tseconds\tstate\n"
+    now = 1796962000.0
+    daemon_obj = reconcile_daemon(emitted, {STATUS: empty}, lambda: now)
+    daemon_obj._start_meta()
+    daemon_obj.tick()
+    assert emitted == []
+
+
+def test_daemon_refuses_a_rules_file():
+    cfg = config()
+    with pytest.raises(daemon.DaemonError) as caught:
+        daemon.rules_for(cfg, "/tmp/rules.json")
+    assert "--rules" in str(caught.value)
+    assert daemon.rules_for(cfg)["container_to_job"] == "strip prefix: da_"

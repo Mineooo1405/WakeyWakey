@@ -450,8 +450,61 @@ def test_the_cli_refuses_an_approval_without_the_users_words(tmp_path, capsys):
     assert project.load(path)["plans"] == {}
 
 
+MONITOR_CONFIG = dict(
+    DENSE,
+    monitor={"poll": 45, "exclude": ["ejpark_cl"], "cap_per_rule_per_hour": 5},
+    migration={
+        "plan_file": "/data/michael/runlogs/watcher.plan",
+        "status_file": "/data/michael/runlogs/queue_status.tsv",
+        "watcher_pid_file": "/data/michael/runlogs/watcher.pid",
+        "heartbeat_file": "/data/michael/runlogs/watcher_heartbeat",
+        "drained_file": "/data/michael/runlogs/watcher.drained",
+        "queue_log_file": "/data/michael/runlogs/queue.log",
+        "watcher_pattern": "queue_behind_e6.sh",
+    },
+)
+
+
+def test_monitor_rules_derive_from_the_project_config_alone():
+    from wakey import monitor
+
+    cfg = project.normalize(MONITOR_CONFIG)
+    prefix = cfg["container"]["prefix"]
+    rules = project.monitor_rules(cfg)
+    assert rules["project"] == "dense"
+    assert rules["name_regex"].startswith(prefix + "[")
+    assert "da_(?:" in rules["name_regex"]
+    assert rules["exclude"] == ["ejpark_cl"]
+    assert rules["poll"] == 45.0
+    assert rules["cap_per_rule_per_hour"] == 5
+    assert rules["container_to_job"] == f"strip prefix: {prefix}"
+    assert rules["status_file"] == "/data/michael/runlogs/queue_status.tsv"
+    assert rules["job_log_glob"] == "/data/michael/runlogs/jobs/{job}.log"
+    watcher = rules["rules"]["watcher_dead"]
+    assert watcher["pid_file"] == "/data/michael/runlogs/watcher.pid"
+    assert watcher["heartbeat_file"] == "/data/michael/runlogs/watcher_heartbeat"
+    assert watcher["drained_file"] == "/data/michael/runlogs/watcher.drained"
+    assert watcher["queue_log_file"] == "/data/michael/runlogs/queue.log"
+    assert watcher["process_pattern"] == "queue_behind_e6.sh"
+    assert rules["rules"]["container_exited"]["enabled"] is True
+    job = monitor.job_name_for(f"{prefix}grid_1e4", rules["container_to_job"])
+    assert job == "grid_1e4"
+
+
+def test_monitor_rules_keep_an_explicit_job_log_glob_and_rule_overrides():
+    raw = dict(MONITOR_CONFIG)
+    raw["migration"] = dict(raw["migration"], job_log_glob="/data/michael/runlogs/{job}.out")
+    raw["rules"] = {"stall": {"enabled": False}, "queue_empty": {"enabled": True,
+                                                                 "empty_min": 25}}
+    cfg = project.normalize(raw)
+    rules = project.monitor_rules(cfg)
+    assert rules["job_log_glob"] == "/data/michael/runlogs/{job}.out"
+    assert rules["rules"]["stall"]["enabled"] is False
+    assert rules["rules"]["queue_empty"]["empty_min"] == 25.0
+    assert project.monitor_rules(cfg, poll=5)["poll"] == 5.0
+
+
 def test_source_has_no_hard_coded_container_prefixes():
-    """Container names are a per-project input; the code must not name one."""
     import re
 
     offenders = []

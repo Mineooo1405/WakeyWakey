@@ -990,6 +990,31 @@ class Monitor:
                       "count": len(matches)})
         return [event] if event else []
 
+    def emit_status_exit(self, now: float, container: str, job: str,
+                         status: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """One ``container_exited`` event from the status file alone.
+
+        A daemon's first tick uses this for jobs that ended while no monitor or
+        daemon was running: only the project's status table and job log describe
+        them then, and the digest says so.  ``status`` may be the already parsed
+        status row, so a caller does not read the table twice.
+        """
+        status = status if status is not None else (self._status_lookup(job) or {})
+        job_log = self._job_log(job)
+        scan = self._tail_lines(job_log, digest.KEY_SCAN_LINES) if job_log else []
+        evidence = {"container": container, "job": job,
+                    "exit_code": status.get("exit_code"),
+                    "status": status.get("state") or "unknown",
+                    "note": "ended before this daemon started; from the status file"}
+        if status.get("time_utc"):
+            evidence["status_time_utc"] = status.get("time_utc")
+        source = f"status_file {self.config.get('status_file')}"
+        if job_log:
+            source += f" + job log {job_log}"
+        return self._emit_rule("container_exited", now, label=digest.classify_failure(scan),
+                               job=job, job_name=job, log=job_log or "", evidence=evidence,
+                               source=source, log_tail=scan[-TAIL_LINES:], log_scan=scan)
+
     def _check_container_exited(self, now: float,
                                 matching: list[str]) -> list[dict[str, Any]]:
         """A matching container that stopped running since the last tick.

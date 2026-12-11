@@ -162,7 +162,8 @@ def cmd_daemon(argv: list[str]) -> int:
                             help="decide and record only; never launch (phase 3a)")
         parser.add_argument("--poll", type=float, default=None)
         parser.add_argument("--id", default="", help="daemon id (assigned by the launcher)")
-        parser.add_argument("--rules", default="", help="rules JSON file for the monitor half")
+        parser.add_argument("--rules", default="",
+                            help="refused: the rules come from the project config")
         parser.add_argument("--once", action="store_true", help="run one tick and print it")
         args = parser.parse_args(rest)
         if not args.shadow:
@@ -633,8 +634,11 @@ def cmd_project(argv: list[str]) -> int:
             "plans": {},
             "rules": {},
             "wake": {"cap_per_hour": 6},
+            "monitor": {"poll": 60, "exclude": [], "cap_per_rule_per_hour": 3},
             "migration": {"mode": "shadow", "status_file": "", "watcher_pid_file": "",
-                          "cron_contains": "watcher_guard.sh"},
+                          "cron_contains": "watcher_guard.sh", "plan_file": "",
+                          "heartbeat_file": "", "drained_file": "", "queue_log_file": "",
+                          "watcher_pattern": "", "job_log_glob": ""},
         }
         try:
             saved = project.save(target, config)
@@ -1275,7 +1279,8 @@ def cmd_remote(argv: list[str]) -> int:
         parser.add_argument("--shadow", action="store_true",
                             help="phase 3a: decisions only (required)")
         parser.add_argument("--poll", type=float, default=None)
-        parser.add_argument("--rules", default="", help="server-side rules path")
+        parser.add_argument("--rules", default="",
+                            help="refused: the rules come from the project config")
         parser.add_argument("--status", action="store_true")
         parser.add_argument("--stop", default="", metavar="ID",
                             help="stop one daemon through its job-scoped STOP file")
@@ -1298,8 +1303,7 @@ def cmd_remote(argv: list[str]) -> int:
             return 0
         if args.dry_run:
             plan = remote_mod.daemon_dry_run(args.remote, project=args.project,
-                                             shadow=args.shadow, poll=args.poll,
-                                             rules_path=args.rules)
+                                             shadow=args.shadow, poll=args.poll)
             print("server argv:")
             print("  " + " ".join(shlex_mod.quote(str(part))
                                  for part in [plan["python"], plan["pyz"], *plan["args"]]))
@@ -1315,8 +1319,7 @@ def cmd_remote(argv: list[str]) -> int:
             return 3
         try:
             info = remote_mod.start_daemon(args.remote, project=args.project,
-                                           shadow=True, poll=args.poll,
-                                           rules_path=args.rules)
+                                           shadow=True, poll=args.poll)
         except remote_mod.RemoteError as err:
             print(f"wakey: {err}", file=sys.stderr)
             return 1

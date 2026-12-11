@@ -694,6 +694,18 @@ Implemented (phase 3a — shadow daemon only):
 - `wakey daemon run --project P --shadow` replaces the project monitor: one process
   per project, same rules, same event stream, plus dispatch decisions. `--shadow` is
   the only accepted mode; without it the CLI exits 3.
+- **Rules come from the project file only.** `project.monitor_rules()` builds the
+  monitor/daemon rule config from `container` (match pattern), `monitor` (poll,
+  exclusions, per-rule cap), `migration` (status table, job-log glob, watcher pid /
+  heartbeat / drained / queue-log paths, watcher process pattern) and `rules` (rule
+  parameters). The daemon refuses `--rules`: a hand-kept copy drifted from the
+  config once already (the live 10:57 file was 1553 bytes while the local copy was
+  1177 and neither carried the new keys inside the rule), so there is deliberately
+  no second source. `container_to_job` is `strip prefix: <container.prefix>`.
+- **First-tick reconcile.** Before its first decision the daemon reads the last
+  `heartbeat_at` of any earlier monitor or daemon for the project, then reports one
+  `container_exited` (source: the status file) for every status row that ended after
+  it, and none for rows before it. A restart cannot re-report the same exit.
 - Tick order: STOP → `docker ps` (pattern from `container.prefix` + legacy patterns)
   → `nvidia-smi` → decision → rules (stall, queue_empty, container_exited, …) →
   shadow input. The `docker ps` result is the same snapshot the rules use.
@@ -717,8 +729,8 @@ Implemented (phase 3a — shadow daemon only):
 - `wakey daemon status [--project P]`, `wakey remote daemon HOST --project P
   --shadow [--dry-run]`, `wakey remote daemon HOST --status`, and
   `wakey remote daemon HOST --stop ID` (job-scoped `STOP` file, no signal).
-- Tests: `tests/test_daemon.py` (18), node keepalive/`daemon_dead` tests; full suite
-  349 + 18 collected, 1 skipped on 3.12 and 3.10, node 62.
+- Tests: `tests/test_daemon.py` (23), `tests/test_project.py` monitor-rules
+  derivation, node keepalive/`daemon_dead` tests; full suite green on 3.12 and 3.10.
 
 Not implemented (phase 3b): launching, timeouts, reaping, `gpu_contended`, digest for
 queue rows, `import`/cutover, the watcher-ownership refusal (`crontab -l` check).

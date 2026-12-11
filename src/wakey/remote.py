@@ -736,15 +736,17 @@ def new_daemon_id() -> str:
 
 
 def daemon_args(daemon_ref: str, *, project: str, shadow: bool = True,
-                poll: float | None = None, rules_path: str = "") -> list[str]:
-    """The exact ``wakey.pyz daemon run`` argv."""
+                poll: float | None = None) -> list[str]:
+    """The exact ``wakey.pyz daemon run`` argv.
+
+    No ``--rules``: the daemon derives its rules from the project config, so a
+    hand-kept rules file can never drift from the config that launches jobs.
+    """
     args = ["daemon", "run", "--project", project, "--id", daemon_ref]
     if shadow:
         args.append("--shadow")
     if poll is not None:
         args += ["--poll", str(float(poll))]
-    if rules_path:
-        args += ["--rules", rules_path]
     return args
 
 
@@ -768,14 +770,13 @@ def daemon_script(remote: dict[str, Any], daemon_ref: str, args: list[str]) -> s
 
 
 def daemon_dry_run(name: str, *, project: str, shadow: bool = True,
-                   poll: float | None = None, rules_path: str = "",
+                   poll: float | None = None,
                    daemon_ref: str | None = None) -> dict[str, Any]:
     """Build the exact launch commands without touching the network (AGENTS 6.6)."""
     remote = get(name)
     ref = daemon_ref or new_daemon_id()
     window = window_script(remote, project)
-    args = daemon_args(ref, project=project, shadow=shadow, poll=poll,
-                       rules_path=rules_path)
+    args = daemon_args(ref, project=project, shadow=shadow, poll=poll)
     script = daemon_script(remote, ref, args)
     return {"remote": remote["name"], "job_id": ref, "args": args,
             "script": _umask(script), "window": _umask(window),
@@ -792,11 +793,11 @@ def window_script(remote: dict[str, Any], project: str) -> str:
 
 
 def start_daemon(name: str, *, project: str, shadow: bool = True,
-                 poll: float | None = None, rules_path: str = "",
+                 poll: float | None = None,
                  daemon_ref: str | None = None) -> dict[str, Any]:
     """Launch one detached shadow daemon on the server; returns its id and argv."""
     plan = daemon_dry_run(name, project=project, shadow=shadow, poll=poll,
-                          rules_path=rules_path, daemon_ref=daemon_ref)
+                          daemon_ref=daemon_ref)
     remote = get(name)
     proc = ssh_shell(remote, plan["script"], timeout=60.0)
     out = proc.stdout if isinstance(proc.stdout, str) else proc.stdout.decode(errors="replace")

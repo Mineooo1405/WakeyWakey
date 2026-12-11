@@ -42,8 +42,13 @@ IMAGE_ID_RE = re.compile(r"^(sha256:)?[0-9a-f]{12,64}$")
 MODES = ("shadow", "smoke", "owner")
 PULL_MODES = ("never",)
 DEFAULT_MIGRATION = {"status_file": "", "watcher_pid_file": "", "mode": "shadow",
-                     "cron_contains": "watcher_guard.sh", "plan_file": ""}
+                     "cron_contains": "watcher_guard.sh", "plan_file": "",
+                     "heartbeat_file": "", "drained_file": "", "queue_log_file": "",
+                     "watcher_pattern": "", "job_log_glob": ""}
 DEFAULT_FAMILY = {"timeout_min": 60, "output_gb": 5.0}
+MONITOR_POLL = 60.0
+MONITOR_CAP = 3
+WATCHER_MAX_AGE_MIN = 30.0
 
 
 class ProjectError(ValueError):
@@ -371,13 +376,100 @@ def normalize(config: Any) -> dict[str, Any]:
         raise ProjectError(f"migration.mode must be one of {', '.join(MODES)}")
     out["migration"] = {
         "mode": mode,
-        "status_file": _as_str(migration.get("status_file") or "", "status_file"),
-        "plan_file": _as_str(migration.get("plan_file") or "", "plan_file"),
-        "watcher_pid_file": _as_str(migration.get("watcher_pid_file") or "", "watcher_pid_file"),
+        "status_file": _as_posix_or_empty(migration.get("status_file") or "",
+                                          "migration.status_file"),
+        "plan_file": _as_posix_or_empty(migration.get("plan_file") or "", "migration.plan_file"),
+        "watcher_pid_file": _as_posix_or_empty(migration.get("watcher_pid_file") or "",
+                                               "migration.watcher_pid_file"),
+        "heartbeat_file": _as_posix_or_empty(migration.get("heartbeat_file") or "",
+                                             "migration.heartbeat_file"),
+        "drained_file": _as_posix_or_empty(migration.get("drained_file") or "",
+                                           "migration.drained_file"),
+        "queue_log_file": _as_posix_or_empty(migration.get("queue_log_file") or "",
+                                             "migration.queue_log_file"),
+        "job_log_glob": _as_posix_or_empty(migration.get("job_log_glob") or "",
+                                           "migration.job_log_glob"),
+        "watcher_pattern": _as_str(migration.get("watcher_pattern") or "",
+                                   "migration.watcher_pattern"),
         "cron_contains": _as_str(migration.get("cron_contains") or
                                  DEFAULT_MIGRATION["cron_contains"], "cron_contains"),
     }
+
+    monitor_raw = config.get("monitor") or {}
+    if not isinstance(monitor_raw, dict):
+        raise ProjectError("monitor must be an object with poll, exclude, "
+                           "cap_per_rule_per_hour")
+    out["monitor"] = {
+        "poll": _as_number(monitor_raw.get("poll", MONITOR_POLL), "monitor.poll",
+                           low=1.0, high=86400.0),
+        "exclude": _str_list(monitor_raw.get("exclude"), "monitor.exclude"),
+        "cap_per_rule_per_hour": _as_int(
+            monitor_raw.get("cap_per_rule_per_hour", MONITOR_CAP),
+            "monitor.cap_per_rule_per_hour", low=1, high=1000),
+    }
     return out
+
+
+def _as_posix_or_empty(value: Any, name: str) -> str:
+    """An optional absolute server path: empty stays empty, anything else must be absolute."""
+    text = _as_str(value, name)
+    return _abs_posix(text, name) if text else ""
+
+
+def monitor_regex(config: dict[str, Any]) -> str:
+    """One ``search`` regex for the monitor/daemon: the prefix plus every legacy name."""
+    parts = [re.escape(name_prefix(config)) + r"[A-Za-z0-9_.-]+"]
+    for pattern in config["container"]["legacy_patterns"]:
+        body = pattern.strip("^$")
+        parts.append(re.sub(r"\(\?P<job>", "(?:", body))
+    return "|".join(parts)
+
+
+def monitor_rules(config: dict[str, Any], *, poll: float | None = None) -> dict[str, Any]:
+    """The monitor/daemon rule config, derived from this project file alone.
+
+    Single source of truth: the container pattern comes from ``container``, every
+    read-only path from ``migration``, poll/exclusions/cap from ``monitor``, and
+    ``rules`` only overrides rule parameters.  Nothing is read from a hand-kept
+    rules file, so the daemon cannot drift from the project config.
+    """
+    from wakey import rules as rules_mod
+
+    migration = config.get("migration") or {}
+    monitor_cfg = config.get("monitor") or {}
+    status_file = str(migration.get("status_file") or "")
+    job_log_glob = str(migration.get("job_log_glob") or "")
+    if not job_log_glob and status_file:
+        job_log_glob = posixpath.join(posixpath.dirname(status_file), "jobs", "{job}.log")
+
+    overrides = {str(name): dict(value)
+                 for name, value in (config.get("rules") or {}).items()
+                 if isinstance(value, dict)}
+    watcher = overrides.setdefault("watcher_dead", {})
+    for key, source in (("pid_file", "watcher_pid_file"), ("heartbeat_file", "heartbeat_file"),
+                        ("drained_file", "drained_file"),
+                        ("queue_log_file", "queue_log_file")):
+        value = str(migration.get(source) or "")
+        if value:
+            watcher.setdefault(key, value)
+    pattern = str(migration.get("watcher_pattern") or "")
+    if pattern:
+        watcher.setdefault("process_pattern", pattern)
+    watcher.setdefault("max_age_min", WATCHER_MAX_AGE_MIN)
+
+    cfg: dict[str, Any] = {
+        "project": config.get("project") or "",
+        "target": config.get("target") or "",
+        "name_regex": monitor_regex(config),
+        "exclude": list(monitor_cfg.get("exclude") or []),
+        "poll": float(poll if poll is not None else (monitor_cfg.get("poll") or MONITOR_POLL)),
+        "cap_per_rule_per_hour": int(monitor_cfg.get("cap_per_rule_per_hour") or MONITOR_CAP),
+        "container_to_job": f"strip prefix: {name_prefix(config)}",
+        "status_file": status_file,
+        "job_log_glob": job_log_glob,
+        "rules": overrides,
+    }
+    return rules_mod.normalize_rules(cfg)
 
 
 def _parse_plan(name: str, raw: Any) -> dict[str, Any]:
@@ -746,5 +838,11 @@ def summary(config: dict[str, Any]) -> list[str]:
         f"migration: {config['migration']['mode']}"
         + (f"  cron guard: {config['migration']['cron_contains']}"
            if config["migration"]["cron_contains"] else ""),
+        "monitor: poll "
+        f"{config['monitor']['poll']:g}s  cap {config['monitor']['cap_per_rule_per_hour']}/h  "
+        f"exclude {', '.join(config['monitor']['exclude']) or '-'}",
+        "monitor sources: status "
+        f"{config['migration']['status_file'] or '-'}  job log "
+        f"{config['migration']['job_log_glob'] or '-'}",
     ]
     return lines

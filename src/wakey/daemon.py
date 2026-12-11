@@ -133,6 +133,8 @@ class Daemon:
         self.poll = float(rules_cfg.get("poll") or 60)
         self.monitor = monitor.Monitor(rules_cfg, self.job_id, runner=self.runner,
                                        emit=self.emit, clock=self.clock, sleep=self.sleep)
+        self.reconciled = False
+        self.since: float | None = None
 
     # -- persistence -------------------------------------------------------
 
@@ -194,9 +196,12 @@ class Daemon:
         # 1. the rules, exactly as the monitor runs them (container_exited,
         #    queue_empty, stall, early_error, ...)
         emitted = self.monitor.tick()
-        # 2. docker ps already happened inside the monitor tick; adopt what it saw
+        # 2. first tick only: report jobs that ended while nobody was watching
+        if not self.reconciled:
+            emitted.extend(self._reconcile(now))
+        # 3. docker ps already happened inside the monitor tick; adopt what it saw
         self._adopt(now, list(self.monitor.state.containers))
-        # 3. read-only GPU snapshot, then the dispatch decision
+        # 4. read-only GPU snapshot, then the dispatch decision
         cards = preflight.gpu_state(self.shell)
         self._update_polls(cards)
         rows = queue.all_rows(self.project)
@@ -207,9 +212,9 @@ class Daemon:
                              job=decision["job"], gpus=decision["gpus"],
                              reason=decision["reason"], shadow=self.shadow,
                              daemon=self.job_id)
-        # 4. shadow input: mirror the watcher's pending work (never dispatchable)
+        # 5. shadow input: mirror the watcher's pending work (never dispatchable)
         self._mirror(now)
-        # 5. persist + heartbeat
+        # 6. persist + heartbeat
         self.state.ticks += 1
         self.state.cards = [{"index": card["index"], "used_mib": card["used_mib"],
                              "free_mib": card["total_mib"] - card["used_mib"],
@@ -350,6 +355,96 @@ class Daemon:
             queue.append_log(self.project, "adopt", job=adopted["job_id"],
                              container=name, reason="running container")
 
+    # -- first-tick reconcile ----------------------------------------------
+
+    def _previous_heartbeat(self) -> float | None:
+        """The last heartbeat of any earlier monitor or daemon for this project."""
+        now = self.clock()
+        best: float | None = None
+        try:
+            directories = sorted(state.jobs_dir().iterdir())
+        except OSError:
+            directories = []
+        for directory in directories:
+            if directory.name == self.job_id or not (directory / "meta.json").is_file():
+                continue
+            meta = state.load_meta(directory) or {}
+            if str(meta.get("kind") or "") not in ("monitor", "daemon"):
+                continue
+            name = str(meta.get("project") or "")
+            if name and name != self.project:
+                continue
+            stamp = meta.get("heartbeat_at") or meta.get("started_at")
+            if isinstance(stamp, (int, float)) and stamp <= now:
+                best = stamp if best is None else max(best, stamp)
+        try:
+            paths = sorted(state.daemons_dir().glob("*.json"))
+        except OSError:
+            paths = []
+        for path in paths:
+            row = read_json(path, {}) or {}
+            if str(row.get("project") or "") != self.project:
+                continue
+            stamp = row.get("written_at") or row.get("last_tick_at")
+            if isinstance(stamp, (int, float)) and stamp <= now:
+                best = stamp if best is None else max(best, stamp)
+        return best
+
+    def _reconcile(self, now: float) -> list[dict[str, Any]]:
+        """Report jobs that ended while no monitor or daemon was watching.
+
+        Every status row that ended after the previous heartbeat is one
+        ``container_exited`` event, sourced from the status file; rows that
+        ended before it are ignored, so a restart cannot re-report them.
+        """
+        self.reconciled = True
+        self.since = self._previous_heartbeat()
+        rule = (self.rules_config.get("rules") or {}).get("container_exited") or {}
+        if not rule.get("enabled"):
+            return []
+        status_file = str((self.config.get("migration") or {}).get("status_file") or "")
+        if not status_file:
+            return []
+        rows = monitor.parse_status_rows(self.read_text(status_file) or "")
+        if not rows:
+            return []
+        pattern = str(self.rules_config.get("name_regex") or "")
+        exclude = list(self.rules_config.get("exclude") or [])
+        emitted: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for row in rows:
+            job = _column(row, "job", "name", "container", "run")
+            if not job or _column(row, "state", "status", "result") not in TERMINAL:
+                continue
+            stamp = monitor.parse_log_ts(_column(row, "time_utc", "time", "ended_utc"))
+            if stamp is None or (self.since is not None and stamp <= self.since):
+                continue
+            try:
+                container = project.container_name(self.config, job)
+            except project.ProjectError:
+                continue
+            if not monitor.select_containers([container], pattern, exclude):
+                continue
+            if container in seen:
+                continue
+            seen.add(container)
+            raw_exit = _column(row, "exit", "exit_code", "code")
+            try:
+                exit_code: int | None = int(float(raw_exit)) if raw_exit else None
+            except ValueError:
+                exit_code = None
+            status = {"job": job, "exit_code": exit_code,
+                      "state": _column(row, "state", "status", "result"),
+                      "time_utc": _column(row, "time_utc", "time", "ended_utc")}
+            event = self.monitor.emit_status_exit(now, container, job, status=status)
+            if event:
+                emitted.append(event)
+        if emitted:
+            queue.append_log(self.project, "reconcile",
+                             detail=f"since={self.since} events={len(emitted)}",
+                             daemon=self.job_id)
+        return emitted
+
     # -- shadow ------------------------------------------------------------
 
     def _mirror(self, now: float) -> None:
@@ -438,12 +533,20 @@ def _handle_sigterm(signum: int, frame: Any) -> None:  # noqa: ARG001
 
 
 def _read_text(path: str) -> "str | None":
-    """Read a small file read-only; a missing or unreadable file is just None."""
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as handle:
             return handle.read(256 * 1024)
     except OSError:
         return None
+
+
+def _column(row: dict[str, str], *names: str) -> str:
+    """First non-empty value of *names* in one parsed status row."""
+    for name in names:
+        value = row.get(name)
+        if value:
+            return value
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -461,25 +564,28 @@ def load_project(name: str) -> dict[str, Any]:
         raise DaemonError(f"project {name}: {err}") from err
 
 
-def load_rules(name: str, path: str = "") -> dict[str, Any]:
-    """Per-project rules file, defaulting to ``<home>/rules/<project>.json``."""
-    from wakey import rules
+def rules_for(config: dict[str, Any], path: str = "") -> dict[str, Any]:
+    """The daemon's rules come from the project file alone.
 
-    target = Path(path) if path else (state.home() / "rules" / f"{name}.json")
-    if not target.is_file():
-        if path:
-            raise DaemonError(f"no rules file at {path}")
-        return {}
+    There is deliberately no second source: a rules file passed with ``--rules``
+    is refused, because a hand-kept copy drifted from the config once already.
+    """
+    from wakey import rules as rules_mod
+
+    if path:
+        raise DaemonError(
+            "the daemon does not take --rules: its rules are derived from the project "
+            f"config ({project.FILE_NAME}: container, monitor, migration, rules)")
     try:
-        return rules.load_rules_file(target)
-    except rules.RulesError as err:
-        raise DaemonError(f"rules {target}: {err}") from err
+        return project.monitor_rules(config)
+    except rules_mod.RulesError as err:
+        raise DaemonError(f"project {config.get('project')}: {err}") from err
 
 
 def run(project_name: str, *, shadow: bool = True, poll: float | None = None,
         rules_path: str = "", once: bool = False, daemon_id: str = "") -> int:
     config = load_project(project_name)
-    rules_config = load_rules(project_name, rules_path)
+    rules_config = rules_for(config, rules_path)
     if poll is not None:
         rules_config["poll"] = float(poll)
     daemon = Daemon(project_name, config, rules_config, job_id=daemon_id, shadow=shadow)
