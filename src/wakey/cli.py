@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 from pathlib import Path
@@ -183,6 +184,77 @@ def cmd_hook(argv: list[str]) -> int:
     args = parser.parse_args(argv[1:])
     return mcp_server.hook_stop(args.remote, args.consumer, args.wait,
                                 args.format)
+
+
+def cmd_playbook(argv: list[str]) -> int:
+    if not argv or argv[0] not in ("validate", "dry-run"):
+        print("usage: wakey playbook validate <file>\n"
+              "       wakey playbook dry-run <file> [--event JSON|FILE] [--sample RULE] "
+              "[--attempt N] [--project P]", file=sys.stderr)
+        return 2
+    action, rest = argv[0], argv[1:]
+    parser = argparse.ArgumentParser(prog=f"wakey playbook {action}")
+    parser.add_argument("file")
+    parser.add_argument("--event", default="",
+                        help="event as inline JSON or a path to a JSON file")
+    parser.add_argument("--sample", default="container_exited",
+                        choices=("container_exited", "early_error", "queue_empty"),
+                        help="built-in sample event when --event is omitted")
+    parser.add_argument("--attempt", type=int, default=0,
+                        help="attempts already used for this job (0 = first attempt)")
+    parser.add_argument("--project", default="")
+    args = parser.parse_args(rest)
+
+    from wakey import playbook
+
+    try:
+        book = playbook.load_file(args.file)
+    except playbook.PlaybookError as err:
+        print(f"playbook: {err}", file=sys.stderr)
+        return 2
+    if action == "validate":
+        print(f"playbook file: {Path(args.file).resolve()}")
+        print(f"project: {book['project'] or '-'}  entries: {len(book['playbooks'])}")
+        for name, entry in sorted(book["playbooks"].items()):
+            labels = ", ".join(entry["labels"]) or "any label"
+            print(f"  {name}: mode={entry['mode']} labels={labels} "
+                  f"max_attempts={entry['max_attempts']}")
+        print("playbook: OK")
+        return 0
+
+    if args.event:
+        try:
+            if args.event.lstrip().startswith("{"):
+                event = json.loads(args.event)
+            else:
+                event = json.loads(Path(args.event).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as err:
+            print(f"playbook: cannot read --event: {err}", file=sys.stderr)
+            return 2
+        if not isinstance(event, dict):
+            print("playbook: --event must be a JSON object", file=sys.stderr)
+            return 2
+    else:
+        event = dict(playbook.SAMPLE_EVENT)
+        event["project"] = args.project or event.get("project") or ""
+        if args.sample == "early_error":
+            event.update({"rule": "early_error", "label": "early_error", "seq": 52,
+                          "digest": "[wakey] early_error in da_grid_1e4_005: "
+                                    "RuntimeError: shape [768] vs [1024]"})
+        elif args.sample == "queue_empty":
+            event.update({"rule": "queue_empty", "label": "queue_empty", "seq": 53,
+                          "containers": [], "evidence": {"idle_min": 11.0},
+                          "digest": "[wakey] queue_empty: no ^da_ container for 11 min "
+                                    "(watcher drained)"})
+    rule = str(event.get("rule") or "")
+    label = str(event.get("label") or event.get("type") or "")
+    entry = playbook.match(book["playbooks"], rule, label)
+    attempts = max(0, args.attempt)
+    block = playbook.compose_block(entry, event, attempts)
+    print(f"playbook: mode={block['kind']} rule={rule or '-'} label={label or '-'} "
+          f"used={attempts}", file=sys.stderr)
+    print(playbook.render_message([block]))
+    return 0
 
 
 def cmd_supervise(argv: list[str]) -> int:
@@ -515,6 +587,9 @@ HELP = """usage: wakey <command> [options]
   remote list                                            configured remotes
   monitor --id ID --name-regex R --target T [--rules F]   project monitor (server side)
   hook stop --wait S --remote HOST --consumer C [--format copilot|exit2]  Stop hook body
+  playbook validate <file>                                check a playbook file
+  playbook dry-run <file> [--sample RULE]                 render one sample wake
+  playbook dry-run <file> --event JSON [--attempt N]       render a given event
   mcp [--remote HOST --consumer C]                        MCP stdio server
   install [--dry-run] [--profile DIR]                     add the MCP row + plugin bundle
   install --remote HOST [--dry-run] [--upload-only]        install on an ssh server
@@ -541,6 +616,7 @@ def main(argv: list[str] | None = None) -> int:
         "monitor": cmd_monitor,
         "monitor-status": cmd_monitor_status,
         "hook": cmd_hook,
+        "playbook": cmd_playbook,
         "_supervise": cmd_supervise,
         "digest": cmd_digest,
         "jobs": cmd_jobs,

@@ -124,6 +124,26 @@ test('coalesces events arriving inside the window into one message', async () =>
   }
 })
 
+test('two events with the same timestamp but different seq are both delivered', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const ts = '2026-12-10T08:43:00.000Z'
+  appendEvent(home, makeEvent('session-a', 'm1', { ts, seq: 29, rule: 'container_exited',
+    type: 'monitor', digest: 'da_a exit=1' }))
+  appendEvent(home, makeEvent('session-a', 'm1', { ts, seq: 30, rule: 'container_exited',
+    type: 'monitor', digest: 'da_b exit=1' }))
+  const bridge = makeBridge(home, new Map([['session-a', agent]]), { coalesceSeconds: 0.2 })
+  bridge.start()
+  try {
+    await waitFor(() => agent.received.length === 1)
+    const text = textOf(agent.received[0].message)
+    assert.match(text, /da_a exit=1/)
+    assert.match(text, /da_b exit=1/)
+  } finally {
+    bridge.stop()
+  }
+})
+
 test('keeps events pending for an unknown session and delivers after it appears', async () => {
   const home = tmpHome()
   const agents = new Map()

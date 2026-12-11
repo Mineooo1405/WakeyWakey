@@ -73,6 +73,14 @@ dsh session. Configuration examples, the rule list and the measured Copilot tool
 `docs/copilot-delivery.md`.
 
 
+## Playbooks (optional)
+
+A playbook is a file you write at `.wakey/playbooks/<project>.json`; for the rules you choose, the
+plugin puts your instructions in front of the digest instead of the digest alone, and stops after
+`max_attempts` with an escalation message. Nothing is generated from job output, and no playbook
+exists until you write one: format, attempt counting and `wakey playbook validate|dry-run` are in
+`docs/playbooks.md`. Nightly numbers live in `docs/dogfood-log/YYYY-MM-DD.md`.
+
 ## Safety on a shared server
 
 `wakey` is built to be boring on a machine other people use: it writes only inside its own
