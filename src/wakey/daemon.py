@@ -215,9 +215,11 @@ class Daemon:
         self._update_polls(cards)
         rows = queue.all_rows(self.project)
         decisions = self._decide(rows, cards)
-        self._log_decisions(now, decisions, rows, cards)
-        # 5. shadow input: mirror the watcher's pending work (never dispatchable)
+        # 5. shadow input: mirror the watcher's pending work (never dispatchable),
+        #    so the summary below counts the rows that remain after pruning
         self._mirror(now)
+        rows = queue.all_rows(self.project)
+        self._log_decisions(now, decisions, rows, cards)
         # 6. persist + heartbeat
         self.state.ticks += 1
         self.state.cards = [{"index": card["index"], "used_mib": card["used_mib"],
