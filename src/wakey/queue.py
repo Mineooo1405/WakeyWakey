@@ -517,10 +517,14 @@ def submit(shell: Shell, run: Args, config: dict[str, Any], spec: dict[str, Any]
     if int(rc) != 0:
         raise QueueError((err or out or "queue add failed").strip()[:800], int(rc))
     text = (out or "").strip()
-    try:
-        return json.loads(text.splitlines()[-1]) if text else {}
-    except ValueError:
-        raise QueueError(f"queue add returned no JSON: {text[:400]}", 1)
+    if not text:
+        raise QueueError("queue add printed nothing", 1)
+    for candidate in (text, text.splitlines()[-1]):
+        try:
+            return json.loads(candidate)
+        except ValueError:
+            continue
+    raise QueueError(f"queue add returned no JSON: {text[:400]}", 1)
 
 
 def add_from_file(path: str) -> dict[str, Any]:

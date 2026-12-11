@@ -594,7 +594,7 @@ Implemented in phase 1 (✅) and designed for later phases:
 ✅ wakey queue add --file PATH [--json]              # server, internal
 ✅ wakey queue list [--project NAME] [--json]
 ✅ wakey queue pause|resume [--reason TEXT]
-✅ wakey remote HOST status|cancel|queue list|queue pause|queue resume
+✅ wakey remote status|cancel HOST, wakey remote queue list|pause|resume HOST
    wakey daemon run --project NAME [--poll 30] [--dry-run]     # phase 3, server
    wakey daemon status [--project NAME] [--remote HOST]
 ```
@@ -679,9 +679,11 @@ Implemented (phase 2):
   `queue add`; with `--remote` the upload and add run on the lab. No dispatcher
   exists, so nothing is launched.
 - `wakey status`, `wakey cancel`, `wakey queue list|pause|resume`, and the remote
-  passthroughs `wakey remote HOST status|cancel|queue ...`.
+  passthroughs `wakey remote status|cancel HOST` and
+  `wakey remote queue list|pause|resume HOST`.
 - MCP tools `wakey_submit` (dry-run by default), `wakey_status`, `wakey_cancel`.
-- Tests: `tests/test_queue.py` (11), `tests/test_queue_cli.py` (10).
+- Tests: `tests/test_queue.py` (12), `tests/test_queue_cli.py` (10); full suite 350
+  collected, 1 skipped on 3.12 and 3.10, node 57.
 
 Not implemented: dispatch/daemon, timeouts and reaping by a daemon, `import`/cutover,
 `daemon_dead`, `gpu_contended`, digest for queue rows. Phase 1–2 only read the lab;

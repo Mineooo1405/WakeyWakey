@@ -212,9 +212,12 @@ def remote_command(remote: dict[str, Any], args: list[str]) -> str:
     parts = [f"WAKEY_HOME={shlex.quote(str(remote['home']))}",
              "WAKEY_SERVER=1",
              f"WAKEY_DIR={shlex.quote(str(remote['dir']))}",
-             f"WAKEY_OWNER={owner_expr}",
-             shlex.quote(str(remote.get("python") or "python3")),
-             shlex.quote(str(remote["pyz"]))]
+             f"WAKEY_OWNER={owner_expr}"]
+    session = os.environ.get("DSH_SESSION_ID") or ""
+    if session:
+        parts.append(f"DSH_SESSION_ID={shlex.quote(session)}")
+    parts.extend([shlex.quote(str(remote.get("python") or "python3")),
+                  shlex.quote(str(remote["pyz"]))])
     parts.extend(shlex.quote(str(item)) for item in args)
     return _umask(" ".join(parts))
 

@@ -202,6 +202,15 @@ def test_submit_uploads_the_envelope_then_adds_it_on_the_server():
     assert seen["argv"][-1] == "--json"
 
 
+def test_submit_accepts_pretty_printed_json_from_queue_add():
+    row_json = {"job_id": "dense-20261211-1200-0002", "status": "ready", "family": "smoke",
+                "gpus": [], "container": "da_smoke", "reason": "preflight passed"}
+    text = json.dumps(row_json, indent=2, sort_keys=True)
+    data = queue.submit(lambda script: (0, "", ""), lambda argv: (0, text, ""),
+                        config(), spec())
+    assert data["job_id"] == "dense-20261211-1200-0002"
+
+
 def test_submit_reports_an_upload_failure():
     def shell(script):
         return (255, "", "ssh: connect to host lab port 22: refused")

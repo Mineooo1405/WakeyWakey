@@ -378,6 +378,15 @@ def _spec(fake):
             "pyz": str(fake.dir / "wakey.pyz"), "python": "python3", "owner": "michael"}
 
 
+def test_remote_command_forwards_the_laptop_session_for_audit(fake, fake_pyz, monkeypatch):
+    spec = _spec(fake)
+    monkeypatch.delenv("DSH_SESSION_ID", raising=False)
+    assert "DSH_SESSION_ID" not in remote.remote_command(spec, ["queue", "list"])
+    monkeypatch.setenv("DSH_SESSION_ID", "session-abc")
+    command = remote.remote_command(spec, ["queue", "list"])
+    assert "DSH_SESSION_ID=session-abc" in command
+
+
 def test_every_shell_command_starts_with_umask(fake, fake_pyz, monkeypatch):
     assert remote_install.install("lab", dry_run=False) == 0
     spec = _spec(fake)

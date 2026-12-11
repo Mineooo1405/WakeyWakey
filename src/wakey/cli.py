@@ -1164,8 +1164,8 @@ def cmd_remote(argv: list[str]) -> int:
         return _run_remote_wakey(args.remote, forwarded)
     if action == "queue":
         parser = argparse.ArgumentParser(prog="wakey remote queue")
-        parser.add_argument("remote")
         parser.add_argument("queue_action", choices=["list", "pause", "resume"])
+        parser.add_argument("remote")
         parser.add_argument("--project", default="")
         parser.add_argument("--reason", default="")
         parser.add_argument("--json", action="store_true")
@@ -1331,7 +1331,7 @@ HELP = """usage: wakey <command> [options]
   queue add --file F                                      server side: add one envelope
   remote status <HOST> [JOB_ID] [--json]                   queue status on the server
   remote cancel <HOST> JOB_ID [--reason TEXT]              cancel a server job
-  remote queue <HOST> list|pause|resume                    server queue state
+  remote queue list|pause|resume <HOST>                    server queue state
   hook stop --wait S --remote HOST --consumer C [--format copilot|exit2]  Stop hook body
   playbook validate <file>                                check a playbook file
   playbook dry-run <file> [--sample RULE]                 render one sample wake
