@@ -396,6 +396,8 @@ def _parse_plan(name: str, raw: Any) -> dict[str, Any]:
         "approved_by": _as_str(raw.get("approved_by") or "", f"plans.{name}.approved_by"),
         "approved_at": _as_str(raw.get("approved_at") or "", f"plans.{name}.approved_at"),
         "approval_text": _as_str(raw.get("approval_text") or "", f"plans.{name}.approval_text"),
+        "approved_by_session": _as_str(raw.get("approved_by_session") or "",
+                                       f"plans.{name}.approved_by_session"),
     }
 
 
@@ -539,8 +541,13 @@ def plan_check(config: dict[str, Any], command: list[str], gpus: list[int],
 
 def approve_plan(config: dict[str, Any], family: str, command: list[str], gpus: list[int], *,
                  card_hours: float, seeds: list[int], approved_by: str, approved_at: str,
-                 approval_text: str = "") -> dict[str, Any]:
-    """Record a plan-level GPU approval for this exact configuration."""
+                 approval_text: str = "", session: str = "") -> dict[str, Any]:
+    """Record a plan-level GPU approval for this exact configuration.
+
+    Only the user approves a plan; the CLI refuses to run without the user's exact
+    words. ``session`` is recorded so ``wakey doctor`` can flag a plan that was
+    approved from an agent session instead of a terminal.
+    """
     name = family_for(config, family)
     digest = job_config_hash(config, command, gpus, name)
     plans = dict(config.get("plans") or {})
@@ -551,6 +558,7 @@ def approve_plan(config: dict[str, Any], family: str, command: list[str], gpus: 
         "approved_by": approved_by,
         "approved_at": approved_at,
         "approval_text": approval_text,
+        "approved_by_session": session,
     }
     updated = dict(config)
     updated["plans"] = plans

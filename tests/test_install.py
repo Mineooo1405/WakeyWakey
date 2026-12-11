@@ -171,6 +171,36 @@ def test_doctor_passes_for_an_installed_profile(tmp_path, monkeypatch, capsys):
     assert "FAIL" not in out
 
 
+def test_doctor_warns_when_a_plan_was_approved_from_an_agent_session(tmp_path, monkeypatch,
+                                                                    capsys):
+    profile = _fake_profile(tmp_path, monkeypatch)
+    _run(capsys, "install", "--profile", str(profile))
+    _write_started_log(tmp_path / "wakey-home", _installed_at(tmp_path) + 30)
+    (tmp_path / "wakey-home" / "audit.log").write_text(
+        "2026-12-11T03:00:00Z session=session-abc action=plan-approve "
+        "target=family=train_e5_base sha256=" + "a" * 64 + " text='ok'\n",
+        encoding="utf-8")
+    capsys.readouterr()
+    code, out = _run(capsys, "doctor", "--profile", str(profile))
+    assert code == 0, out
+    assert "WARN plans" in out and "agent session" in out and "session-abc" in out
+
+
+def test_doctor_accepts_a_plan_approved_from_a_terminal(tmp_path, monkeypatch, capsys):
+    profile = _fake_profile(tmp_path, monkeypatch)
+    _run(capsys, "install", "--profile", str(profile))
+    _write_started_log(tmp_path / "wakey-home", _installed_at(tmp_path) + 30)
+    (tmp_path / "wakey-home" / "audit.log").write_text(
+        "2026-12-11T03:00:00Z session=terminal action=plan-approve "
+        "target=family=train_e5_base sha256=" + "b" * 64 + " text='ok'\n",
+        encoding="utf-8")
+    capsys.readouterr()
+    code, out = _run(capsys, "doctor", "--profile", str(profile))
+    assert code == 0, out
+    assert "OK   plans" in out and "terminal session" in out
+    assert "agent session" not in out
+
+
 def test_doctor_load_line_must_be_newer_than_the_install(tmp_path, monkeypatch, capsys):
     profile = _fake_profile(tmp_path, monkeypatch)
     _run(capsys, "install", "--profile", str(profile))

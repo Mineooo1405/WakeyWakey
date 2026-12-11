@@ -37,8 +37,8 @@ items that only the DenseAnalysis agent can fill.
    match pattern for the monitor and the daemon is `^<escaped prefix>` plus each
    `legacy_patterns` entry, nothing else. `wakey project set container.prefix NEW`
    moves the old prefix into `legacy_patterns`, so a rename keeps old containers
-   visible. DenseAnalysis will supply its prefix later; until then the live
-   monitor keeps its `--name-regex '^da_'`.
+   visible. DenseAnalysis uses `da_`, so the watcher and the live monitor keep
+   matching unchanged; queue containers are identified by their `wakey.*` labels.
 5. **Cron is the user's to edit.** wakey never edits crontab (§6.1). At cutover
    the checklist prints the exact cron line to disable; the daemon refuses to
    become owner while `watcher_guard.sh` is still in michael's crontab (read-only
@@ -81,8 +81,8 @@ reads only that.
   "workdir": "/data/DenseAnalysis",
 
   "container": {
-    "prefix": "<PREFIX>",
-    "legacy_patterns": ["^da_(?P<job>[A-Za-z0-9_.-]+)$"]
+    "prefix": "da_",
+    "legacy_patterns": []
   },
 
   "mounts": {
@@ -148,7 +148,9 @@ Rules the loader enforces (each has a refusal test):
 - `version` must be 2; a v1 file is refused with the regeneration command.
 - `container.prefix` is required, matches `[a-z0-9][a-z0-9_.-]{0,30}[_-]`, and
   container names stay ≤ 63 characters. Legacy patterns need a `(?P<job>…)` group
-  and must not repeat the prefix.
+  and must not repeat the prefix. DenseAnalysis uses `da_`, the same prefix the
+  watcher and the live monitor already match, so `legacy_patterns` stays empty and
+  queue containers are told apart by their `wakey.*` labels.
 - `images.allow` entries must be image IDs (`sha256:…` or a 12+ hex short id).
   Tags, including `latest`, are refused: a tag is a pointer that can move.
 - `mounts`: hosts absolute, inside `data_root` but never `data_root` itself;
@@ -465,9 +467,12 @@ a run or a log; `archive/` only moves rows.
 
 - Job containers run as root, so outputs are root-owned and `michael` cannot move
   them to `.trash`. `.trash` moves of job outputs therefore run through a labelled
-  helper container (`docker run --rm` of the same image, only paths inside the wakey
-  dir or the project's declared output roots). `--user $(id -u):$(id -g)` is added
-  per image only after the DenseAnalysis agent verifies the image tolerates it.
+  helper container (`docker run --rm` of the project image, labels
+  `wakey.owner/project/role=trash`): it may `mv` only a path inside the project's
+  **rw mounts** — never a read-only mount, never a mount root, never the wakey dir
+  or anything containing it — into `<project root>/.trash/<timestamp>/`, and every
+  other destination is refused. `--user $(id -u):$(id -g)` is added per image only
+  after the DenseAnalysis agent verifies the image tolerates it.
 - The HF cache is mounted read-only for jobs. Populating it (the
   `hf_offline_cache_miss` playbook) is its own job with the cache mounted
   read-write (`rw_by_family`) and the same guard checks.
@@ -479,14 +484,17 @@ it. **Nothing here is applied**; the user approves this diff together with phase
 
 **§6.1 Where wakey may write** — new sentence:
 
-> A container launched by the queue writes only under the project `data_root` from
-> its config (`/data/michael`), and only inside the declared `outputs`.
+> A queue container writes only to the rw mounts declared in the project config;
+> the wakey dir is never mounted.
 
 **§6.2 Deleting on the server** — new sentence:
 
 > Queue rows and job dirs are never deleted; finished rows move to
 > `state/archive/<yyyy-mm>/`. `.trash` moves of root-owned job outputs run through
-> a labelled helper container, because the host user cannot move them.
+> a labelled helper container, because the host user cannot move them. The helper
+> may `mv` only a path inside the project's rw mounts (never a mount root, never
+> the wakey dir) into `<project root>/.trash/<timestamp>/`, and nothing else; a
+> destination outside `.trash` is refused.
 
 **§6.3 Processes** — new sentence:
 
@@ -544,6 +552,11 @@ sections/paragraphs are added.
 > approved plan may be submitted without further approval, within
 > `gpus.max_concurrent`, the timeouts and the free-card rule. A new family or a
 > changed configuration needs a new approval. CPU-only smoke needs none.
+>
+> Agents never run `wakey project approve`; only the user does. The command
+> requires `--approval-text` with the user's exact words, records the session that
+> ran it (`DSH_SESSION_ID`, else `terminal`) in the plan and in the audit log, and
+> `wakey doctor` warns when a plan was approved from an agent session.
 
 ## 13. CLI signatures
 
@@ -562,9 +575,11 @@ Implemented in phase 1 (✅) and designed for later phases:
                       [--cpus N] [--memory 48g] [--shm 16g] [--force]
 ✅ wakey project show|validate [FILE] [--json]
 ✅ wakey project set container.prefix PREFIX [--file FILE]
-✅ wakey project approve --family F --cmd-file FILE [--gpus 0,1]
-                         --card-hours N [--seeds 0,1,2] --text "approval"
+✅ wakey project approve --family F --cmd-file FILE --approval-text "the user's exact words"
+                         [--gpus 0,1] --card-hours N [--seeds 0,1,2]
                          [--approved-by NAME] [--at ISO] [--file FILE]
+   (the approval text is required; the session that ran it is recorded in the plan
+    and the audit log, and doctor warns when it was an agent session)
 
 ✅ wakey submit --dry-run [--project-file FILE] [--remote HOST]
                (--cmd-file FILE | -- CMD [ARG...])
@@ -636,8 +651,14 @@ Implemented (phase 1):
   the per-family threshold, image, command syntax, env) and the free-card decision.
 - `src/wakey/project_probe.py` — read-only server probe for `project init`.
 - CLI `project init|show|validate|set|approve` and `submit --dry-run` with the plan
-  gate.
-- Tests: `tests/test_project.py` (58), `tests/test_preflight.py` (20).
+  gate; `project approve` requires the user's exact words and records the session.
+- `src/wakey/trash.py` — the `.trash` helper container: refusals for a path outside
+  the rw mounts, a mount root, the wakey dir, a bad timestamp, and a destination
+  outside `<project root>/.trash/<ts>/`.
+- `wakey doctor` — a `plans` row that warns when a plan approval came from an agent
+  session (`DSH_SESSION_ID` set) instead of a terminal.
+- Tests: `tests/test_project.py` (59), `tests/test_preflight.py` (20),
+  `tests/test_trash.py` (7); full suite 327 collected, 1 skipped on 3.12 and 3.10.
 
 Not implemented: queue state, dispatch, chains, `status`/`cancel`, MCP tools,
 daemon heartbeat in the stream + `daemon_dead`, `gpu_contended`, import/cutover.
@@ -646,8 +667,10 @@ diff in §12 is written but **not applied**.
 
 Open items for the user, and for the DenseAnalysis agent (`[verify]` above):
 
-1. The container prefix for DenseAnalysis (the live monitor keeps `^da_` until the
-   file exists), and the pinned ID of `colbert-quest:v6`.
+1. The pinned ID of `colbert-quest:v6` (the DenseAnalysis agent's `[verify]`
+   report), and the remaining `[verify]` paths below. The container prefix is
+   decided: `da_` — queue containers are told apart by the `wakey.*` labels, and
+   the live monitor's `^da_` pattern keeps matching during the changeover.
 2. Exact input/output paths per family, the BEIR collection path, and which
    scripts write shared aggregate outputs (per-job files or `append`?).
 3. Which `.npy` inputs lack sidecars, and whether any script hard-codes `/hf`

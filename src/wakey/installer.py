@@ -418,6 +418,27 @@ def uninstall(profile: Path, *, dry_run: bool = False) -> int:
     return 0
 
 
+def plan_approvals(path: Path) -> list[dict[str, str]]:
+    """Parse ``action=plan-approve`` lines from a wakey audit log."""
+    rows: list[dict[str, str]] = []
+    if not path.is_file():
+        return rows
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return rows
+    for line in lines:
+        if "action=plan-approve" not in line:
+            continue
+        fields: dict[str, str] = {}
+        for token in line.split():
+            key, sep, value = token.partition("=")
+            if sep and key in ("session", "target", "sha256"):
+                fields[key] = value
+        rows.append(fields)
+    return rows
+
+
 def doctor(profile: Path) -> int:
     """Check environment, profile rows, plugin load line and paths."""
     profile = Path(profile)
@@ -459,6 +480,16 @@ def doctor(profile: Path) -> int:
     stream = state.stream_path()
     report("OK" if stream.is_file() else "WARN", "stream",
            f"{stream}{'' if stream.is_file() else ' (no event has been published yet)'}")
+
+    approvals = plan_approvals(home / "audit.log")
+    agents = sorted({row.get("session", "") for row in approvals
+                     if row.get("session") and row["session"] != "terminal"})
+    if agents:
+        report("WARN", "plans",
+               f"{len(approvals)} plan approval(s), {len(agents)} from an agent session "
+               f"({', '.join(agents)}); only the user approves a plan")
+    elif approvals:
+        report("OK", "plans", f"{len(approvals)} plan approval(s), all from a terminal session")
 
     if not profile.is_dir():
         report("FAIL", "profile", f"{profile} is not a directory")

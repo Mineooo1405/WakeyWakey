@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
 import sys
 import time
@@ -12,6 +13,28 @@ from typing import Any
 from wakey import (__version__, digest as digest_mod, guard, installer, mcp_server, reap,
                    state, stream as stream_mod, supervisor)
 from wakey.util import pid_state
+
+
+def _one_line(text: str, limit: int = 400) -> str:
+    return " ".join(str(text).split())[:limit]
+
+
+def plan_audit_path() -> Path:
+    return state.home() / "audit.log"
+
+
+def _audit_plan_approval(family: str, digest: str, text: str, session: str) -> None:
+    """Append the approval to the laptop audit log, with the session that ran it."""
+    path = plan_audit_path()
+    line = (f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} session={session} "
+            f"action=plan-approve target=family={family} sha256={digest} "
+            f"text={_one_line(text)!r}\n")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(line)
+    except OSError as err:  # never lose the approval because the log is unwritable
+        print(f"project: could not append to {path}: {err}", file=sys.stderr)
 
 
 def _split_dash(argv: list[str]) -> tuple[list[str], list[str]]:
@@ -631,7 +654,8 @@ def cmd_project(argv: list[str]) -> int:
         parser.add_argument("--gpus", default="all")
         parser.add_argument("--card-hours", type=float, required=True)
         parser.add_argument("--seeds", default="0")
-        parser.add_argument("--text", default="", help="the approval message or decision id")
+        parser.add_argument("--approval-text", required=True, metavar="TEXT",
+                            help="the user's exact words; only the user runs this command")
         parser.add_argument("--approved-by", default="user")
         parser.add_argument("--at", default="", help="ISO time of the approval (UTC)")
         parser.add_argument("--file", default=None)
@@ -650,6 +674,7 @@ def cmd_project(argv: list[str]) -> int:
             print("project: pass --cmd-file with the exact command the plan approves",
                   file=sys.stderr)
             return 2
+        session = os.environ.get("DSH_SESSION_ID") or "terminal"
         try:
             gpus = _parse_gpu_flag(args.gpus) or []
             seeds = [int(item) for item in args.seeds.split(",") if item.strip()]
@@ -658,15 +683,17 @@ def cmd_project(argv: list[str]) -> int:
                 config, args.family, command, gpus,
                 card_hours=args.card_hours, seeds=seeds, approved_by=args.approved_by,
                 approved_at=args.at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                approval_text=args.text)
+                approval_text=args.approval_text, session=session)
             saved = project.save(path, updated)
         except (project.ProjectError, ValueError) as err:
             print(f"project: {err}", file=sys.stderr)
             return 2
         digest = project.job_config_hash(updated, command, gpus, args.family)
+        _audit_plan_approval(args.family, digest, args.approval_text, session)
         print(f"project file: {saved}")
         print(f"plan: {args.family}  config sha256 {digest}  {args.card_hours:g} card-hours  "
               f"seeds {seeds}")
+        print(f"approval: session {session} recorded in the audit log")
         print("approve: recorded (a changed command, image, env, mount or GPU set needs a new one)")
         return 0
 

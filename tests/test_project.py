@@ -407,22 +407,47 @@ def test_the_cli_sets_a_prefix_and_moves_the_old_one(tmp_path, capsys):
     assert cli.main(["project", "set", "gpus.allowed", "0", "--file", str(path)]) == 2
 
 
-def test_the_cli_records_a_plan_approval(tmp_path, capsys):
+def test_the_cli_records_a_plan_approval(tmp_path, capsys, monkeypatch):
     from wakey import cli
 
+    monkeypatch.setenv("WAKEY_HOME", str(tmp_path / "wakey-home"))
+    monkeypatch.setenv("DSH_SESSION_ID", "session-test-1")
     path = tmp_path / project.FILE_NAME
     project.save(path, DENSE)
     cmd = tmp_path / "cmd.json"
     cmd.write_text(json.dumps(COMMAND), encoding="utf-8")
     code = cli.main(["project", "approve", "--family", "train_e5_base",
                      "--cmd-file", str(cmd), "--gpus", "0,1", "--card-hours", "23.1",
-                     "--seeds", "0,1,2", "--text", "approved", "--file", str(path)])
+                     "--seeds", "0,1,2", "--approval-text", "approved: train e5-base",
+                     "--file", str(path)])
     assert code == 0
     out = capsys.readouterr().out
     assert "config sha256" in out and "23.1 card-hours" in out
+    assert "session session-test-1 recorded" in out
     saved = project.load(path)
+    plan = saved["plans"]["train_e5_base"]
+    assert plan["approval_text"] == "approved: train e5-base"
+    assert plan["approved_by_session"] == "session-test-1"
+    audit = (tmp_path / "wakey-home" / "audit.log").read_text(encoding="utf-8")
+    assert "session=session-test-1 action=plan-approve target=family=train_e5_base" in audit
+    assert "approved: train e5-base" in audit
     ok, reason = project.plan_check(saved, COMMAND, [0, 1], "train_e5_base")
     assert ok and "approved by user" in reason
+
+
+def test_the_cli_refuses_an_approval_without_the_users_words(tmp_path, capsys):
+    from wakey import cli
+
+    path = tmp_path / project.FILE_NAME
+    project.save(path, DENSE)
+    cmd = tmp_path / "cmd.json"
+    cmd.write_text(json.dumps(COMMAND), encoding="utf-8")
+    with pytest.raises(SystemExit) as caught:
+        cli.main(["project", "approve", "--family", "train_e5_base",
+                  "--cmd-file", str(cmd), "--card-hours", "23.1", "--file", str(path)])
+    assert caught.value.code == 2
+    assert "--approval-text" in capsys.readouterr().err
+    assert project.load(path)["plans"] == {}
 
 
 def test_source_has_no_hard_coded_container_prefixes():
