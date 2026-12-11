@@ -53,9 +53,17 @@ def probe(shell: Shell, *, repo: str = "", data_root: str = "",
             if line.isdigit():
                 gpu_ids.append(int(line))
 
-    rc, image_text = run("images", "docker images --format '{{.Repository}}:{{.Tag}}' "
+    rc, image_text = run("images", "docker images --format '{{.ID}} {{.Repository}}:{{.Tag}}' "
                                    "2>/dev/null | grep -v '<none>' | head -n 25")
-    images = [line.strip() for line in image_text.splitlines() if line.strip()] if rc == 0 else []
+    image_rows = []
+    if rc == 0:
+        for line in image_text.splitlines():
+            parts = line.split(None, 1)
+            if not parts:
+                continue
+            image_rows.append({"id": parts[0].strip(),
+                               "tag": parts[1].strip() if len(parts) > 1 else ""})
+    images = [row["tag"] for row in image_rows if row["tag"]]
 
     work = workdir
     if not work and repo:
@@ -68,5 +76,5 @@ def probe(shell: Shell, *, repo: str = "", data_root: str = "",
         work_exists = answer == "yes"
 
     return {"owner": owner, "data_root": root, "gpu_ids": sorted(set(gpu_ids)),
-            "images": images, "workdir": work, "workdir_exists": work_exists,
-            "probes": probes}
+            "images": images, "image_rows": image_rows, "workdir": work,
+            "workdir_exists": work_exists, "probes": probes}

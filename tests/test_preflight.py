@@ -9,17 +9,23 @@ from wakey import preflight, project
 
 
 DENSE = {
+    "version": 2,
     "project": "dense",
     "owner": "michael",
     "remote": "lab",
     "data_root": "/data/michael",
     "workdir": "/data/DenseAnalysis",
+    "container": {"prefix": "dense_"},
     "mounts": {
         "ro": ["/data/michael/DenseAnalysis:/data/DenseAnalysis",
                "/data/michael/logicol:/data/logicol"],
         "rw": ["/data/michael/DenseAnalysis/outputs:/data/DenseAnalysis/outputs"],
     },
-    "images": {"allow": ["colbert-quest:v6"]},
+    "gpus": {"allowed": [0, 1], "min_free_mib": 23000, "free_polls": 2,
+             "max_concurrent": 4},
+    "families": {"default": {"timeout_min": 60, "output_gb": 5},
+                 "smoke": {"timeout_min": 60, "output_gb": 2}},
+    "images": {"allow": ["9fc6ed1139f3"]},
     "inputs": ["/data/logicol/data/quest_text_w_id.jsonl"],
     "outputs": ["/data/DenseAnalysis/outputs/tmp/{job}"],
 }
@@ -51,7 +57,7 @@ def healthy(rules=None):
         ("docker image inspect", (0, "sha256:0123456789abcdef\n", "")),
         ("compile(open", (0, "", "")),
         ("nvidia-smi --query-gpu=index,uuid", (0,
-         "0, GPU-aaaa, 2000, 24576\n1, GPU-bbbb, 1900, 24576\n", "")),
+         "0, GPU-aaaa, 500, 24576\n1, GPU-bbbb, 400, 24576\n", "")),
         ("query-compute-apps", (0, "", "")),
     ])
 
@@ -133,9 +139,9 @@ def test_disk_uses_the_host_path_of_the_workdir():
 
 def test_missing_image_and_an_image_outside_the_allow_list():
     shell = healthy([("docker image inspect", (1, "", "Error: No such image"))])
-    finding = preflight.check_image(shell, config(), "colbert-quest:v6")[0]
+    finding = preflight.check_image(shell, config(), "9fc6ed1139f3")[0]
     assert finding["ok"] is False and "not on the server" in finding["detail"]
-    finding = preflight.check_image(shell, config(), "ubuntu:latest")[0]
+    finding = preflight.check_image(shell, config(), "colbert-quest:v6")[0]
     assert finding["ok"] is False and "images.allow" in finding["detail"]
 
 
@@ -186,7 +192,7 @@ def test_gpu_state_reads_cards_and_processes():
 
 
 def test_gpu_decision_free_busy_low_memory_and_cpu_only():
-    config_ = config(gpus={"allowed": "all", "min_free_mib": 20000})
+    config_ = config(gpus={"allowed": [0, 1, 2], "min_free_mib": 20000})
     cards = [
         {"index": 0, "uuid": "GPU-aaaa", "used_mib": 1000, "total_mib": 24576, "procs": []},
         {"index": 1, "uuid": "GPU-bbbb", "used_mib": 1000, "total_mib": 24576,
@@ -212,15 +218,17 @@ def test_gpu_decision_free_busy_low_memory_and_cpu_only():
 def test_run_builds_the_argv_and_reads_nothing_else():
     shell = healthy()
     result = preflight.run(shell, config(), ["python", "scripts/p311_colbert_smoke.py"], "p311",
-                           gpus=[0, 1], wakey_dir=WAKEY_DIR)
+                           gpus=[0, 1], wakey_dir=WAKEY_DIR, family="smoke")
     assert result["ok"] is True
     assert result["unchecked_command"] is False
+    assert result["family"] == "smoke" and result["timeout_min"] == 60
     argv = result["argv"]
     assert argv[:3] == ["run", "-d", "--name"]
-    assert "wakey-michael-dense-p311" in argv
+    assert "dense_p311" in argv
     assert '"device=0,1"' in argv
     assert "-v" in argv and "/data/michael/logicol:/data/logicol:ro" in argv
-    assert argv[-3:] == ["colbert-quest:v6", "python", "scripts/p311_colbert_smoke.py"]
+    assert argv[-3:] == ["9fc6ed1139f3", "python", "scripts/p311_colbert_smoke.py"]
+    assert "--cpus" not in argv and "--memory" not in argv
     forbidden = ("docker run", "mkdir", " rm ", "rm -", "docker rm", "docker stop", "nvidia-smi -r")
     for script in shell.scripts:
         assert not any(token in script for token in forbidden), script
@@ -236,12 +244,13 @@ def test_run_fails_when_a_check_fails_and_never_builds_argv():
 
 
 def test_run_refuses_mounts_that_expose_the_wakey_dir():
-    config_ = config(mounts={"ro": ["/data/michael:/data"]}, workdir="/data/DenseAnalysis")
-    result = preflight.run(FakeShell(), config_, ["python", "x.py"], "p311", gpus=[],
-                           wakey_dir=WAKEY_DIR)
+    config_ = config()
+    result = preflight.run(healthy(), config_, ["python", "x.py"], "p311", gpus=[],
+                           wakey_dir="/data/michael/DenseAnalysis/wakey")
     assert result["ok"] is False
     assert result["argv"] == []
-    assert any("would expose the wakey dir" in check["detail"] for check in result["checks"])
+    assert any("data_root as a whole" in check["detail"] or "wakey dir" in check["detail"]
+               for check in result["checks"])
 
 
 # ---------------------------------------------------------------------------
@@ -267,12 +276,14 @@ def test_submit_dry_run_prints_the_argv_and_never_writes_state(tmp_path, monkeyp
     cmd = tmp_path / "cmd.json"
     cmd.write_text(json.dumps(["python", "scripts/p311_colbert_smoke.py", "--help"]), encoding="utf-8")
     code = cli.main(["submit", "--dry-run", "--project-file", str(path), "--cmd-file", str(cmd),
-                     "--cpu-only", "--name", "smoke1"])
+                     "--cpu-only", "--name", "smoke1", "--family", "smoke"])
     out = capsys.readouterr().out
     assert code == 0
     assert "mode: dry run" in out
     assert "docker argv (not run):" in out
-    assert "wakey-michael-dense-smoke1" in out
+    assert "dense_smoke1" in out
+    assert "family: smoke" in out
+    assert "plan:" in out
     assert "--gpus" not in out
     assert "submit: preflight passed" in out
     assert not state.jobs_dir().exists() or not list(state.jobs_dir().iterdir())

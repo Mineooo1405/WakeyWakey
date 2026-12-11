@@ -1,7 +1,8 @@
-"""The project file schema: defaults, refusals, derived names and mounts."""
+"""The project file schema: defaults, refusals, container names, mounts, plans."""
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -9,49 +10,84 @@ from wakey import project
 
 
 DENSE = {
+    "version": 2,
     "project": "dense",
     "owner": "michael",
     "data_root": "/data/michael",
     "workdir": "/data/DenseAnalysis",
+    "container": {"prefix": "dense_",
+                  "legacy_patterns": [r"^da_(?P<job>[A-Za-z0-9_.-]+)$"]},
     "mounts": {
         "ro": ["/data/michael/DenseAnalysis:/data/DenseAnalysis",
-               "/data/michael/logicol:/data/logicol"],
+               "/data/michael/logicol:/data/logicol",
+               "/data/michael/.hf_cache:/hf"],
         "rw": ["/data/michael/DenseAnalysis/outputs:/data/DenseAnalysis/outputs"],
+        "rw_by_family": {"hf_cache": ["/data/michael/.hf_cache:/hf"]},
     },
-    "images": {"allow": ["colbert-quest:v6"]},
+    "gpus": {"allowed": [0, 1, 2, 3], "min_free_mib": 23000, "free_polls": 2,
+             "max_concurrent": 4},
+    "families": {"default": {"timeout_min": 60, "output_gb": 5},
+                 "train_e5_base": {"timeout_min": 960, "output_gb": 40},
+                 "hf_cache": {"timeout_min": 120, "output_gb": 10}},
+    "images": {"allow": ["9fc6ed1139f3"]},
 }
 
 
 def test_defaults_fill_the_whole_file():
     config = project.normalize({"project": "dense", "data_root": "/data/michael",
-                                "images": {"allow": ["colbert-quest:v6"]}})
-    assert config["version"] == project.VERSION
+                                "container": {"prefix": "dense_"},
+                                "mounts": {"ro": ["/data/michael/DenseAnalysis:/data/DenseAnalysis"]},
+                                "workdir": "/data/DenseAnalysis",
+                                "images": {"allow": ["9fc6ed1139f3"]}})
+    assert config["version"] == project.VERSION == 2
     assert config["owner"] == "michael"
-    assert config["workdir"] == "/data/michael"
-    assert config["mounts"] == {"ro": [{"host": "/data/michael", "target": "/data/michael",
-                                                "mode": "ro"}], "rw": []}
-    assert config["gpus"]["allowed"] == "all"
-    assert config["gpus"]["min_free_mib"] == 20000
-    assert config["gpus"]["free_polls"] == 2
-    assert config["gpus"]["timeout_min"] == 720
-    assert config["resources"] == {"cpus": "6", "memory": "48g", "shm": "16g"}
+    assert config["gpus"] == {"allowed": [], "min_free_mib": 20000, "free_polls": 2,
+                              "max_concurrent": 0}
+    assert config["resources"] == {}
     assert config["images"]["pull"] == "never"
-    assert config["min_free_gb"] == 50
+    assert config["disk"] == {"min_free_gb": 50.0, "headroom": 1.5}
+    assert config["families"] == {"default": {"timeout_min": 60, "output_gb": 5.0}}
+    assert config["default_family"] == "default"
+    assert config["plans"] == {}
     assert config["migration"]["mode"] == "shadow"
-    assert config["legacy_patterns"] == []
+    assert config["migration"]["cron_contains"] == "watcher_guard.sh"
+    assert config["container"]["legacy_patterns"] == []
 
 
 def test_workdir_defaults_to_the_repo_directory_name():
-    config = project.normalize({"project": "dense", "data_root": "/data/michael",
-                                "repo": r"D:\workspace\DenseAnalysis",
-                                "images": {"allow": ["x:1"]}})
+    config = project.normalize({**DENSE, "repo": r"D:\workspace\DenseAnalysis",
+                                "workdir": "",
+                                "mounts": {"ro": ["/data/michael/DenseAnalysis:"
+                                                  "/data/michael/DenseAnalysis"]}})
     assert config["workdir"] == "/data/michael/DenseAnalysis"
+
+
+def test_invisible_default_workdir_is_refused_not_silently_mounted():
+    with pytest.raises(project.ProjectError) as caught:
+        project.normalize({**DENSE, "repo": "Elsewhere", "workdir": ""})
+    assert "is not visible through any mount" in str(caught.value)
+
+
+def test_version_one_is_refused_with_the_migration_path():
+    with pytest.raises(project.ProjectError) as caught:
+        project.normalize({**DENSE, "version": 1})
+    assert "regenerate the file with `wakey project init --container-prefix" in str(caught.value)
 
 
 @pytest.mark.parametrize("patch, message", [
     ({"project": "Dense Analysis"}, "project must match"),
+    ({"container": {"prefix": ""}}, "container.prefix is required"),
+    ({"container": {"prefix": "dense"}}, "ends with _ or -"),
+    ({"container": {"prefix": "Dense_"}}, "ends with _ or -"),
     ({"images": {"allow": []}}, "images.allow must list at least one image"),
-    ({"images": {"allow": ["x:1"], "pull": "always"}}, "images.pull must be one of never"),
+    ({"images": {"allow": ["colbert-quest:v6"]}}, "is not an image ID"),
+    ({"images": {"allow": ["9fc6ed1139f3"], "pull": "always"}}, "images.pull must be one of never"),
+    ({"families": {"default": {"timeout_min": 0, "output_gb": 1}}}, "timeout_min must be 1..10080"),
+    ({"families": {"default": {"timeout_min": 10, "output_gb": -1}}}, "output_gb"),
+    ({"families": {}, "default_family": "default"}, "families must be a non-empty object"),
+    ({"default_family": "ghost"}, "names no family"),
+    ({"families": {"default": {"timeout_min": 10, "output_gb": 1, "image": "2a3b4c5d6e7f"}}},
+     "is not in images.allow"),
     ({"resources": {"memory": "48g", "shm": "64g"}}, "shm must not exceed"),
     ({"resources": {"cpus": "0"}}, "resources.cpus"),
     ({"gpus": {"min_free_mib": 0, "free_polls": 0}}, "free_polls must be 1..10"),
@@ -59,47 +95,110 @@ def test_workdir_defaults_to_the_repo_directory_name():
     ({"data_root": "/data/../etc"}, "must not contain"),
     ({"env": {"bad key": "1"}}, "invalid env key"),
     ({"env": {"A": "1"}, "env_whitelist": ["B"]}, "not in env_whitelist"),
-    ({"legacy_patterns": ["^da_"]}, "needs a (?P<job>...) group"),
-    ({"legacy_patterns": ["^da_(?P<job>[a-z"]}, "bad regex"),
+    ({"container": {"prefix": "dense_", "legacy_patterns": ["^da_"]}},
+     "needs a (?P<job>...) group"),
+    ({"container": {"prefix": "dense_", "legacy_patterns": ["^da_(?P<job>[a-z"]}}, "bad regex"),
     ({"migration": {"mode": "owner-please"}}, "migration.mode"),
+    ({"plans": {"default": {"config_sha256": "short"}}}, "sha256 hex digest"),
+    ({"plans": {"ghost": {"config_sha256": "a" * 64}}}, "names no family"),
 ])
 def test_invalid_files_are_refused(patch, message):
-    raw = {"project": "dense", "data_root": "/data/michael", "images": {"allow": ["x:1"]}}
+    raw = dict(DENSE)
     raw.update(patch)
     with pytest.raises(project.ProjectError) as caught:
         project.normalize(raw)
     assert message in str(caught.value)
 
 
-def test_container_names_and_the_derived_pattern_round_trip():
+# ---------------------------------------------------------------------------
+# container names: a per-project prefix, never derived
+# ---------------------------------------------------------------------------
+
+def test_container_names_come_from_the_configured_prefix():
     config = project.normalize(DENSE)
-    assert project.name_prefix(config) == "wakey-michael-dense-"
-    assert project.container_name(config, "p311") == "wakey-michael-dense-p311"
-    regex = project.container_regex(config)
-    assert regex == r"^wakey\-michael\-dense\-(?P<job>[A-Za-z0-9_.-]+)$"
-    assert project.job_from_container(config, "wakey-michael-dense-p311") == "p311"
+    assert project.name_prefix(config) == "dense_"
+    assert project.container_name(config, "p311") == "dense_p311"
+    assert project.container_regex(config) == r"^dense_(?P<job>[A-Za-z0-9_.-]+)$"
+    assert project.job_from_container(config, "dense_p311") == "p311"
     assert project.job_from_container(config, "da_colbert_smoke") is None
-    assert project.job_from_container(config, "wakey-michael-other-x") is None
+    assert project.job_from_container(config, "wakey-michael-dense-p311") is None
+
+
+def test_match_patterns_are_the_prefix_then_legacy_names():
+    config = project.normalize(DENSE)
+    patterns = project.match_patterns(config)
+    assert patterns[0] == r"^dense_(?P<job>[A-Za-z0-9_.-]+)$"
+    assert patterns[1] == r"^da_(?P<job>[A-Za-z0-9_.-]+)$"
 
 
 def test_legacy_patterns_stay_watch_only():
-    config = project.normalize({**DENSE,
-                                "legacy_patterns": [r"^da_(?P<job>[A-Za-z0-9_.-]+)$"]})
+    config = project.normalize(DENSE)
     assert project.legacy_job(config, "da_colbert_smoke") == "colbert_smoke"
-    assert project.legacy_job(config, "wakey-michael-dense-x") is None
+    assert project.legacy_job(config, "dense_colbert_smoke") is None
 
 
-def test_effective_gpus_and_max_concurrent():
+def test_setting_a_prefix_moves_the_old_one_to_legacy():
+    config = project.normalize(DENSE)
+    updated = project.set_container_prefix(config, "dense_analysis_")
+    assert updated["container"]["prefix"] == "dense_analysis_"
+    assert r"^dense_(?P<job>[A-Za-z0-9_.-]+)$" in updated["container"]["legacy_patterns"]
+    assert project.container_name(updated, "p311") == "dense_analysis_p311"
+    assert project.legacy_job(updated, "dense_p311") == "p311"
+    with pytest.raises(project.ProjectError):
+        project.set_container_prefix(updated, "Bad Prefix")
+
+
+def test_a_job_name_that_breaks_the_docker_name_is_refused():
+    config = project.normalize({**DENSE, "container": {"prefix": "d" * 30 + "_"}})
+    with pytest.raises(project.ProjectError) as caught:
+        project.container_name(config, "x" * 40)
+    assert "valid docker name" in str(caught.value)
+
+
+# ---------------------------------------------------------------------------
+# GPUs, families, disk
+# ---------------------------------------------------------------------------
+
+def test_effective_gpus_are_declared_and_must_exist():
     config = project.normalize(DENSE)
     assert project.effective_gpus(config, [3, 1, 2, 0]) == [0, 1, 2, 3]
     assert project.max_concurrent(config, [0, 1, 2, 3]) == 4
-    explicit = project.normalize({**DENSE, "gpus": {"allowed": [2, 3], "max_concurrent": 1}})
+    explicit = project.normalize({**DENSE, "gpus": {"allowed": [2, 3]}})
     assert project.effective_gpus(explicit, [0, 1, 2, 3]) == [2, 3]
-    assert project.max_concurrent(explicit, [0, 1, 2, 3]) == 1
+    assert project.max_concurrent(explicit, [0, 1, 2, 3]) == 2
     with pytest.raises(project.ProjectError) as caught:
         project.effective_gpus(explicit, [0, 1])
     assert "that the server does not have" in str(caught.value)
+    none = project.normalize({**DENSE, "gpus": {"allowed": []}})
+    with pytest.raises(project.ProjectError) as caught:
+        project.effective_gpus(none, [0, 1])
+    assert "no usable card" in str(caught.value)
 
+
+def test_families_carry_their_own_timeout_and_output_estimate():
+    config = project.normalize(DENSE)
+    assert project.timeout_for(config, "train_e5_base") == 960
+    assert project.timeout_for(config) == 60
+    assert project.disk_threshold_gb(config) == 50 + 1.5 * 5
+    assert project.disk_threshold_gb(config, "train_e5_base") == 50 + 1.5 * 40
+    with pytest.raises(project.ProjectError) as caught:
+        project.timeout_for(config, "ghost")
+    assert "unknown job family" in str(caught.value)
+
+
+def test_a_family_may_pin_its_own_image():
+    config = project.normalize({**DENSE,
+                                "images": {"allow": ["9fc6ed1139f3", "f4fd45efe541"]},
+                                "families": {"default": {"timeout_min": 10, "output_gb": 1},
+                                             "qwen": {"timeout_min": 10, "output_gb": 1,
+                                                      "image": "f4fd45efe541"}}})
+    assert project.image_for(config, "qwen") == "f4fd45efe541"
+    assert project.image_for(config) == "9fc6ed1139f3"
+
+
+# ---------------------------------------------------------------------------
+# mounts
+# ---------------------------------------------------------------------------
 
 def test_explicit_mounts_let_the_container_path_differ_from_the_host():
     config = project.normalize(DENSE)
@@ -107,25 +206,32 @@ def test_explicit_mounts_let_the_container_path_differ_from_the_host():
         "/data/michael/DenseAnalysis/scripts/p311.py"
     assert project.host_path(config, "/data/logicol/data/x.jsonl") == \
         "/data/michael/logicol/data/x.jsonl"
-    assert project.host_path(config, "/data/DenseAnalysis/outputs/tmp/j1") == \
-        "/data/michael/DenseAnalysis/outputs/tmp/j1"
+    assert project.host_path(config, "/hf/hub/models") == "/data/michael/.hf_cache/hub/models"
     assert project.host_path(config, "/data/elsewhere/x") is None
 
 
-def test_a_workdir_outside_data_root_needs_mounts():
+def test_mounting_data_root_itself_is_refused():
     with pytest.raises(project.ProjectError) as caught:
-        project.normalize({"project": "dense", "data_root": "/data/michael",
-                           "workdir": "/data/DenseAnalysis", "images": {"allow": ["x:1"]}})
-    assert "must be inside data_root" in str(caught.value)
+        project.normalize({**DENSE, "mounts": {"ro": ["/data/michael:/data"]}})
+    assert "is data_root itself" in str(caught.value)
+
+
+def test_a_mount_host_outside_data_root_is_refused():
+    with pytest.raises(project.ProjectError) as caught:
+        project.normalize({**DENSE, "mounts": {"ro": ["/data/other:/data"]}})
+    assert "is outside data_root" in str(caught.value)
+
+
+def test_the_workdir_must_be_visible_through_a_mount():
     with pytest.raises(project.ProjectError) as caught:
         project.normalize({**DENSE, "workdir": "/data/not-mounted"})
     assert "not visible through any mount" in str(caught.value)
 
 
 @pytest.mark.parametrize("mounts, message", [
-    ({"ro": ["/data/michael:/"]}, "mounting / is never allowed"),
-    ({"ro": ["/data/a:/x", "/data/b:/x"]}, "share the container path /x"),
-    ({"rw": ["/data/x:relative"]}, "absolute server path"),
+    ({"ro": ["/data/michael/x:/"]}, "mounting / is never allowed"),
+    ({"ro": ["/data/michael/a:/x", "/data/michael/b:/x"]}, "share the container path /x"),
+    ({"rw": ["/data/michael/x:relative"]}, "absolute server path"),
     ({"ro": "not-a-list"}, "must be a list"),
 ])
 def test_mount_refusals(mounts, message):
@@ -135,29 +241,42 @@ def test_mount_refusals(mounts, message):
     assert message in str(caught.value)
 
 
-def test_a_single_path_mount_targets_itself():
-    config = project.normalize({**DENSE, "mounts": {"ro": ["/data/michael/DenseAnalysis"]},
-                                "workdir": "/data/michael/DenseAnalysis"})
-    assert config["mounts"]["ro"][0] == {"host": "/data/michael/DenseAnalysis",
-                                         "target": "/data/michael/DenseAnalysis", "mode": "ro"}
-    assert project.host_path(config, "/data/michael/DenseAnalysis/x") == \
-        "/data/michael/DenseAnalysis/x"
+def test_no_mounts_at_all_is_refused():
+    with pytest.raises(project.ProjectError) as caught:
+        project.normalize({**DENSE, "mounts": {}})
+    assert "never mounts data_root as a whole" in str(caught.value)
 
 
 def test_mount_specs_refuse_anything_that_exposes_the_wakey_dir():
     wakey_dir = "/data/michael/wakeywakey"
     config = project.normalize(DENSE)
     specs = project.mount_specs(config, wakey_dir, "p311")
-    assert [spec["mode"] for spec in specs] == ["ro", "ro", "rw"]
-    exposed = project.normalize({**DENSE, "mounts": {"ro": ["/data/michael:/data"]}})
+    assert [spec["mode"] for spec in specs] == ["ro", "ro", "ro", "rw"]
+    exposed = project.normalize({**DENSE, "mounts": {
+        "ro": ["/data/michael/DenseAnalysis:/data/DenseAnalysis"],
+        "rw": ["/data/michael/wakeywakey/outputs:/data/out"]},
+        "workdir": "/data/DenseAnalysis"})
     with pytest.raises(project.ProjectError) as caught:
         project.mount_specs(exposed, wakey_dir, "p311")
     assert "would expose the wakey dir" in str(caught.value)
     inside = project.normalize({**DENSE, "mounts": {
         "ro": ["/data/michael/DenseAnalysis:/data/DenseAnalysis"],
-        "rw": ["/data/michael/wakeywakey/state:/data/state"]}})
+        "rw": ["/data/michael/wakeywakey/state:/data/state"]},
+        "workdir": "/data/DenseAnalysis"})
     with pytest.raises(project.ProjectError):
         project.mount_specs(inside, wakey_dir, "p311")
+
+
+def test_rw_by_family_is_read_write_only_for_that_family():
+    config = project.normalize(DENSE)
+    warm = {spec["target"]: spec["mode"]
+            for spec in project.mount_specs(config, "/data/michael/wakeywakey", "pop",
+                                            "hf_cache")}
+    assert warm["/hf"] == "rw"
+    assert warm["/data/DenseAnalysis"] == "ro"
+    cold = {spec["target"]: spec["mode"]
+            for spec in project.mount_specs(config, "/data/michael/wakeywakey", "job")}
+    assert cold["/hf"] == "ro"
 
 
 def test_mount_specs_substitute_the_job_and_keep_argv_order():
@@ -170,28 +289,92 @@ def test_mount_specs_substitute_the_job_and_keep_argv_order():
                         "target": "/data/DenseAnalysis/out/p311", "mode": "rw"}
 
 
-def test_docker_argv_is_exact():
-    config = project.normalize({**DENSE, "env": {"HF_HOME": "/data/hf"},
+# ---------------------------------------------------------------------------
+# docker argv
+# ---------------------------------------------------------------------------
+
+def test_docker_argv_is_exact_and_has_no_invented_caps():
+    config = project.normalize({**DENSE, "env": {"HF_HOME": "/hf"},
                                 "env_whitelist": ["HF_HOME"]})
     argv = project.docker_argv(config, ["python", "scripts/p311.py"], "p311", [2, 3],
                                "/data/michael/wakeywakey")
     assert argv == [
-        "run", "-d", "--name", "wakey-michael-dense-p311",
+        "run", "-d", "--name", "dense_p311",
         "--label", "wakey.owner=michael", "--label", "wakey.project=dense",
         "--label", "wakey.job=p311",
         "--gpus", '"device=2,3"',
-        "--cpus", "6", "--memory", "48g", "--shm-size", "16g", "--pull=never",
+        "--pull=never",
         "-v", "/data/michael/DenseAnalysis:/data/DenseAnalysis:ro",
         "-v", "/data/michael/logicol:/data/logicol:ro",
+        "-v", "/data/michael/.hf_cache:/hf:ro",
         "-v", "/data/michael/DenseAnalysis/outputs:/data/DenseAnalysis/outputs:rw",
         "-w", "/data/DenseAnalysis",
-        "-e", "HF_HOME=/data/hf",
-        "colbert-quest:v6", "python", "scripts/p311.py",
+        "-e", "HF_HOME=/hf",
+        "9fc6ed1139f3", "python", "scripts/p311.py",
     ]
+    assert "--cpus" not in argv and "--memory" not in argv
     cpu = project.docker_argv(config, ["python", "x.py"], "p311", [],
                               "/data/michael/wakeywakey")
     assert "--gpus" not in cpu
 
+
+def test_measured_resource_caps_are_emitted_when_declared():
+    config = project.normalize({**DENSE, "resources": {"cpus": "6", "memory": "48g",
+                                                       "shm": "16g"}})
+    argv = project.docker_argv(config, ["python", "x.py"], "p311", [], "/d/wakey")
+    assert ["--cpus", "6"] == argv[argv.index("--cpus"):argv.index("--cpus") + 2]
+    assert "--memory" in argv and "--shm-size" in argv
+
+
+# ---------------------------------------------------------------------------
+# plan-level GPU approval
+# ---------------------------------------------------------------------------
+
+COMMAND = ["python", "scripts/p179.py", "--tag", "e5base_s0"]
+
+
+def test_cpu_only_needs_no_plan():
+    config = project.normalize(DENSE)
+    ok, reason = project.plan_check(config, COMMAND, [], "train_e5_base")
+    assert ok and "no plan needed" in reason
+
+
+def test_a_gpu_job_without_a_plan_is_refused():
+    config = project.normalize(DENSE)
+    ok, reason = project.plan_check(config, COMMAND, [0, 1], "train_e5_base")
+    assert not ok
+    assert "no approved plan" in reason
+    assert "config sha256" in reason
+
+
+def test_a_matching_plan_approves_and_a_changed_config_does_not():
+    config = project.normalize(DENSE)
+    approved = project.approve_plan(config, "train_e5_base", COMMAND, [0, 1],
+                                    card_hours=23.1, seeds=[0, 1, 2], approved_by="user",
+                                    approved_at="2026-12-11T03:00:00Z",
+                                    approval_text="approved after shadow")
+    assert approved["plans"]["train_e5_base"]["card_hours"] == 23.1
+    ok, reason = project.plan_check(approved, COMMAND, [0, 1], "train_e5_base")
+    assert ok and "approved by user" in reason
+    changed = [*COMMAND, "--lr", "2e-5"]
+    ok, reason = project.plan_check(approved, changed, [0, 1], "train_e5_base")
+    assert not ok and "config changed" in reason
+    ok, reason = project.plan_check(approved, COMMAND, [0, 1, 2], "train_e5_base")
+    assert not ok and "config changed" in reason
+
+
+def test_the_config_hash_covers_image_env_mounts_and_cards():
+    config = project.normalize(DENSE)
+    base = project.job_config_hash(config, COMMAND, [0, 1], "train_e5_base")
+    assert base == project.job_config_hash(config, COMMAND, [1, 0], "train_e5_base")
+    other = project.normalize({**DENSE, "env": {"HF_HUB_OFFLINE": "1"},
+                               "env_whitelist": ["HF_HUB_OFFLINE"]})
+    assert project.job_config_hash(other, COMMAND, [0, 1], "train_e5_base") != base
+
+
+# ---------------------------------------------------------------------------
+# files and the CLI
+# ---------------------------------------------------------------------------
 
 def test_save_load_and_the_cli_validate(tmp_path, capsys):
     from wakey import cli
@@ -199,11 +382,61 @@ def test_save_load_and_the_cli_validate(tmp_path, capsys):
     path = tmp_path / project.FILE_NAME
     project.save(path, DENSE)
     text = json.loads(path.read_text(encoding="utf-8"))
-    assert text["mounts"]["ro"][0]["target"] == "/data/DenseAnalysis"
+    assert text["container"]["prefix"] == "dense_"
+    assert text["families"]["train_e5_base"]["timeout_min"] == 960
     assert cli.main(["project", "validate", str(path)]) == 0
     captured = capsys.readouterr()
     assert "project: OK" in captured.out
-    assert "mounts: /data/michael/DenseAnalysis:/data/DenseAnalysis:ro" in captured.out
+    assert "container: dense_<job>" in captured.out
     broken = tmp_path / "broken.json"
     broken.write_text("{", encoding="utf-8")
     assert cli.main(["project", "validate", str(broken)]) == 2
+
+
+def test_the_cli_sets_a_prefix_and_moves_the_old_one(tmp_path, capsys):
+    from wakey import cli
+
+    path = tmp_path / project.FILE_NAME
+    project.save(path, DENSE)
+    assert cli.main(["project", "set", "container.prefix", "dense_v2_",
+                     "--file", str(path)]) == 0
+    saved = project.load(path)
+    assert saved["container"]["prefix"] == "dense_v2_"
+    assert r"^dense_(?P<job>[A-Za-z0-9_.-]+)$" in saved["container"]["legacy_patterns"]
+    assert "container: dense_v2_<job>" in capsys.readouterr().out
+    assert cli.main(["project", "set", "gpus.allowed", "0", "--file", str(path)]) == 2
+
+
+def test_the_cli_records_a_plan_approval(tmp_path, capsys):
+    from wakey import cli
+
+    path = tmp_path / project.FILE_NAME
+    project.save(path, DENSE)
+    cmd = tmp_path / "cmd.json"
+    cmd.write_text(json.dumps(COMMAND), encoding="utf-8")
+    code = cli.main(["project", "approve", "--family", "train_e5_base",
+                     "--cmd-file", str(cmd), "--gpus", "0,1", "--card-hours", "23.1",
+                     "--seeds", "0,1,2", "--text", "approved", "--file", str(path)])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "config sha256" in out and "23.1 card-hours" in out
+    saved = project.load(path)
+    ok, reason = project.plan_check(saved, COMMAND, [0, 1], "train_e5_base")
+    assert ok and "approved by user" in reason
+
+
+def test_source_has_no_hard_coded_container_prefixes():
+    """Container names are a per-project input; the code must not name one."""
+    import re
+
+    offenders = []
+    root = Path(__file__).resolve().parents[1] / "src" / "wakey"
+    for path in sorted(root.glob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        for literal, pattern in (("da_", r"\bda_[a-z0-9]"),
+                                 ("dense_", r"\bdense_"),
+                                 ("wakey-michael-", r"wakey-michael-")):
+            match = re.search(pattern, text)
+            if match:
+                offenders.append(f"{path.name}: {literal} at {match.start()}")
+    assert offenders == []

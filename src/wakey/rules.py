@@ -9,14 +9,14 @@ Schema::
 
     {
       "project": "denseanalysis",
-      "name_regex": "^da_",
+      "name_regex": "^proj_",
       "exclude": ["ejpark_cl"],
       "poll": 60,
-      "target": "da_orchestrator",
+      "target": "job_orchestrator",
       "cap_per_rule_per_hour": 3,
       "status_file": "/data/michael/runlogs/queue_status.tsv",
       "job_log_glob": "/data/michael/runlogs/jobs/{job}.log",
-      "container_to_job": "strip prefix da_",
+      "container_to_job": "strip the configured container prefix",
       "rules": {
         "queue_empty": {"enabled": true, "empty_min": 10},
         "stall": {"enabled": true, "stall_min": 30},

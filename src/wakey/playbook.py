@@ -60,7 +60,7 @@ ESCALATE_TEXT = ("[wakey] escalate: the playbook for this job is used up.\n"
 MODES = ("report", "fix_and_rerun")
 PLACEHOLDERS = ("container", "job", "log", "rule", "label", "attempt", "max_attempts")
 DEFAULT_MAX_ATTEMPTS = 2
-# Smoke runs as da_smoke_<job>, which the project monitor also matches: without
+# Smoke runs as smoke_<job>, which the project monitor also matches: without
 # this they would get their own attempt budget and a second automatic fix.
 DEFAULT_EXCLUDE_JOBS = ("smoke_*",)
 DEFAULT_MAX_TOTAL_ATTEMPTS = 2
@@ -177,7 +177,7 @@ def job_excluded(event: dict[str, Any], exclude_jobs: list[str] | tuple[str, ...
     """True when the project job matches an exclude glob (default ``smoke_*``).
 
     Checked on ``job_name`` (the project job), never on the monitor id: a smoke
-    run is ``da_smoke_<job>`` -> ``smoke_<job>``.
+    run is ``smoke_<job>`` -> ``smoke_<job>``.
     """
     patterns = list(DEFAULT_EXCLUDE_JOBS if exclude_jobs is None else exclude_jobs)
     job = event_values(event, 0, 0).get("job") or ""
@@ -284,8 +284,8 @@ SAMPLE_EVENT: dict[str, Any] = {
     "project": "dense",
     "target": "workspace:D:\\workspace\\CD-QueryPredict",
     "log": "/data/michael/runlogs/jobs/grid_1e4_005.log",
-    "evidence": {"container": "da_grid_1e4_005", "exit_code": 1, "status": "exited"},
-    "containers": ["da_grid_1e4_005"],
-    "digest": ("[wakey] container_exited da_grid_1e4_005 exit=1 [shape_mismatch]: "
+    "evidence": {"container": "grid_1e4_005", "exit_code": 1, "status": "exited"},
+    "containers": ["grid_1e4_005"],
+    "digest": ("[wakey] container_exited grid_1e4_005 exit=1 [shape_mismatch]: "
                "RuntimeError: shape [768] vs [1024]"),
 }

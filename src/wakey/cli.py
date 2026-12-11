@@ -245,12 +245,12 @@ def cmd_playbook(argv: list[str]) -> int:
         event["project"] = args.project or event.get("project") or ""
         if args.sample == "early_error":
             event.update({"rule": "early_error", "label": "early_error", "seq": 52,
-                          "digest": "[wakey] early_error in da_grid_1e4_005: "
+                          "digest": "[wakey] early_error in grid_1e4_005: "
                                     "RuntimeError: shape [768] vs [1024]"})
         elif args.sample == "queue_empty":
             event.update({"rule": "queue_empty", "label": "queue_empty", "seq": 53,
                           "containers": [], "evidence": {"idle_min": 11.0},
-                          "digest": "[wakey] queue_empty: no ^da_ container for 11 min "
+                          "digest": "[wakey] queue_empty: no ^<prefix> container for 11 min "
                                     "(watcher drained)"})
     rule = str(event.get("rule") or "")
     label = str(event.get("label") or event.get("type") or "")
@@ -410,7 +410,7 @@ def cmd_project(argv: list[str]) -> int:
     from wakey import project
 
     if not argv or argv[0] in ("-h", "--help", "help"):
-        print("usage: wakey project init|show|validate [options]")
+        print("usage: wakey project init|show|validate|set|approve [options]")
         return 0
     action, rest = argv[0], argv[1:]
     if action == "init":
@@ -420,11 +420,15 @@ def cmd_project(argv: list[str]) -> int:
         parser.add_argument("--file", default=None,
                             help="where to write wakey.project.json (default: <repo>/)")
         parser.add_argument("--remote", default=None, metavar="HOST")
+        parser.add_argument("--container-prefix", required=True, metavar="PREFIX",
+                            help="container name prefix for this project, e.g. proj_ "
+                                 "(required: never derived, never shared with another project)")
         parser.add_argument("--data-root", default="")
         parser.add_argument("--workdir", default="")
         parser.add_argument("--target", default="")
         parser.add_argument("--gpus", default="all", help="all, none, or e.g. 2,3")
-        parser.add_argument("--images", default="", help="comma-separated image tags already on the server")
+        parser.add_argument("--images", default="",
+                            help="comma-separated image IDs (sha256:… or the 12-hex id)")
         parser.add_argument("--inputs", action="append", default=[])
         parser.add_argument("--outputs", action="append", default=[])
         parser.add_argument("--caches", action="append", default=[])
@@ -432,12 +436,23 @@ def cmd_project(argv: list[str]) -> int:
                             help="read-only mount; the default target is the same path")
         parser.add_argument("--mount-rw", action="append", default=[], metavar="HOST[:TARGET]",
                             help="read-write mount for outputs or caches")
+        parser.add_argument("--mount-rw-family", action="append", default=[],
+                            metavar="FAMILY:HOST[:TARGET]",
+                            help="read-write mount only for one job family (e.g. hf cache)")
+        parser.add_argument("--family", action="append", default=[], metavar="NAME:TIMEOUT_MIN:OUTPUT_GB",
+                            help="job family with its own timeout (2x measured) and output size")
+        parser.add_argument("--default-family", default="default")
         parser.add_argument("--env", action="append", default=[], metavar="KEY=VALUE")
         parser.add_argument("--env-whitelist", action="append", default=[], metavar="KEY")
         parser.add_argument("--legacy-pattern", action="append", default=[],
                             help="watch-only container regex with a (?P<job>...) group")
+        parser.add_argument("--min-free-mib", type=int, default=23000)
+        parser.add_argument("--max-concurrent", type=int, default=4)
         parser.add_argument("--min-free-gb", type=int, default=None)
-        parser.add_argument("--timeout-min", type=int, default=None)
+        parser.add_argument("--disk-headroom", type=float, default=1.5)
+        parser.add_argument("--cpus", default="", help="optional cap, only after measuring")
+        parser.add_argument("--memory", default="", help="optional cap, only after measuring")
+        parser.add_argument("--shm", default="", help="optional --shm-size")
         parser.add_argument("--force", action="store_true")
         args = parser.parse_args(rest)
 
@@ -465,9 +480,9 @@ def cmd_project(argv: list[str]) -> int:
             return 1
 
         if args.gpus == "all":
-            gpus: Any = "all"
-        elif args.gpus in ("none", "", "0"):
-            gpus = [] if args.gpus in ("none", "") else [0]
+            gpus: Any = list(probed["gpu_ids"])
+        elif args.gpus in ("none", ""):
+            gpus = []
         else:
             try:
                 gpus = [int(item) for item in args.gpus.split(",") if item.strip()]
@@ -475,21 +490,39 @@ def cmd_project(argv: list[str]) -> int:
                 print(f"project: --gpus must be 'all', 'none' or indices, got {args.gpus!r}",
                       file=sys.stderr)
                 return 2
-        if gpus == "all" and probed["gpu_ids"]:
-            gpus = list(probed["gpu_ids"])
 
         images = [item.strip() for item in args.images.split(",") if item.strip()]
         if not images:
-            pool = [item for item in probed["images"] if project_name in item.split(":")[0].lower()]
-            if len(pool) == 1:
-                images = pool
-            elif probed["images"]:
-                print("project: pass --images, candidates on the server: "
-                      + ", ".join(probed["images"][:10]), file=sys.stderr)
+            print("project: pass --images with pinned image IDs; on the server:",
+                  file=sys.stderr)
+            for row in probed.get("image_rows") or []:
+                print(f"  {row['id']}  {row['tag']}", file=sys.stderr)
+            return 2
+
+        families: dict[str, Any] = {}
+        for item in args.family:
+            parts = item.split(":")
+            if len(parts) != 3:
+                print(f"project: --family expects NAME:TIMEOUT_MIN:OUTPUT_GB, got {item!r}",
+                      file=sys.stderr)
                 return 2
-            else:
-                print("project: no images found on the server; pass --images", file=sys.stderr)
+            name, timeout, output = parts
+            try:
+                families[name] = {"timeout_min": int(timeout), "output_gb": float(output)}
+            except ValueError:
+                print(f"project: --family numbers are wrong in {item!r}", file=sys.stderr)
                 return 2
+        if not families:
+            families = {args.default_family: {"timeout_min": 60, "output_gb": 5}}
+
+        rw_by_family: dict[str, list[str]] = {}
+        for item in args.mount_rw_family:
+            family, _, spec = item.partition(":")
+            if not family or not spec:
+                print(f"project: --mount-rw-family expects FAMILY:HOST[:TARGET], got {item!r}",
+                      file=sys.stderr)
+                return 2
+            rw_by_family.setdefault(family, []).append(spec)
 
         env: dict[str, str] = {}
         for item in args.env:
@@ -498,6 +531,12 @@ def cmd_project(argv: list[str]) -> int:
                 return 2
             key, value = item.split("=", 1)
             env[key.strip()] = value
+
+        resources: dict[str, str] = {}
+        for name in ("cpus", "memory", "shm"):
+            value = getattr(args, name)
+            if value:
+                resources[name] = value
 
         config: dict[str, Any] = {
             "version": project.VERSION,
@@ -508,22 +547,28 @@ def cmd_project(argv: list[str]) -> int:
             "target": args.target,
             "data_root": probed["data_root"],
             "workdir": args.workdir or probed["workdir"] or probed["data_root"],
-            "mounts": {"ro": args.mount_ro, "rw": args.mount_rw},
-            "resources": {"cpus": "6", "memory": "48g", "shm": "16g"},
-            "gpus": {"allowed": gpus, "min_free_mib": 20000, "free_polls": 2,
-                     "max_concurrent": 0,
-                     "timeout_min": args.timeout_min or 720},
+            "container": {"prefix": args.container_prefix,
+                          "legacy_patterns": args.legacy_pattern},
+            "mounts": {"ro": args.mount_ro, "rw": args.mount_rw,
+                       "rw_by_family": rw_by_family},
+            "resources": resources,
+            "gpus": {"allowed": gpus, "min_free_mib": args.min_free_mib, "free_polls": 2,
+                     "max_concurrent": args.max_concurrent},
+            "families": families,
+            "default_family": args.default_family,
             "images": {"allow": images, "pull": "never"},
             "inputs": args.inputs,
             "outputs": args.outputs,
             "caches": args.caches,
-            "min_free_gb": args.min_free_gb if args.min_free_gb is not None else 50,
+            "disk": {"min_free_gb": args.min_free_gb if args.min_free_gb is not None else 50,
+                     "headroom": args.disk_headroom},
             "env": env,
             "env_whitelist": sorted(set(args.env_whitelist) | set(env)),
+            "plans": {},
             "rules": {},
             "wake": {"cap_per_hour": 6},
-            "legacy_patterns": args.legacy_pattern,
-            "migration": {"mode": "shadow", "status_file": "", "watcher_pid_file": ""},
+            "migration": {"mode": "shadow", "status_file": "", "watcher_pid_file": "",
+                          "cron_contains": "watcher_guard.sh"},
         }
         try:
             saved = project.save(target, config)
@@ -552,6 +597,79 @@ def cmd_project(argv: list[str]) -> int:
             if item["out"]:
                 print(f"       -> {item['out'].splitlines()[0][:120]}")
         return 0
+
+    if action == "set":
+        parser = argparse.ArgumentParser(prog="wakey project set")
+        parser.add_argument("key", help="only container.prefix is settable today")
+        parser.add_argument("value")
+        parser.add_argument("--file", default=None)
+        args = parser.parse_args(rest)
+        if args.key != "container.prefix":
+            print(f"project: unknown key {args.key!r}; only container.prefix is settable",
+                  file=sys.stderr)
+            return 2
+        path = Path(args.file) if args.file else project.find()
+        if path is None or not Path(path).is_file():
+            print("project: no wakey.project.json found (pass --file)", file=sys.stderr)
+            return 2
+        try:
+            config = project.load(path)
+            updated = project.set_container_prefix(config, args.value)
+            saved = project.save(path, updated)
+        except project.ProjectError as err:
+            print(f"project: {err}", file=sys.stderr)
+            return 2
+        print(f"project file: {saved}")
+        for line in project.summary(updated):
+            print(f"  {line}")
+        return 0
+
+    if action == "approve":
+        parser = argparse.ArgumentParser(prog="wakey project approve")
+        parser.add_argument("--family", required=True)
+        parser.add_argument("--cmd-file", default=None)
+        parser.add_argument("--gpus", default="all")
+        parser.add_argument("--card-hours", type=float, required=True)
+        parser.add_argument("--seeds", default="0")
+        parser.add_argument("--text", default="", help="the approval message or decision id")
+        parser.add_argument("--approved-by", default="user")
+        parser.add_argument("--at", default="", help="ISO time of the approval (UTC)")
+        parser.add_argument("--file", default=None)
+        args = parser.parse_args(rest)
+        path = Path(args.file) if args.file else project.find()
+        if path is None or not Path(path).is_file():
+            print("project: no wakey.project.json found (pass --file)", file=sys.stderr)
+            return 2
+        from wakey import remote as remote_mod
+        try:
+            command = remote_mod.read_cmd_file(args.cmd_file) if args.cmd_file else []
+        except (OSError, remote_mod.RemoteError) as err:
+            print(f"project: {err}", file=sys.stderr)
+            return 2
+        if not command:
+            print("project: pass --cmd-file with the exact command the plan approves",
+                  file=sys.stderr)
+            return 2
+        try:
+            gpus = _parse_gpu_flag(args.gpus) or []
+            seeds = [int(item) for item in args.seeds.split(",") if item.strip()]
+            config = project.load(path)
+            updated = project.approve_plan(
+                config, args.family, command, gpus,
+                card_hours=args.card_hours, seeds=seeds, approved_by=args.approved_by,
+                approved_at=args.at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                approval_text=args.text)
+            saved = project.save(path, updated)
+        except (project.ProjectError, ValueError) as err:
+            print(f"project: {err}", file=sys.stderr)
+            return 2
+        digest = project.job_config_hash(updated, command, gpus, args.family)
+        print(f"project file: {saved}")
+        print(f"plan: {args.family}  config sha256 {digest}  {args.card_hours:g} card-hours  "
+              f"seeds {seeds}")
+        print("approve: recorded (a changed command, image, env, mount or GPU set needs a new one)")
+        return 0
+
 
     if action in ("show", "validate"):
         parser = argparse.ArgumentParser(prog=f"wakey project {action}")
@@ -607,6 +725,7 @@ def cmd_submit(argv: list[str]) -> int:
     parser.add_argument("--cmd-file", default=None)
     parser.add_argument("--gpus", default="all", help="all, none, or e.g. 2,3")
     parser.add_argument("--cpu-only", action="store_true")
+    parser.add_argument("--family", default=None, help="job family from the project file")
     parser.add_argument("--timeout-min", type=int, default=0)
     parser.add_argument("--input", action="append", default=[], dest="inputs")
     parser.add_argument("--output", action="append", default=[], dest="outputs")
@@ -641,10 +760,24 @@ def cmd_submit(argv: list[str]) -> int:
         return 2
     if args.cpu_only:
         gpus = []
+    try:
+        family = project.family_for(config, args.family)
+    except project.ProjectError as err:
+        print(f"submit: {err}", file=sys.stderr)
+        return 2
     if args.timeout_min:
-        config["gpus"]["timeout_min"] = args.timeout_min
+        families = dict(config["families"])
+        families[family] = dict(families[family], timeout_min=args.timeout_min)
+        config["families"] = families
 
     job = args.name or (Path(args.cmd_file).stem if args.cmd_file else "job")
+    # Plan-level GPU approval: a GPU job must match an approved plan for its
+    # family and this exact configuration (image, argv, env, mounts, card set).
+    wanted = list(gpus) if gpus is not None else list(config["gpus"]["allowed"])
+    plan_ok, plan_reason = project.plan_check(config, command, wanted, family)
+    if not plan_ok:
+        print(f"submit: refused: {plan_reason}", file=sys.stderr)
+        return 3
     remote_name = args.remote or config["remote"]
     if not remote_name:
         print("submit: no remote in the project file and no --remote", file=sys.stderr)
@@ -656,10 +789,14 @@ def cmd_submit(argv: list[str]) -> int:
         return 2
 
     print(f"project: {config['project']}  job: {job}  remote: {remote_name}")
+    print(f"family: {family}  timeout {project.timeout_for(config, family)} min  "
+          f"disk floor {project.disk_threshold_gb(config, family):.1f} GB")
+    print(f"plan: {plan_reason}")
     print("mode: dry run (read-only preflight; nothing queued, nothing launched)")
     try:
         result = preflight.run(_project_shell(record), config, command, job,
                                gpus=gpus, wakey_dir=str(record.get("dir") or ""),
+                               family=family,
                                inputs=args.inputs or None, outputs=args.outputs or None)
     except project.ProjectError as err:
         print(f"submit: {err}", file=sys.stderr)

@@ -102,7 +102,7 @@ _STRIP_PREFIX_RE = re.compile(r"^strip[ _]prefix[:= ]\s*(\S.*)$", re.I)
 
 
 def job_name_for(container: str, spec: str) -> str:
-    """Map a container name to the project's job name ("strip prefix da_")."""
+    """Map a container name to the project's job name ("strip the configured container prefix")."""
     match = _STRIP_PREFIX_RE.match((spec or "").strip())
     if not match:
         return container

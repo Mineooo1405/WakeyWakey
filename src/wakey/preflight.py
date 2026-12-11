@@ -150,7 +150,9 @@ def check_outputs(shell: Shell, config: dict[str, Any], job: str,
     return findings
 
 
-def check_disk(shell: Shell, config: dict[str, Any]) -> list[dict[str, Any]]:
+def check_disk(shell: Shell, config: dict[str, Any],
+               family: str | None = None) -> list[dict[str, Any]]:
+    """Free space must cover the floor plus 1.5x this family's expected output."""
     _, root = _resolve(config, config["workdir"])
     root = root or config["data_root"]
     _, out, err = _call(shell, f"df -Pk {_quote(root)} | awk 'NR==2 {{print $4}}'")
@@ -159,9 +161,13 @@ def check_disk(shell: Shell, config: dict[str, Any]) -> list[dict[str, Any]]:
     except (ValueError, IndexError):
         return [{"name": "disk", "ok": False, "detail": f"no df answer for {root} ({_tail(err)})"}]
     free_gb = free_kib / 1024 / 1024
-    need = int(config["min_free_gb"])
+    need = project.disk_threshold_gb(config, family)
+    entry = config["families"][project.family_for(config, family)]
     return [{"name": "disk", "ok": free_gb >= need,
-             "detail": f"{free_gb:.1f} GB free on {root} (need {need} GB)"}]
+             "detail": f"{free_gb:.1f} GB free on {root} (need {need:.1f} GB = "
+                       f"{config['disk']['min_free_gb']:g} GB floor + "
+                       f"{config['disk']['headroom']:g}x {entry['output_gb']:g} GB "
+                       f"for {project.family_for(config, family)})"}]
 
 
 def check_image(shell: Shell, config: dict[str, Any], image: str) -> list[dict[str, Any]]:
@@ -316,19 +322,20 @@ def gpu_decision(config: dict[str, Any], cards: list[dict[str, Any]],
 # ---------------------------------------------------------------------------
 
 def run(shell: Shell, config: dict[str, Any], command: list[str], job: str, *,
-        gpus: list[int] | None = None, wakey_dir: str,
+        gpus: list[int] | None = None, wakey_dir: str, family: str | None = None,
         inputs: list[str] | None = None, outputs: list[str] | None = None,
         env: dict[str, str] | None = None) -> dict[str, Any]:
     """Run every read-only check and build the argv that *would* be run."""
     inputs = inputs or config["inputs"]
     outputs = outputs or config["outputs"]
     env = config["env"] if env is None else env
-    image = config["images"]["allow"][0]
+    family_name = project.family_for(config, family)
+    image = project.image_for(config, family_name)
     checks: list[dict[str, Any]] = []
     checks += check_inputs(shell, config, inputs)
     checks += check_sidecars(shell, config, inputs)
     checks += check_outputs(shell, config, job, outputs)
-    checks += check_disk(shell, config)
+    checks += check_disk(shell, config, family_name)
     checks += check_image(shell, config, image)
     checks += check_command(shell, config, command)
     checks += check_env(config, env)
@@ -338,8 +345,9 @@ def run(shell: Shell, config: dict[str, Any], command: list[str], job: str, *,
     argv_error = ""
     try:
         # mount validation happens here, before anything could be launched
-        project.mount_specs(config, wakey_dir, job)
-        argv = project.docker_argv(config, command, job, decision["wanted"], wakey_dir)
+        project.mount_specs(config, wakey_dir, job, family_name)
+        argv = project.docker_argv(config, command, job, decision["wanted"], wakey_dir,
+                                   family_name)
     except project.ProjectError as err:
         argv_error = str(err)
         checks.append({"name": "docker argv", "ok": False, "detail": argv_error})
@@ -348,5 +356,7 @@ def run(shell: Shell, config: dict[str, Any], command: list[str], job: str, *,
     gpu_ok = not decision["verdict"].startswith(("refused", "wait"))
     return {"ok": all(check["ok"] for check in checks) and gpu_ok and bool(argv),
             "checks": checks, "gpus": decision, "argv": argv, "image": image,
-            "job": job, "unchecked_command": not any(
+            "job": job, "family": family_name,
+            "timeout_min": project.timeout_for(config, family_name),
+            "unchecked_command": not any(
                 token.endswith((".py", ".sh")) for token in command)}

@@ -1,120 +1,174 @@
 # Queue design — wakey as a job runner agents call
 
-Status: **phase 1 implemented** (2026-12-11): `wakey.project.json` schema,
-`wakey project init|show|validate` and `wakey submit --dry-run` with a read-only
-server preflight. Phases 2–4 (queue state, daemon dispatch, migrations) are design
-only. No job has been launched by the queue.
+Status: **phase 1 implemented** (2026-12-11), **schema v2 after the DenseAnalysis
+review**. Implemented: `wakey.project.json` v2, `wakey project init|show|validate|
+set|approve`, and `wakey submit --dry-run` with a read-only server preflight.
+Phases 2–4 (queue state, daemon dispatch, migrations) are design only. No job has
+been launched by the queue; nothing on the lab was changed by phase 1.
 
-## 0. Decisions taken at review (2026-12-11)
+This file merges the design with the review by the paper-side agent
+(`queue-design_review_dense.md`, 2026-12-11). Where the review and the user's
+decisions differ, the decisions below win; §15 lists the review's `[verify]`
+items that only the DenseAnalysis agent can fill.
 
-These override the first draft; the sections below are updated to match.
+## 0. Decisions at review (2026-12-11)
 
-1. **GPUs.** `gpus.allowed = "all"` means every card `nvidia-smi` reports; a
-   card is free only if no compute process (anyone's) is on it and it has
-   `min_free_mib` free, on two consecutive polls. No GPU budget. Foreign
-   processes, including a labmate's container, only make a card not free — never
-   touched. The agent may submit GPU jobs without per-job approval, inside the
-   free-card rule, `max_concurrent` (default = number of GPUs) and `timeout_min`.
-   `--approve-gpus` is dropped from the CLI and MCP surface.
-2. **Race with another user.** After every launch the daemon re-checks the card
-   on the next poll; if a foreign process appeared there it emits one
-   `gpu_contended` event (report-only, no stop, no migration to another card).
-3. **One naming scheme.** Container = `wakey-<owner>-<project>-<job>`; the match
-   pattern is derived from it (`^wakey\-<owner>\-<project>\-(?P<job>…)$`), never
-   configured separately. Old names go in `legacy_patterns` (watch only).
-4. **Mounts.** Each mount is an explicit `host:target` pair. `data_root` and the
-   declared read-only roots are read-only; only declared `outputs` and `caches`
-   are read-write. Any mount whose host contains the wakey dir (or sits inside
-   it) is refused. This is what lets the DenseAnalysis image keep its
-   `/data/DenseAnalysis` paths: the host `/data/michael/DenseAnalysis` is mounted
-   at `/data/DenseAnalysis`, and `/data/michael` itself is never mounted, because
-   it contains `/data/michael/wakeywakey`.
-5. **Daemon death.** The stream carries the daemon's heartbeat age; the laptop
-   plugin emits `daemon_dead` when it is older than three polls. The server
-   cannot report its own death.
-6. **Env.** `env` values come from the project config on the server (uploaded by
-   `submit`), never from the laptop environment; only keys travel in the job
-   spec, and every key must be in `env_whitelist`.
+1. **GPU approval is plan-level.** An approved plan = job family + config hash +
+   seeds + card-hour estimate, approved by the user (time and approval text
+   recorded in the project file). A GPU `submit` must reference an approved plan
+   whose config hash matches, else it exits 3 with the reason. CPU-only smoke
+   needs no plan. This replaces both per-job approval and a session-wide
+   `--approve-gpus`. AGENTS.md §9/§10 must change to plan-level approval at
+   cutover (§12).
+2. **GPUs.** `allowed` = `[0, 1, 2, 3]` (four RTX 3090, 24,576 MiB). A card is
+   free only if it has no compute process (anyone's) and at least 23,000 MiB free,
+   on two consecutive polls. A multi-card job reserves the whole set at once, and
+   the reservation is written to state before the next job is considered in the
+   same tick. No GPU budget, no preemption, no fallback card, no `--gpus all`.
+3. **Mounts are per directory, never `data_root` as a whole** — `/data/michael`
+   contains `/data/michael/wakeywakey`, so mounting it would put `audit.log`,
+   `state/` and the pyz inside a job container. For DenseAnalysis:
+   `/data/michael/DenseAnalysis:/data/DenseAnalysis:rw`,
+   `/data/michael/logicol:/data/logicol:ro`, `/data/michael/.hf_cache:/hf:ro`
+   (read-write only for the cache-population job of the `hf_offline_cache_miss`
+   playbook). The wakey-dir refusal is enforced, not conventional.
+4. **Container naming is a per-project input, never derived or hard-coded.**
+   `container.prefix` is required at `project init`; name = prefix + job. The
+   match pattern for the monitor and the daemon is `^<escaped prefix>` plus each
+   `legacy_patterns` entry, nothing else. `wakey project set container.prefix NEW`
+   moves the old prefix into `legacy_patterns`, so a rename keeps old containers
+   visible. DenseAnalysis will supply its prefix later; until then the live
+   monitor keeps its `--name-regex '^da_'`.
+5. **Cron is the user's to edit.** wakey never edits crontab (§6.1). At cutover
+   the checklist prints the exact cron line to disable; the daemon refuses to
+   become owner while `watcher_guard.sh` is still in michael's crontab (read-only
+   `crontab -l` check).
+6. **Root-owned outputs are a known limit.** Job containers run as root, so
+   `michael` cannot `.trash` their files from the host. `.trash` moves of job
+   outputs go through a labelled helper container; `--user` is added per image
+   only after the DenseAnalysis agent verifies the image tolerates it (§15).
+7. **One cpu/memory policy per project, and none for DenseAnalysis yet.** No
+   `--cpus`/`--memory` until measured: the ColBERT PLAID k-means held 26.4 M
+   points on CPU for 2 h, and a 48 GB cap may kill it. `resources` stays empty
+   for dense.
+8. **Drained is not dead.** A queue with nothing pending is a normal end state;
+   `daemon status` says `drained`, it does not wake anyone as a failure.
+9. **Liveness never uses `pgrep -f`** (the D-225 lesson: it matched its own
+   shell). Use `ps -p PID -o args=` with a bracket pattern plus `kill -0`.
 
+Why the queue exists: three of the four defects in the DenseAnalysis watcher were
+the same class — the project owns a hand-written loop (stale pid files, double
+watchers, globs matching the wrong files). A queue inside wakey removes that
+class: launcher, monitor, state and wake read one config and one state.
 
-Why: three of the four defects in the DenseAnalysis watcher were the same class —
-the project owns a hand-written loop (stale pid files, double watchers, globs that
-matched the wrong files). A queue that lives inside wakey removes that class: the
-launcher, the monitor, the state and the wake all read one config and one state.
-
-## 1. Per-project config: `wakey.project.json`
+## 1. Per-project config: `wakey.project.json` (schema v2)
 
 One file per project, committed in the project repo, read by every wakey command
-(laptop and server). The server never reads the laptop copy: `wakey submit`
-uploads a validated copy to `<wakey dir>/state/projects/<project>.json` and the
-daemon reads only that.
+(laptop and server). The server never reads the laptop copy: `submit` uploads a
+validated copy to `<wakey dir>/state/projects/<project>.json`, and the daemon
+reads only that.
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "project": "dense",
   "owner": "michael",
-  "repo": "D:\\workspace\\DenseAnalysis",
   "remote": "lab",
+  "repo": "D:\\workspace\\DenseAnalysis",
   "target": "workspace:D:\\workspace\\CD-QueryPredict",
 
   "data_root": "/data/michael",
   "workdir": "/data/DenseAnalysis",
 
+  "container": {
+    "prefix": "<PREFIX>",
+    "legacy_patterns": ["^da_(?P<job>[A-Za-z0-9_.-]+)$"]
+  },
+
   "mounts": {
     "ro": ["/data/michael/DenseAnalysis:/data/DenseAnalysis",
-           "/data/michael/logicol:/data/logicol"],
-    "rw": ["/data/michael/DenseAnalysis/outputs:/data/DenseAnalysis/outputs"]
+           "/data/michael/logicol:/data/logicol",
+           "/data/michael/.hf_cache:/hf"],
+    "rw": ["/data/michael/DenseAnalysis/outputs:/data/DenseAnalysis/outputs"],
+    "rw_by_family": {"hf_cache": ["/data/michael/.hf_cache:/hf"]}
   },
 
-  "gpus": {
-    "allowed": "all",
-    "min_free_mib": 20000,
-    "free_polls": 2,
-    "max_concurrent": 0,
-    "timeout_min": 720
+  "gpus": {"allowed": [0, 1, 2, 3], "min_free_mib": 23000, "free_polls": 2,
+           "max_concurrent": 4},
+  "resources": {},
+
+  "families": {
+    "default":       {"timeout_min": 60,  "output_gb": 5},
+    "train_e5_base": {"timeout_min": 960, "output_gb": 40, "image": "9fc6ed1139f3"},
+    "train_e5_large":{"timeout_min": 3420,"output_gb": 120, "image": "9fc6ed1139f3"},
+    "train_qwen":    {"timeout_min": 3000,"output_gb": 200, "image": "f4fd45efe541"},
+    "encode":        {"timeout_min": 270, "output_gb": 60,  "image": "9fc6ed1139f3"},
+    "rank_eval":     {"timeout_min": 60,  "output_gb": 2},
+    "beir":          {"timeout_min": 90,  "output_gb": 2},
+    "title_lookup":  {"timeout_min": 30,  "output_gb": 1},
+    "colbert":       {"timeout_min": 480, "output_gb": 20,  "image": "<colbert id>"},
+    "hf_cache":      {"timeout_min": 120, "output_gb": 10},
+    "smoke":         {"timeout_min": 60,  "output_gb": 2}
   },
-  "resources": {"cpus": "6", "memory": "48g", "shm": "16g"},
+  "default_family": "default",
 
-  "images": {"allow": ["colbert-quest:v6"], "pull": "never"},
+  "images": {"allow": ["9fc6ed1139f3", "f4fd45efe541", "<colbert id>"],
+             "pull": "never"},
 
-  "inputs": ["/data/logicol/data/quest_text_w_id.jsonl"],
+  "disk": {"min_free_gb": 50, "headroom": 1.5},
+
+  "env": {"HF_HOME": "/hf", "HUGGINGFACE_HUB_CACHE": "/hf/hub", "HF_HUB_OFFLINE": "1",
+          "TOKENIZERS_PARALLELISM": "false", "PYTORCH_CUDA_ALLOC_CONF":
+          "expandable_segments:True"},
+  "env_whitelist": ["HF_HOME", "HUGGINGFACE_HUB_CACHE", "HF_HUB_OFFLINE",
+                    "TOKENIZERS_PARALLELISM", "PYTORCH_CUDA_ALLOC_CONF", "PYTHONPATH"],
+
+  "inputs": ["data/splits/dev_split_fit.jsonl"],
   "outputs": ["/data/DenseAnalysis/outputs/tmp/{job}"],
-  "caches": [],
-  "min_free_gb": 50,
 
-  "env": {},
-  "env_whitelist": ["HF_HOME", "HF_HUB_OFFLINE", "TOKENIZERS_PARALLELISM"],
+  "plans": {},
 
-  "rules": { "queue_empty": {"enabled": true, "empty_min": 10},
-             "stall": {"enabled": true, "stall_min": 30},
-             "container_exited": {"enabled": true} },
+  "rules": {"queue_empty": {"enabled": true, "empty_min": 10},
+            "stall": {"enabled": true, "stall_min": 30},
+            "container_exited": {"enabled": true}},
 
-  "wake": {"cap_per_hour": 6},
-
-  "legacy_patterns": ["^da_(?P<job>[A-Za-z0-9_.-]+)$"],
-
-  "migration": {"status_file": "/data/michael/runlogs/queue_status.tsv",
+  "migration": {"mode": "shadow",
+                "status_file": "/data/michael/runlogs/queue_status.tsv",
                 "watcher_pid_file": "/data/michael/runlogs/watcher.pid",
-                "mode": "shadow"}
+                "watcher_script": "queue_behind_e6.sh",
+                "heartbeat_file": "/data/michael/runlogs/watcher_heartbeat",
+                "drained_file": "/data/michael/runlogs/watcher.drained",
+                "cron_contains": "watcher_guard.sh",
+                "import_status_file": "/data/michael/runlogs/queue_status.tsv"}
 }
 ```
 
-Every key has a default; `wakey project init` writes the file with the values it
-can probe (owner, data_root, image list, gpu ids from `nvidia-smi`) and refuses
-to overwrite without `--force`. `wakey project validate` is the same validation
-the daemon runs at startup, so a bad file fails on the laptop, not at 03:00.
-`mounts` is the only place a container path is declared: inputs, outputs and the
-command are written in container paths and mapped back to the host through the
-longest matching `target` for every read-only check.
+Rules the loader enforces (each has a refusal test):
 
-The container name is derived, not configured:
-`wakey-<owner>-<project>-<job>`, pattern
-`^wakey\-<owner>\-<project>\-(?P<job>[A-Za-z0-9_.-]+)$`. Anything that does not
-match is never inspected, never logged, never touched (today's
-`select_containers` rule, kept). `legacy_patterns` exists only so the monitor can
-still watch the `da_*` containers during migration; nothing launches them.
+- `version` must be 2; a v1 file is refused with the regeneration command.
+- `container.prefix` is required, matches `[a-z0-9][a-z0-9_.-]{0,30}[_-]`, and
+  container names stay ≤ 63 characters. Legacy patterns need a `(?P<job>…)` group
+  and must not repeat the prefix.
+- `images.allow` entries must be image IDs (`sha256:…` or a 12+ hex short id).
+  Tags, including `latest`, are refused: a tag is a pointer that can move.
+- `mounts`: hosts absolute, inside `data_root` but never `data_root` itself;
+  targets absolute and not `/`; no two mounts share a target; `workdir` must be
+  visible through a mount; `rw_by_family` targets must appear in `ro` and may only
+  widen a read-only mount for that family.
+- `families`: timeout 1..10,080 minutes, output ≥ 0 GB, optional `image` must be in
+  `images.allow`; `default_family` must name a family.
+- `gpus.allowed` must be indices the server actually has; `min_free_mib` > 0;
+  `free_polls` 1..10; `max_concurrent` 0..64 (0 = one per allowed card).
+- `env` keys match the env-name grammar and must all be in `env_whitelist`.
+- `plans.<family>` must name a family, carry a 64-hex config sha256, and a total
+  of at least one card-hour.
+- `migration.mode` ∈ `shadow|smoke|owner`.
 
+`wakey project init` probes owner, data root, GPU ids and images from the server
+and writes the file; it requires `--container-prefix` and `--images` (no defaults
+are invented). `project validate` runs the same code the daemon runs at startup,
+so a bad file fails on the laptop, not at 03:00. `project set container.prefix` is
+the only supported rename path.
 
 ## 2. Data model
 
@@ -125,18 +179,18 @@ still watch the `da_*` containers during migration; nothing launches them.
   "job_id": "dense-20261211-1412-a1b2",
   "project": "dense",
   "name": "grid_1e4_007",
+  "family": "train_e5_base",
   "chain": "grid_1e4",
   "deps": [],
-  "image": "denseanalysis:2026-12-11",
+  "image": "9fc6ed1139f3",
   "command": ["python", "scripts/run_grid.py", "--name", "grid_1e4_007"],
   "workdir": "/data/DenseAnalysis",
   "gpus": [2],
-  "cpus": "6",
-  "memory": "48g",
-  "timeout_min": 720,
-  "env": {"HF_HOME": "/data/hf"},
-  "inputs": ["data/splits/dev.jsonl"],
-  "outputs": ["outputs/runs/grid_1e4_007"],
+  "timeout_min": 960,
+  "env": {"HF_HOME": "/hf"},
+  "inputs": ["data/splits/dev_split_fit.jsonl"],
+  "outputs": ["outputs/phase7/quest_both/<tag>"],
+  "plan": {"family": "train_e5_base", "config_sha256": "…", "approved_at": "…"},
   "mode": "agent",
   "attempt": 1,
   "resubmitted_from": null,
@@ -145,427 +199,480 @@ still watch the `da_*` containers during migration; nothing launches them.
 }
 ```
 
-`command` comes either from argv after `--` or from `--cmd-file` (JSON list), the
-same two paths `remote run` already has, so PowerShell argv splitting stops being
-a failure mode. `attempt`/`resubmitted_from` exist so an auto-fix rerun is a
-resubmit with lineage instead of a silent second job.
+`command` comes from argv after `--` or from `--cmd-file` (JSON list, or one token
+per line), the same two paths `remote run` has, so PowerShell argv splitting stops
+being a failure mode. `plan` is absent for CPU-only jobs.
 
 ### State machine
 
 ```
-pending ──deps ok──> ready ──preflight ok + slot──> launching ──> running
-   │                   │                               │            │
-   │                   └──preflight fail──> blocked <──┘            ├─ exit 0 ─> done
-   │                                                                 ├─ exit!=0 ─> failed
-   └──dep failed──> skipped                                          ├─ timeout ─> timed_out
-                                                                      └─ cancel ─> cancelled
+pending ──deps ok──> ready ──preflight ok + slot + plan──> launching ──> running
+   │                   │                                        │          │
+   │                   └──preflight fail──> blocked <───────────┘          ├─ exit 0 ─> done
+   │                                                                        ├─ exit!=0 ─> failed
+   └──dep failed──> skipped                                                 ├─ timeout ─> timed_out
+                                                                            └─ cancel  ─> cancelled
 ```
 
-- `blocked` is retryable: the daemon re-runs preflight every `poll`; the reason
-  is recorded (`missing input data/splits/dev.jsonl`) and one event is emitted per
-  transition, not per poll.
+- `blocked` is retryable: preflight re-runs every poll and the reason is recorded
+  (`missing input data/splits/dev_split_fit.jsonl`), with one event per transition.
 - `launching` is written *before* `docker run` and carries the intended container
-  name, so a crash between the two leaves a discoverable record rather than a
-  mystery container.
-- Terminal states never change. A resubmit is a new job with `attempt+1`.
-- `cancel` and `timeout` never signal a process: `cancel` drops a `CANCEL` file
-  into the job dir and the daemon stops the container it launched (see §6.3).
+  name, so a crash leaves a discoverable record.
+- Terminal states are final. A relaunch is a new submission (`attempt+1`,
+  `resubmitted_from`).
+- `cancel`/`timeout` never signal a process: a `CANCEL` file is dropped into the
+  job dir and the daemon stops the container it launched (§12).
 
 ### Where state lives (server)
 
 ```
 <wakey dir>/                        /data/michael/wakeywakey
   audit.log                         600, append-only, every action
-  STOP                              global kill switch (exists today)
+  STOP                              global kill switch
   state/
     projects/<project>.json         uploaded, validated config
     queue/<project>/
       jobs/<job_id>.json            spec + status + reason + attempt + container
       chains/<chain>.json           ordered members, state
-      queue.log                     append-only transitions (one line each)
-      paused                        file flag: dispatch paused, monitor still runs
-    jobs/<job_id>/                  per job, as today: meta.json, spec.json,
-      events.jsonl                  events, monitor.json
-      CANCEL                        job-scoped cancel flag
-    archive/<yyyy-mm>/<job_id>.json  finished queue rows, never deleted
+      queue.log                     append-only transitions
+      paused                        dispatch paused, monitor still runs
+    jobs/<job_id>/                  per job: meta.json, spec.json, events.jsonl
+      CANCEL, STOP                  job-scoped flags
+    archive/<yyyy-mm>/<job_id>.json  finished rows, never deleted
 ```
 
-Per-job JSON files with atomic write (`write_json` tmp + `os.replace`) instead of
-a database: the whole system is one polling loop over a few hundred files, and a
-crash-safe directory listing is easier to reason about than a new dependency.
-`queue.log` is the audit trail for "why did this not launch".
+Per-job JSON with atomic write (`write_json`: tmp + `os.replace`) instead of a
+database: the system is one polling loop over a few hundred files.
 
 ## 3. Who launches: extend the project monitor into a project daemon
 
-Chosen: **one daemon per project**, `wakey daemon` (today's `wakey monitor`, same
-process, same meta, same STOP handling, same one-per-project guard, plus a queue
-dispatcher). Rejected: a separate runner process.
+Chosen: **one daemon per project** — `wakey daemon`, the same process as today's
+`wakey monitor` (same meta, STOP handling, one-per-project guard) plus a queue
+dispatcher. Rejected: a separate runner process, because dispatch and the rules
+would then disagree about what is running.
 
-| criterion | one daemon (chosen) | separate runner |
-|---|---|---|
-| snapshots | one `docker ps` + `nvidia-smi` per poll, used for dispatch **and** stall rules — no disagreement | two pollers, two views, new races (launch while the monitor thinks the queue is empty) |
-| STOP | one check, already at the top of every tick | second process must implement it again |
-| meta/pid/lease | one job meta, one pid_start, one lease | second record, second guard surface, new §6.3 surface |
-| audit | one writer | interleaved writers |
-| failure | one process to restart, visible in `monitor-status` | two |
+The tick becomes: STOP → `docker ps` → dispatch (preflight, GPU policy, launch) →
+rules (stall, queue_empty, container_exited, …). One snapshot, so a job the queue
+just launched is visible to the rules in the same poll.
 
-The daemon's tick becomes: STOP → `docker ps` → queue dispatch (preflight, GPU
-policy, launch) → rules checks (stall, queue_empty, container_exited, …). Because
-dispatch and rules share the snapshot, a job that the queue launched is
-immediately visible to the rules with the same poll's data.
-
-Job meta keeps `kind: "daemon"`, `project`, `params`, `pid`, `pid_start`,
-`heartbeat_at`; `wakey daemon-status` prints queue depth, running jobs, GPUs free,
-and the lease (as `monitor-status` does today). Every stream line the daemon
-writes carries `daemon_heartbeat_age_s`; the laptop plugin raises `daemon_dead`
-(after three consecutive polls with an age above three poll intervals) because a
+Meta keeps `kind: "daemon"`, `project`, `params`, `pid`, `pid_start`,
+`heartbeat_at`. `wakey daemon status` prints queue depth, running jobs, free GPUs
+and the lease. Every stream line carries `daemon_heartbeat_age_s`; the laptop
+plugin raises `daemon_dead` after three polls above three intervals, because a
 dead process cannot report its own death.
 
 ## 4. GPU policy on a shared server
 
-Rules, in order, for every `ready` job:
+For every `ready` GPU job, in order:
 
-1. **Allow-list.** `gpus.allowed` is `"all"` (every card `nvidia-smi` reports, the
-   default) or an explicit list of indices that must exist on the server. A job
-   that asks for a card outside the list is refused (`blocked`, reason names the
-   card), never silently moved to another card. No `--gpus all`, ever.
-2. **Free.** A GPU is free only if *both* hold on two consecutive polls
-   (`free_polls: 2`): no compute processes at all (`nvidia-smi
-   --query-compute-apps=gpu_uuid,pid,used_memory` has no row for its uuid), and
-   `memory.used` leaves at least `min_free_mib`. Foreign processes count; we
-   never assume an idle-looking card is ours. There is no GPU budget: every free
-   card is usable by our jobs.
-3. **Never preempt.** No `docker stop`, no signal, no eviction of anything not
-   launched by this project's daemon. If the wanted cards are busy the job stays
-   `ready`, `blocked_reason: gpu_busy`, and its wait time is reported; there is no
-   fallback to another card.
-4. **Concurrency.** `gpus.max_concurrent` caps this project's running jobs;
-   `0` means "as many as there are GPUs". The global cap for test jobs (4,
-   CPU-only) is unchanged.
-5. **Timeout.** At `timeout_min` the daemon stops the container it launched
-   (label + prefix + `wakey.job` check first) and records `timed_out`.
-6. **Contention re-check.** After every launch the daemon re-checks the card on
-   the next poll. A foreign process that appeared in the meantime produces one
-   `gpu_contended` event for that job (report-only: no stop, no migration).
+1. **Plan.** `plan_check(config, command, gpus, family)` must pass — same family,
+   same config hash (sha256 over family, image, command, env, mounts, gpus), a
+   recorded approval. Otherwise `submit` refuses with exit 3 and names the reason.
+2. **Allow-list / requested set.** An explicit GPU list must be inside
+   `gpus.allowed`; a card outside it is refused (`blocked`, the reason names the
+   card), never silently moved. No `--gpus all`, ever.
+3. **Free.** A card is free only if there is no compute process on it (anyone's)
+   and `memory.used` leaves at least `min_free_mib`, on two consecutive polls
+   (`free_polls`). Foreign processes count; an idle-looking card is never assumed
+   ours. Measured peaks for dense: e5-base 21.0 GB, Qwen LoRA 22.5 GB, e5-large
+   16.3 GB — hence 23,000 MiB.
+4. **Whole set at once.** A 4-GPU job (`device=0,1,2,3`) needs all four free
+   simultaneously; the reservation is written to state before the next job is
+   considered in the same tick, so two jobs cannot claim the same card.
+5. **Never preempt.** No stop, no signal, no eviction, no fallback card. The job
+   stays `ready` with `blocked_reason: gpu_busy` and its wait time is reported.
+6. **Concurrency.** `gpus.max_concurrent` (dense: 4) caps running jobs per
+   project. The global test-job cap (4 concurrent, CPU-only, < 3 min) is unchanged
+   and enforced by the guard.
+7. **Timeout.** `families.<family>.timeout_min` (2× the measured wall time) stops
+   the container the daemon launched, after the label + prefix + `wakey.job` check,
+   and records `timed_out`.
+8. **Contention re-check.** After a launch the daemon re-checks the card on the
+   next poll; a foreign process that appeared produces one `gpu_contended` event
+   (report-only).
 
-
-Exact argv the daemon runs (no shell, `subprocess.run(list)`):
+Exact argv the daemon runs (`subprocess.run(list)`, no shell):
 
 ```
 docker run -d \
-  --name wakey-michael-dense-grid_1e4_007 \
+  --name <prefix>grid_1e4_007 \
   --label wakey.owner=michael \
   --label wakey.project=dense \
   --label wakey.job=grid_1e4_007 \
   --gpus '"device=2"' \
-  --cpus 6 --memory 48g --shm-size 16g \
   --pull=never \
   -v /data/michael/DenseAnalysis:/data/DenseAnalysis:ro \
   -v /data/michael/logicol:/data/logicol:ro \
+  -v /data/michael/.hf_cache:/hf:ro \
   -v /data/michael/DenseAnalysis/outputs:/data/DenseAnalysis/outputs:rw \
   -w /data/DenseAnalysis \
-  -e HF_HOME=/data/hf \
-  colbert-quest:v6 \
+  -e HF_HOME=/hf -e HUGGINGFACE_HUB_CACHE=/hf/hub -e HF_HUB_OFFLINE=1 \
+  9fc6ed1139f3 \
   python scripts/run_grid.py --name grid_1e4_007
 ```
 
-- The `--gpus` value is the literal string `"device=2"` **including the inner
-  double quotes**. Docker's `--gpus` is a CSV device request; from a shell the
-  quotes are what keep `device=2` together (`--gpus '"device=0,2"'`), and with
-  `subprocess` there is no shell to strip them, so the quotes must be part of the
-  argv element. Without them docker parses `device=2` and `2` as two fields. For
-  multiple cards: `'"device=2,3"'`.
-- Labels are not decoration: every later stop/remove re-checks all three, so a
-  container of ours with a wrong label is refused rather than trusted.
-- `--pull=never` for real jobs too: the image must already be on the server, and
-  preflight fails the job otherwise. No `--rm`, so `docker logs` survives a
-  crash; the daemon removes labelled containers only after it has stored the log
-  tail and exit code.
-- Mounts are exactly the declared `mounts`: `data_root`-relative read-only roots,
-  and read-write only for `outputs` and `caches`. A mount whose host contains the
-  wakey dir is refused by the guard, not by convention — the DenseAnalysis image
-  keeps `/data/DenseAnalysis` because the host `/data/michael/DenseAnalysis` is
-  mapped onto it, while `/data/michael` (which holds the wakey dir) is never
-  mounted.
+- `--gpus` carries the inner double quotes because docker parses a CSV device
+  request and `subprocess` has no shell to strip them; multi-card is
+  `'"device=0,1,2,3"'`.
+- Labels are checked again at every stop/remove, so a container of ours with a
+  wrong label is refused rather than trusted.
+- No `--cpus`/`--memory` for dense until measured (§0.7). No `--rm`: the daemon
+  stores exit code, wall time, log tail and `runlogs/jobs/<job>.log` before
+  removing the container.
+- Mounts are exactly the declared ones; `--pull=never` for real jobs too.
 
 ## 5. Preflight before launch
 
-Runs on every `ready` job, on the server, before any docker call. A failure
-moves the job to `blocked` with one event (`preflight_failed`, report-only) and
-nothing is launched.
+Runs on every `ready` job, on the server, before any docker call, and is read-only.
+A failure moves the job to `blocked` with one report-only event.
 
-- **Inputs.** Every `inputs` glob must expand to ≥1 file, and every literal path
-  must exist, *on the host path the container will see through `mounts`*. A path
-  no mount covers fails before any shell call: the container could never open it.
-  This is the grid_1e4_007 case: the job died after 7 h because `dev.jsonl` was
-  not there — preflight would have refused the launch in the first second.
-- **Outputs.** Parent directory of each `outputs` path must be writable or
-  creatable; for a declared output that already exists the job is refused (no
-  silent overwrite of a finished arm).
-- **Sidecars.** For every `.npy` listed in `inputs`, the matching `.json` sidecar
-  must exist (the repo's own rule; the queue enforcing it is cheaper than a
-  container discovering it 6 h in).
-- **Disk.** `df` free on the host path of `workdir` ≥ `min_free_gb`; the per-job
-  estimate is not known to the queue, so this stays a floor.
-- **Image.** `docker image inspect` succeeds for the image and it appears in
-  `images.allow`; `pull` must be `never`.
+- **Inputs.** Every `inputs` glob must expand to ≥ 1 file and every literal path
+  must exist, on the *host* path the container will see through the mounts. A path
+  no mount covers fails before any shell call (the `grid_1e4_007` case: `dev.jsonl`
+  did not exist and the job died 7 h in).
+- **Dev split is a file now.** The 139 dev queries are built in code
+  (`p179::split_fit`). Materialise them once as
+  `data/splits/dev_split_fit.jsonl` with a sha256 in its sidecar, make `p179` and
+  `p312` read that file and fail when it is absent, and then preflight can check
+  it. Without this the queue cannot tell a good job from the one that killed the
+  grid.
+- **Outputs.** The parent of each output must be writable or creatable; a declared
+  output that already exists is refused (no silent overwrite of a finished arm).
+  Shared aggregate files (`evidenced/*_eval.json` tables) are either moved to
+  per-job files with a separate table step, or declared `append` outputs that are
+  never refused (§15).
+- **Sidecars.** Every `.npy` input needs its `.json` sidecar. Files that predate
+  the rule are backfilled once, with a recorded decision — no exemption list.
+- **Disk.** Free space on the host path of `workdir` must cover
+  `disk.min_free_gb` (50) plus `disk.headroom` (1.5) × the family's `output_gb`;
+  the check prints the arithmetic (`need 57.5 GB = 50 GB floor + 1.5x 5 GB`).
+- **Image.** `docker image inspect` succeeds for the family's image and it is in
+  `images.allow`; `pull` is `never`.
 - **Command.** `bash -n` for shell entry points, `python3 -c compile(...)` for
-  Python entry points (compiling does not write `__pycache__`), both read-only.
-  A command with no `.py`/`.sh` token is accepted but marked
-  `unchecked_command: true` in the queue row.
-- **Env.** Every key in `env` must be in `env_whitelist`. Values are read from the
-  project file on the server — never from the laptop environment, and never
-  printed (the existing redactor covers the digest).
+  Python (compiling writes no `__pycache__`). A command with no `.py`/`.sh` token
+  is accepted but marked `unchecked_command: true`.
+- **Env.** Every key must be in `env_whitelist`; values come from the project file
+  on the server, never from the laptop environment, and are never printed.
 
-## 6. Wake policy
+## 6. Job families for DenseAnalysis
 
-Two modes, chosen per submission:
+Paths are relative to `/data/DenseAnalysis` unless marked. Every exact path and
+glob is `[verify]`; the structure is a fact.
+
+| family | script | inputs (must exist before launch) | outputs | timeout |
+|---|---|---|---|---|
+| train_e5_base | p179 | QUEST train rows; corpus text; `band_frozen_e5init.npy`; e5-base-v2 snapshot rev `f52bf8ec` in the HF cache; qf also the 768-d frozen corpus matrix | `outputs/phase7/quest_both/<tag>/` + `<tag>.json` | 960 min (measured 7.7 h) |
+| train_e5_large | p179 + GradCache | as above, rev `f169b11e`; qf also `outputs/phase6/enc_probe/e5-large-v2/corpus.npy` (1024-d) | as above | 3420 min (measured 28 h) |
+| train_qwen | p179 `--lora` | as above, rev `97b0c614`; qf also `…/qwen3-embedding-0.6b/corpus.npy` | as above, plus a merged checkpoint | 3000 min (14 h grid / 50 h 1,500 steps) |
+| encode | p313 | trained doc tower (merged if LoRA); corpus text | `quest_both/quest_<tag>.npy` + sidecar, chunk dir | 270 min (1.5 h e5-large, 4.3 h Qwen) |
+| rank_eval | p226 / p312 | corpus matrix **with sidecar**; query tower; QUEST `test.jsonl` (1,727 queries) or the dev split | `evidenced/ranked_quest_<tag>.npz`, `evidenced/<tag>_eval.json` | 60 min |
+| beir | p301 | six BEIR collections `[verify path]`; towers | `evidenced/beir_*.json` | 90 min |
+| title_lookup | p300 | 2,000-document sample (seed 0); towers | `evidenced/title_lookup_*.json` | 30 min |
+| colbert | p308 / p311 | corpus text; `colbert-ir/colbertv2.0` snapshot | `evidenced/ranked_quest_colbert_zs.npz`, `colbert_zs.json`, index dir | 480 min |
+| hf_cache | — | offline cache miss for a pinned revision | `.hf_cache` (rw mount) | 120 min |
+| smoke | any | same inputs as the family it smokes | `outputs/smoke/<job>/` only | 60 min |
+
+Images — pinned by ID, never by tag:
+
+| image | ID | used by | notes |
+|---|---|---|---|
+| `logicol-repro:v1` | `9fc6ed1139f3` | e5-base/large, Contriever, LogiCoL, BEIR, title | torch 2.3.0, transformers 4.40.1, tokenizers 0.19.1, CUDA 12.1; cannot load the Qwen3 tokenizer |
+| `mci-family:latest` | `f4fd45efe541` | Qwen3 zero-shot and training | transformers 4.57.6, tokenizers 0.22.2 |
+| `colbert-quest:v6` | `[verify]` | ColBERT zero-shot | v5 stack + CUDA 12.4 toolkit |
+
+Superseded and never allowed: `colbert-quest:v1`–`v5`.
+
+## 7. Wake policy
 
 | event | `--mode agent` (default) | `--mode chain` (`--after A`) |
 |---|---|---|
 | job `done` | one wake, digest | silent (recorded) |
-| job `failed` / `timed_out` / `cancelled` | one wake, digest | one wake; remaining chain members become `skipped` |
+| `failed` / `timed_out` / `cancelled` | one wake, digest | one wake; remaining members become `skipped` |
 | `preflight_failed` | one wake, report-only, no playbook | same |
-| chain finished | — | one wake with a summary table of every member |
-| `queue_empty` (10 min), `stall` (30 min), `disk_low`, `oom_killed`, `restarting` | unchanged rules | unchanged rules |
-| playbook `fix_and_rerun` | applies as today | applies as today |
+| chain finished | — | one wake with the member table |
+| `queue_empty`, `stall`, `disk_low`, `oom_killed`, `restarting`, `daemon_dead` | unchanged rules | unchanged rules |
+| playbook `fix_and_rerun` | applies as today (import_error, missing_file, hf_offline_cache_miss; ≤ 2 attempts per job+label, ≤ 2 automatic reruns across labels) | same |
 
-- Coalescing stays as it is: events within `coalesceSeconds` become one message,
-  one block per event, digest first.
-- Caps: `wake.cap_per_hour` (default 6) per loop key, where the loop key for a
-  queue job is its `chain` (agent mode: the `job_id`). Cap notes are still
-  delivered once per key.
+- Coalescing stays: events within `coalesceSeconds` become one message, one block
+  per event, digest first.
+- Caps: `wake.cap_per_hour` per loop key (queue job: its `chain`; agent mode:
+  `job_id`; monitor events: `job:rule:container`), plus the per-session cap. Cap
+  notes are delivered once per key.
 - A chain wake is keyed by the chain, so 12 arms finishing do not produce 12
-  wakes: intermediate successes are silent by definition, and the final wake
-  carries the table.
-- Playbook interaction: the fix is still the agent's; if it reruns, it does so
-  through `wakey submit --after` with the same `chain`, `attempt+1` and
-  `resubmitted_from`. The queue records the lineage, `max_total_attempts_per_job`
-  counts both attempts (attempt is per `name`), and an escalation wake from the
-  playbook never authorises a launch by itself.
+  wakes.
+- A playbook rerun goes through `wakey submit --after` with the same `chain`,
+  `attempt+1`, `resubmitted_from`; `max_total_attempts_per_job` counts both.
+- `smoke_*` jobs are always report-only.
 
-## 7. Laptop-local jobs
+## 8. Laptop-local jobs
 
-The same interface, one flag: `--local`. The job runs through the existing
-`supervisor.start_job` (hidden console, stall/timeout rules, digest, events), and
-`status`/`cancel` read and write the same queue files under the laptop state dir.
-Differences, documented in the output of `wakey status --local`:
+Same interface, one flag: `--local`, running through `supervisor.start_job`
+(hidden console, stall/timeout rules, digest, events); `status`/`cancel` read the
+same queue files under the laptop state dir.
 
 - A local job dies with the app (Windows job object): the wake is `lost`, not
-  `failed`. Same behaviour as today's `wakey run`, stated rather than papered over.
-- No GPU policy: no container, so the config's `gpus` block is ignored and
-  `status` prints `local: gpu policy not applied`.
-- Chains work identically; the "terminal on failure" rules are the same.
+  `failed` — the same behaviour as `wakey run`, stated rather than papered over.
+- No GPU policy: `status --local` prints `local: gpu policy not applied`.
+- Chains and terminal-on-failure rules are identical.
 
-## 8. Migration for DenseAnalysis
+## 9. Watcher behaviour the queue must keep
 
-The project watcher stays the owner until the queue has passed a smoke-only
-trial. Four phases, each reversible:
+1. **Chains per arm.** train → encode → rank/eval; the next stage starts only when
+   the previous is `done` and its artefact has a sidecar. Use `--after`; never
+   infer completion from a file's existence alone.
+2. **Whole-set reservation.** 4-GPU DDP jobs need all four cards free at once.
+3. **No double booking within a tick.** A device table plus the `prev` poll, and
+   the reservation is written to state before the next job is considered.
+4. **Reap before remove.** Exit code, wall time, log tail and status row first, then
+   remove the labelled container. No `--rm`.
+5. **Terminal states are final.** A failed row is never relaunched automatically.
+6. **Adopt, do not relaunch.** At import/cutover, a running `<prefix>*` container is
+   adopted as `running` (as D-238 did); `queue import` creates specs only for rows
+   that never started and checks `docker ps` for live names first.
+7. **The cron guard must go at cutover.** `watcher_guard.sh` runs every 10 minutes
+   and would restart the old watcher, creating two owners. The checklist prints
+   the cron line; the user disables it; the daemon refuses ownership while the line
+   is still there (§12).
+8. **Kill-first restart = one-per-project guard.** `ps -p PID -o args=` with a
+   bracket pattern plus `kill -0`, never `pgrep -f`.
+9. **Drained is not dead.** Keep the D-232 behaviour in `daemon status`.
 
-0. **Shadow (today + queue landed).** `migration.mode: "shadow"`: the daemon
-   runs the queue in dry-run against the real `queue_status.tsv`, writing
-   `would_launch` lines to `queue.log`; it launches nothing. Compare one day of
-   decisions against the watcher's own log; any disagreement is a bug in the
-   queue or the config.
-1. **Smoke-only.** `migration.mode: "smoke"`: only jobs whose `name` matches
-   `exclude_jobs` (`smoke_*`) are launched, CPU-only, tiny config, chained
-   `submit ... --after`. Three consecutive green smokes with the real launcher.
-2. **Cutover.** `migration.mode: "owner"`: the daemon launches from the queue,
-   the watcher is stopped **by pid** (`watcher.pid`, checked alive and
-   `ps -o args` matching `queue_behind_e6.sh` first, §6.3), and the pid file is
-   moved to `.trash/`. `wakey status` shows both owners during the switch; the
-   daemon refuses to dispatch while a live foreign watcher owns the queue and
-   `mode != "owner"`, which is the guard against double launching.
+## 10. Migration for DenseAnalysis
+
+The project watcher stays the owner until the queue passes a smoke-only trial.
+Four reversible phases:
+
+0. **Shadow.** `migration.mode: "shadow"`: the daemon runs the queue in dry-run
+   against the real `queue_status.tsv`, writing `would_launch` lines to
+   `queue.log`; it launches nothing. Compare one day of decisions with the
+   watcher's log; every disagreement is a queue or config bug.
+1. **Smoke-only.** `mode: "smoke"`: only `smoke_*` jobs launch, CPU-only, chained
+   with `--after`. Three consecutive green smokes with the real launcher.
+2. **Cutover.** `mode: "owner"`: the daemon dispatches, the watcher is stopped by
+   pid (alive, `ps -o args` matches `queue_behind_e6.sh`, §6.3), the pid file moves
+   to `.trash/`, and the user disables the cron line. The daemon refuses to
+   dispatch while a live foreign watcher owns the queue, and refuses ownership
+   while the cron line is present (`crontab -l`, read-only).
 3. **Import, not sync.** `wakey queue import --status-file` reads
-   `queue_status.tsv` once and creates job specs for rows that have not started;
-   after that the file is read-only history. The queue never writes it back.
+   `queue_status.tsv` once, creates specs for rows that never started, adopts
+   running containers; afterwards the file is read-only history.
 
 Rollback is one command: `wakey queue pause` (dispatch stops, monitor keeps
-running), then restart the watcher by its own script. Nothing in the queue
-deletes a run or a log; `archive/` only moves rows.
+running), then restart the watcher by its own script. Nothing in the queue deletes
+a run or a log; `archive/` only moves rows.
 
-## 9. New power vs AGENTS.md §6 (the diff)
+## 11. Root-owned outputs and the HF cache
 
-Each line below is a capability the queue adds, and the rule text that must
-change with it. Nothing here is implemented yet.
+- Job containers run as root, so outputs are root-owned and `michael` cannot move
+  them to `.trash`. `.trash` moves of job outputs therefore run through a labelled
+  helper container (`docker run --rm` of the same image, only paths inside the wakey
+  dir or the project's declared output roots). `--user $(id -u):$(id -g)` is added
+  per image only after the DenseAnalysis agent verifies the image tolerates it.
+- The HF cache is mounted read-only for jobs. Populating it (the
+  `hf_offline_cache_miss` playbook) is its own job with the cache mounted
+  read-write (`rw_by_family`) and the same guard checks.
 
-**§6.1 Where wakey may write** — unchanged for the daemon (wakey dir +
-`/tmp/wakey-michael-*`). New sentence:
+## 12. New power vs AGENTS.md §6 (the diff — shown, not applied)
 
-> A container launched by the queue writes only under the project `data_root`
-> from its config (`/data/michael`), and only inside the declared `outputs`.
+Each line is a capability the queue adds and the rule text that must change with
+it. **Nothing here is applied**; the user approves this diff together with phase 2.
 
-**§6.2 Deleting on the server** — unchanged (`mv` into `.trash`). New sentence:
+**§6.1 Where wakey may write** — new sentence:
+
+> A container launched by the queue writes only under the project `data_root` from
+> its config (`/data/michael`), and only inside the declared `outputs`.
+
+**§6.2 Deleting on the server** — new sentence:
 
 > Queue rows and job dirs are never deleted; finished rows move to
-> `state/archive/<yyyy-mm>/`.
+> `state/archive/<yyyy-mm>/`. `.trash` moves of root-owned job outputs run through
+> a labelled helper container, because the host user cannot move them.
 
-**§6.3 Processes** — new sentence (cancel/timeout use files, not signals):
+**§6.3 Processes** — new sentence:
 
-> The queue signals nothing. Cancel and timeout are file flags (`CANCEL`,
-> `STOP`) read by the daemon, which then stops only containers it launched,
-> after checking name prefix `wakey-michael-<project>-`, the label
-> `wakey.owner=michael` and the label `wakey.job=<job_id>`. Stopping a container
-> is the only stop ever issued, and its log tail is stored first.
+> The queue signals nothing. Cancel and timeout are file flags (`CANCEL`, `STOP`)
+> read by the daemon, which then stops only containers it launched, after checking
+> the configured container prefix, the label `wakey.owner=michael` and the label
+> `wakey.job=<job_id>`. Its log tail and exit code are stored first.
 
-**§6.4 Docker** — the test-only limits become test-only explicitly:
+**§6.4 Docker** — the test-only limits become explicitly test-only:
 
-> Test containers keep `--cpus 1 --memory 512m`, no `--gpus`, `--pull=never`.
-> Real jobs launched by a project daemon are named
-> `wakey-<owner>-<project>-<job>` (the pattern is derived from the name), carry the
-> labels `wakey.owner`, `wakey.project`, `wakey.job`, use
-> `--gpus '"device=…"'` for the cards the daemon decided are free,
-> `--cpus/--memory/--shm-size` from the project config, `--pull=never`, no `--rm`,
-> and exactly the mounts the project declares: read-only roots, read-write only
-> for declared outputs and caches. A mount whose host contains the wakey dir is
-> refused (its `realpath` would expose `audit.log`, `state/` and the pyz).
+> Test containers keep `--cpus 1 --memory 512m`, no `--gpus`, `--pull=never`. Real
+> jobs launched by a project daemon are named `<project prefix><job>`, carry the
+> labels `wakey.owner`, `wakey.project`, `wakey.job`, use `--gpus
+> '"device=…"'` for the cards the daemon decided are free, `--cpus/--memory/
+> --shm-size` only from the project config, `--pull=never`, no `--rm`, and exactly
+> the declared mounts. A mount whose host contains the wakey dir is refused.
 
 **§6.5 GPUs and load** — new paragraph:
 
-> Every card `nvidia-smi` reports may be used; there is no GPU budget. A GPU
-> counts as free only when it has no compute processes (anyone's) and at least
+> `gpus.allowed` names the cards this project may use (`[0, 1, 2, 3]` for dense); a
+> card is free only when it has no compute processes (anyone's) and at least
 > `min_free_mib` free on two consecutive polls. Foreign processes make a card not
-> free and are never touched. If the wanted cards are busy the job waits; the
-> queue never preempts, never falls back to another card, and never runs more than
-> `gpus.max_concurrent` jobs at once (default: the number of GPUs). After a launch
-> the daemon re-checks the card and reports `gpu_contended` once if a foreign
-> process appeared; it does not stop or move the job.
+> free and are never touched. A multi-card job reserves the whole set. The queue
+> never preempts, never falls back to another card, and never runs more than
+> `gpus.max_concurrent` jobs. After a launch the daemon re-checks the card and
+> reports `gpu_contended` once; it does not stop or move the job. GPU jobs need an
+> approved plan (family + config hash + seeds + card-hours), recorded in the
+> project file; a submit without one is refused.
 
 **§6.6 Enforcement and audit** — new paragraph:
 
 > The daemon enforces §6.1–§6.5 itself, with a refusal test for each: a mount
-> outside `data_root`, a GPU outside the allow-list, an image not on the server,
-> a stop of a container whose labels do not match, a dispatch while a foreign
-> watcher owns the queue. Every launch appends one audit line: time, session,
-> `action=launch`, job id, container, image digest, GPU ids, command hash.
-> Cancel, timeout, stop and archive each append their own line.
+> outside `data_root` or exposing the wakey dir, a GPU outside the allow-list, an
+> image not on the server, a stop of a container whose labels do not match, a
+> dispatch while a foreign watcher or the cron guard owns the queue, a GPU submit
+> without an approved plan. Every launch appends one audit line (time, session,
+> `action=launch`, job, container, image ID, GPU ids, command hash); cancel,
+> timeout, stop and archive append their own.
 
 **New §6.7 Queue ownership:**
 
 > Only one owner may dispatch for a project. The queue refuses to launch while
-> `migration.watcher_pid_file` names a live watcher whose args match, and a
-> second daemon is refused by the existing one-per-project guard. Cutover is
-> recorded in `audit.log` (`action=queue-owner`).
+> `migration.watcher_pid_file` names a live watcher whose args match, and while
+> `migration.cron_contains` appears in `crontab -l`. A second daemon is refused by
+> the existing one-per-project guard. Cutover is recorded in `audit.log`
+> (`action=queue-owner`).
 
-No rule is weakened; two are narrowed to "test containers only", and three new
+No rule is weakened; two are narrowed to "test containers only", and three
 sections/paragraphs are added.
 
-## 10. CLI signatures
+**§9/§10 (approval)** — replaces "ask before any GPU job":
 
-Implemented in phase 1 (marked ✅) and designed for the later phases:
+> GPU approval is per plan: family, config hash, seeds and card-hour estimate,
+> approved by the user in conversation (time and text recorded). Members of an
+> approved plan may be submitted without further approval, within
+> `gpus.max_concurrent`, the timeouts and the free-card rule. A new family or a
+> changed configuration needs a new approval. CPU-only smoke needs none.
+
+## 13. CLI signatures
+
+Implemented in phase 1 (✅) and designed for later phases:
 
 ```
-✅ wakey project init [--project NAME] [--repo PATH] [--remote HOST]
+✅ wakey project init --container-prefix PREFIX --images ID[,ID]
+                      [--project NAME] [--repo PATH] [--remote HOST]
                       [--data-root DIR] [--workdir DIR] [--target T]
-                      [--gpus all|none|2,3] [--images IMG,IMG]
-                      [--inputs GLOB ...] [--outputs PATH ...] [--caches PATH ...]
-                      [--env KEY=VALUE ...] [--env-whitelist KEY ...]
+                      [--gpus 0,1,2,3] [--min-free-mib 23000] [--max-concurrent 4]
+                      [--family NAME:TIMEOUT_MIN:OUTPUT_GB ...] [--default-family NAME]
                       [--mount-ro HOST[:TARGET] ...] [--mount-rw HOST[:TARGET] ...]
-                      [--legacy-pattern REGEX] [--min-free-gb N] [--timeout-min N]
-                      [--force]
+                      [--mount-rw-family FAMILY:HOST[:TARGET] ...]
+                      [--disk-headroom 1.5] [--legacy-pattern REGEX]
+                      [--env KEY=VALUE ...] [--env-whitelist KEY ...]
+                      [--cpus N] [--memory 48g] [--shm 16g] [--force]
 ✅ wakey project show|validate [FILE] [--json]
+✅ wakey project set container.prefix PREFIX [--file FILE]
+✅ wakey project approve --family F --cmd-file FILE [--gpus 0,1]
+                         --card-hours N [--seeds 0,1,2] --text "approval"
+                         [--approved-by NAME] [--at ISO] [--file FILE]
 
-✅ wakey submit [--project-file FILE] [--remote HOST] --dry-run
+✅ wakey submit --dry-run [--project-file FILE] [--remote HOST]
                (--cmd-file FILE | -- CMD [ARG...])
-               [--name NAME] [--gpus all|none|2,3 | --cpu-only]
-               [--timeout-min N] [--input GLOB ...] [--output PATH ...] [--json]
+               [--name NAME] [--family F] [--gpus 0,1 | --cpu-only]
+               [--input GLOB ...] [--output PATH ...] [--json]
+   (any submit without --dry-run exits 2 in phase 1; a GPU submit without an
+    approved plan exits 3)
 
-   wakey submit ... [--chain CHAIN] [--after JOB_ID ...]
-               [--image IMAGE] [--cpus N] [--memory 48g]
-               [--mode agent|chain]                      # phase 2
-   wakey status [--project NAME] [--remote HOST | --local]
-                [--chain CHAIN] [JOB_ID] [--json]        # phase 2
+   wakey submit ... [--chain CHAIN] [--after JOB_ID ...] [--mode agent|chain]  # phase 2
+   wakey status [--project NAME] [--remote HOST | --local] [JOB_ID] [--json]
    wakey cancel [--project NAME] [--remote HOST | --local] JOB_ID [--reason TEXT]
-
-   wakey queue list   [--project NAME] [--remote HOST] [--json]
-   wakey queue pause  [--project NAME] [--remote HOST]
-   wakey queue resume [--project NAME] [--remote HOST]
-   wakey queue import [--project NAME] [--remote HOST] --status-file FILE
-
-   wakey daemon run   --project NAME [--poll 30] [--dry-run]     # server, internal
-   wakey daemon status [--project NAME] [--remote HOST]          # replaces monitor-status
+   wakey queue list|pause|resume|import ...
+   wakey daemon run --project NAME [--poll 30] [--dry-run]     # server, internal
+   wakey daemon status [--project NAME] [--remote HOST]
 ```
 
-Exit codes stay 0 ok / 1 failure / 2 usage / 3 refused. `submit` prints the
-`job_id` and, with `--dry-run`, the full docker argv and preflight result without
-uploading or launching anything (the §6.6 "show the exact command first" path).
-Phase 1 refuses any `submit` without `--dry-run` (exit 2) and writes no queue
-state.
+Exit codes: 0 ok / 1 failure / 2 usage / 3 refused. `submit --dry-run` prints the
+family, the plan check, the full docker argv and the preflight result without
+uploading or launching anything — the §6.6 "show the exact command first" path.
 
-## 11. MCP tool signatures
+## 14. MCP tool signatures
 
 New tools on the existing stdio server (`wakey mcp`, local or `--remote`):
 
 ```json
-{
-  "name": "wakey_submit",
-  "description": "Submit a job to the project queue. Returns the job id. Blocks nothing; use wait_for_event for the wake.",
-  "inputSchema": {"type": "object", "required": ["cmd_file"],
-    "properties": {
-      "cmd_file": {"type": "string", "description": "absolute path to a JSON argv list or a one-token-per-line file"},
-      "name": {"type": "string"},
-      "chain": {"type": "string"},
-      "after": {"type": "array", "items": {"type": "string"}},
-      "gpus": {"type": "array", "items": {"type": "integer"}},
-      "timeout_min": {"type": "number"},
-      "env": {"type": "object", "additionalProperties": {"type": "string"}},
-      "mode": {"type": "string", "enum": ["agent", "chain"]},
-      "dry_run": {"type": "boolean", "default": false}
-    }}
-}
+{"name": "wakey_submit",
+ "description": "Submit a job to the project queue. Returns the job id. Blocks nothing; use wait_for_event for the wake.",
+ "inputSchema": {"type": "object", "required": ["cmd_file"],
+   "properties": {"cmd_file": {"type": "string"},
+                  "name": {"type": "string"},
+                  "family": {"type": "string"},
+                  "chain": {"type": "string"},
+                  "after": {"type": "array", "items": {"type": "string"}},
+                  "gpus": {"type": "array", "items": {"type": "integer"}},
+                  "env": {"type": "object"},
+                  "mode": {"type": "string", "enum": ["agent", "chain"]},
+                  "dry_run": {"type": "boolean", "default": true}}}}
 ```
 
 ```json
-{
-  "name": "wakey_status",
-  "description": "Queue and job status for one project: ready/blocked/running rows, GPU state, chain progress.",
-  "inputSchema": {"type": "object", "properties": {
-    "job_id": {"type": "string"},
-    "chain": {"type": "string"},
-    "json": {"type": "boolean", "default": true}}}
-}
+{"name": "wakey_status",
+ "description": "Queue and job status for one project: ready/blocked/running rows, GPU state, plan, chain progress.",
+ "inputSchema": {"type": "object", "properties": {
+   "job_id": {"type": "string"}, "chain": {"type": "string"},
+   "json": {"type": "boolean", "default": true}}}}
 ```
 
 ```json
-{
-  "name": "wakey_cancel",
-  "description": "Cancel a job: sets a CANCEL flag, the daemon stops its container. Does not kill processes.",
-  "inputSchema": {"type": "object", "required": ["job_id"],
-    "properties": {"job_id": {"type": "string"}, "reason": {"type": "string"}}}
-}
+{"name": "wakey_cancel",
+ "description": "Cancel a job: sets a CANCEL flag; the daemon stops its container. Does not kill processes.",
+ "inputSchema": {"type": "object", "required": ["job_id"],
+   "properties": {"job_id": {"type": "string"}, "reason": {"type": "string"}}}}
 ```
 
-`wait_for_event`, `list_jobs` and `job_digest` keep their signatures; queue jobs
-appear in `list_jobs` with `state` (`pending|ready|blocked|running|done|failed|
-cancelled|skipped|timed_out`) and in `job_digest` with the same digest shape as
-today, so the agent loop does not change:
+`plan` is a required argument of `wakey_submit` for any job with `gpus`; the tool
+refuses and names the missing or mismatched plan. `wait_for_event`, `list_jobs`
+and `job_digest` keep their signatures; queue jobs appear in `list_jobs` with
+`state` and in `job_digest` with today's digest shape, so the agent loop does not
+change: `submit → end turn → [wakey] digest → status → submit next / fix / stop`.
+
+## 15. Status, and what only the DenseAnalysis agent can answer
+
+Implemented (phase 1):
+
+- `src/wakey/project.py` — schema v2, container prefix/legacy patterns, mounts
+  (ro/rw/rw_by_family), gpus, families, images, disk, env, plans, migration,
+  `docker_argv`, `host_path`, `set_container_prefix`, `approve_plan`, `plan_check`.
+- `src/wakey/preflight.py` — read-only checks (inputs, sidecars, outputs, disk with
+  the per-family threshold, image, command syntax, env) and the free-card decision.
+- `src/wakey/project_probe.py` — read-only server probe for `project init`.
+- CLI `project init|show|validate|set|approve` and `submit --dry-run` with the plan
+  gate.
+- Tests: `tests/test_project.py` (58), `tests/test_preflight.py` (20).
+
+Not implemented: queue state, dispatch, chains, `status`/`cancel`, MCP tools,
+daemon heartbeat in the stream + `daemon_dead`, `gpu_contended`, import/cutover.
+Nothing on the lab is changed by phase 1 — preflight only reads. The AGENTS.md §6
+diff in §12 is written but **not applied**.
+
+Open items for the user, and for the DenseAnalysis agent (`[verify]` above):
+
+1. The container prefix for DenseAnalysis (the live monitor keeps `^da_` until the
+   file exists), and the pinned ID of `colbert-quest:v6`.
+2. Exact input/output paths per family, the BEIR collection path, and which
+   scripts write shared aggregate outputs (per-job files or `append`?).
+3. Which `.npy` inputs lack sidecars, and whether any script hard-codes `/hf`
+   instead of reading `HF_HOME` (the mount plan assumes `HF_HOME=/hf`).
+4. Whether each image runs as root and would work with `--user michael's
+   uid:gid`; host RAM and the peak RSS of the ColBERT k-means and e5-large
+   GradCache runs, before any `resources` cap is set.
+5. Does AGENTS.md get the §12 diff (including plan-level GPU approval) now, or
+   with phase 2?
+
+Prompt for the DenseAnalysis agent to fill the `[verify]` items:
 
 ```
-submit → end turn → [wakey] digest → status → submit next / fix / stop
+Read-only, no launches. For the WakeyWakey queue config, report from the scripts
+(file:line), not from memory:
+1. Per job family (train e5-base/e5-large/Qwen3, encode p313, rank/eval p226/p312,
+   BEIR p301, title p300, ColBERT p308/p311): every input path or glob it opens,
+   every output path it writes, and whether any output is a shared file updated by
+   several jobs.
+2. Which .npy inputs lack a .json sidecar.
+3. Whether any script hard-codes /hf (vs reading HF_HOME).
+4. Image IDs for logicol-repro:v1, mci-family:latest, colbert-quest:v6.
+5. Host RAM, and the peak RSS of the ColBERT k-means and the e5-large GradCache
+   runs if recorded.
+6. Whether each image runs as root and would work with --user michael's uid:gid.
+Write it as a table in the day's decision file; commit (not paper/), push, end the
+turn.
 ```
-
-## 12. Status and what must be answered first
-
-- Implemented (phase 1, 2026-12-11): `src/wakey/project.py` (schema, derived
-  container names, mounts, exact docker argv), `src/wakey/preflight.py`
-  (read-only checks, GPU decision), `src/wakey/project_probe.py`, and the CLI
-  `wakey project init|show|validate` + `wakey submit --dry-run`. Tests:
-  `tests/test_project.py`, `tests/test_preflight.py`.
-- Not implemented: queue state, dispatch, chains, `status`/`cancel`, MCP tools,
-  daemon heartbeat in the stream + `daemon_dead`, `gpu_contended`. Nothing on the
-  lab is changed by phase 1 — preflight only reads.
-- The AGENTS.md §6 diff in §9 is written but **not applied**; it needs the user's
-  explicit approval, because it is the rule set every later phase leans on.
-- Answered at review (2026-12-11): GPUs = every card, free-card rule, no budget,
-  no per-job approval; mounts = narrow `host:target` pairs, `data_root` read-only;
-  naming = derived; env = server config only; daemon death = heartbeat age in the
-  stream.
-- Still open for the user:
-  1. Which `wakey.project.json` values for DenseAnalysis are correct beyond the
-     probe (image tag to pin, `caches`, `min_free_gb` for that project).
-  2. Cutover owner: does the DenseAnalysis watcher stay for the next grid, and is
-     the smoke-only trial allowed through the real launcher
-     (`wakey-michael-dense-smoke_*`)?
-  3. Is the first real GPU job the DenseAnalysis smoke (`p311_colbert_smoke.py`),
-     and which card may it claim?
-  4. Does §6 of AGENTS.md get the diff in §9 now, or after phase 2 lands?
