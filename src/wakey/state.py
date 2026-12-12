@@ -83,6 +83,18 @@ def daemon_path(project: str) -> Path:
     return daemons_dir() / f"{safe}.json"
 
 
+def episodes_path(project: str) -> Path:
+    """Episode memory of the project engine, shared across restarts.
+
+    The per-job ``monitor.json`` dies with the job id.  Episode state has to
+    outlive it: a restarted engine must not announce an empty queue, a stall or
+    a dead watcher that the previous engine already reported for the same
+    episode.
+    """
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", (project or "").strip()) or "unknown"
+    return daemons_dir() / f"{safe}.episodes.json"
+
+
 def read_daemons(now: float | None = None) -> list[dict[str, Any]]:
     """Read every heartbeat; ``age_s`` is None when the tick time is missing."""
     from wakey.util import pid_alive

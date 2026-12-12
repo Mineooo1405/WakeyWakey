@@ -397,6 +397,13 @@ Superseded and never allowed: `colbert-quest:v1`–`v5`.
 
 - Coalescing stays: events within `coalesceSeconds` become one message, one block
   per event, digest first.
+- Episode state survives an engine restart. `queue_empty`, `stall`, `early_error` and
+  `watcher_dead` record their current episode (start time, container id) and whether
+  they already fired in `state/daemons/<project>.episodes.json`; a restarted daemon or
+  monitor loads it, so a restart does not re-announce an empty queue, a stall or a dead
+  watcher the previous engine already reported. An episode ends only on a real
+  transition: a matching container appears, a new log line arrives, the container id
+  changes, or the watcher is alive again.
 - Caps: `wake.cap_per_hour` per loop key (queue job: its `chain`; agent mode:
   `job_id`; monitor events: `job:rule:container`), plus the per-session cap. Cap
   notes are delivered once per key.

@@ -385,6 +385,93 @@ class MonitorState:
                                    for k, v in (value or {}).items()}
 
 
+class Episodes:
+    """Episode memory that outlives a single engine process.
+
+    ``jobs/<id>/monitor.json`` dies with the job id, so a restarted engine would
+    re-announce an empty queue, a stall or a dead watcher that the previous
+    engine already reported.  The episode state lives in
+    ``state/daemons/<project>.episodes.json`` instead, one record per
+    episode-based rule:
+
+    * ``queue_empty``  ``{"started_at", "fired", "reason", "marker"}``
+    * ``watcher_dead`` ``{"key", "fired"}``
+    * ``stall``        ``{container: {"key", "fired"}}``
+    * ``early_error``  ``{container_id: {"started_at", "pattern", "count", "fired"}}``
+
+    An episode ends only on a real transition (a matching container appears, a
+    new log line arrives, the container id changes, the watcher is alive again).
+    Until then a new engine loads the record, sees ``fired`` and stays quiet.
+    """
+
+    RULES = ("queue_empty", "watcher_dead", "stall", "early_error")
+
+    def __init__(self, path: Path | None):
+        self.path = path
+        self.data: dict[str, Any] = {}
+        self._dirty = False
+
+    def load(self) -> None:
+        if self.path is None:
+            return
+        raw = read_json(self.path, {}) or {}
+        if isinstance(raw, dict):
+            self.data = {key: value for key, value in raw.items()
+                         if key in self.RULES and isinstance(value, dict)}
+
+    def get(self, rule: str, key: str = "") -> dict[str, Any] | None:
+        value = self.data.get(rule)
+        if not isinstance(value, dict):
+            return None
+        if not key:
+            return value if "fired" in value else None
+        entry = value.get(key)
+        return entry if isinstance(entry, dict) else None
+
+    def put(self, rule: str, key: str, entry: dict[str, Any]) -> None:
+        bucket = self.data.get(rule)
+        if not isinstance(bucket, dict) or "fired" in bucket:
+            bucket = {}
+            self.data[rule] = bucket
+        bucket[key] = entry
+        self._dirty = True
+
+    def set(self, rule: str, value: dict[str, Any]) -> None:
+        self.data[rule] = value
+        self._dirty = True
+
+    def drop(self, rule: str, key: str = "") -> None:
+        if key:
+            bucket = self.data.get(rule)
+            if isinstance(bucket, dict) and key in bucket:
+                del bucket[key]
+                self._dirty = True
+            return
+        if rule in self.data:
+            del self.data[rule]
+            self._dirty = True
+
+    def keep_only(self, rule: str, keys: set[str]) -> None:
+        bucket = self.data.get(rule)
+        if not isinstance(bucket, dict) or "fired" in bucket:
+            return
+        for key in list(bucket):
+            if key not in keys:
+                del bucket[key]
+                self._dirty = True
+
+    def save(self) -> None:
+        if self.path is None or not self._dirty:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        write_json(self.path, self.data)
+        try:
+            os.chmod(self.path, 0o600)
+        except OSError:
+            pass
+        self._dirty = False
+
+
 class Monitor:
     def __init__(self, config: dict[str, Any], job_id: str,
                  runner: Runner | None = None,
@@ -400,14 +487,60 @@ class Monitor:
         self.directory = state.job_dir(job_id)
         self.state = MonitorState()
         self._load()
+        self.episodes = Episodes(self._episodes_path())
+        self.episodes.load()
+        self._apply_episodes()
 
     # -- persistence -------------------------------------------------------
 
     def _state_path(self) -> Path:
         return self.directory / "monitor.json"
 
+    def _episodes_path(self) -> Path | None:
+        """Project-level episode memory; None for a project-less monitor."""
+        project = str(self.config.get("project") or "")
+        if not project:
+            return None
+        return state.episodes_path(project)
+
     def _load(self) -> None:
         self.state.load(read_json(self._state_path(), {}) or {})
+
+    def _apply_episodes(self) -> None:
+        """A restarted engine continues the episode the previous one reported."""
+        queued = self.episodes.get("queue_empty")
+        if queued:
+            started = queued.get("started_at")
+            if isinstance(started, (int, float)):
+                self.state.empty_since = float(started)
+            if queued.get("fired"):
+                self.state.armed_empty = False
+        stalled = self.episodes.data.get("stall")
+        if isinstance(stalled, dict):
+            for name, entry in stalled.items():
+                if not isinstance(entry, dict) or not entry.get("fired"):
+                    continue
+                self.state.stall_armed[str(name)] = False
+                key = str(entry.get("key") or "")
+                try:
+                    anchor = float(key.rsplit("|", 1)[-1])
+                except ValueError:
+                    continue
+                # The silence started before this engine did: keep the anchor so the
+                # episode cannot be reported twice, and a new line still re-arms it.
+                if anchor > 0:
+                    self.state.log_ts.setdefault(str(name), anchor)
+        early = self.episodes.data.get("early_error")
+        if isinstance(early, dict):
+            for cid, entry in early.items():
+                if not isinstance(entry, dict):
+                    continue
+                self.state.early_armed[str(cid)] = {
+                    "started_at": str(entry.get("started_at") or ""),
+                    "patterns": [],
+                    "pattern": entry.get("pattern"),
+                    "count": int(entry.get("count") or 0),
+                }
 
     def _save(self, now: float) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -535,8 +668,14 @@ class Monitor:
         for key in list(self.state.early_armed):
             if key not in live_ids and key not in infos:
                 del self.state.early_armed[key]
+        # Episodes end only on a real transition: a container disappearing ends its
+        # stall/early_error episode, the queue_empty and watcher_dead episodes keep
+        # their record until the transition that ends them.
+        self.episodes.keep_only("stall", set(infos))
+        self.episodes.keep_only("early_error", live_ids)
 
         self._save(now)
+        self.episodes.save()
         meta = state.load_meta(self.directory)
         if meta:
             meta["heartbeat_at"] = now
@@ -606,9 +745,24 @@ class Monitor:
         if running:
             self.state.armed_empty = True
             self.state.empty_since = None
+            self.episodes.drop("queue_empty")
             return []
         if self.state.empty_since is None:
             self.state.empty_since = now
+        queued = self.episodes.get("queue_empty")
+        if queued and abs(float(queued.get("started_at") or 0.0)
+                          - float(self.state.empty_since)) > 0.5:
+            queued = None  # a different emptiness stretch: the old episode ended
+        if queued is None:
+            queued = {"started_at": float(self.state.empty_since), "fired": False,
+                      "reason": "idle"}
+            self.episodes.set("queue_empty", queued)
+        if queued.get("fired"):
+            # A previous engine already announced this stretch; a restart must not
+            # announce it again.  Only a real transition (a container appearing)
+            # ends the episode.
+            self.state.armed_empty = False
+            return []
         idle_min = (now - self.state.empty_since) / 60.0
         if self.state.armed_empty and idle_min >= float(cfg.get("empty_min") or 10.0):
             self.state.armed_empty = False
@@ -616,6 +770,9 @@ class Monitor:
                                     drained=bool(self.state.drained_seen),
                                     evidence={"empty_min": cfg.get("empty_min"),
                                               "drained": bool(self.state.drained_seen)})
+            if event:
+                queued["fired"] = True
+                self.episodes.set("queue_empty", queued)
             return [event] if event else []
         return []
 
@@ -631,11 +788,18 @@ class Monitor:
             act = activity.get(name) or {"active": False, "idle_min": 0.0}
             if act.get("active"):
                 self.state.stall_armed[name] = True
+                self.episodes.drop("stall", name)
             if gpus is None:
                 known.append(name)
                 continue
             if not gpus:
                 continue  # CPU-only job: log_silent is the rule that applies
+            key = (f"{infos[name].get('started_at', '')}|"
+                   f"{int(self.state.log_ts.get(name) or 0)}")
+            episode = self.episodes.get("stall", name)
+            if episode and episode.get("key") == key and episode.get("fired"):
+                # The same silence a previous engine already reported.
+                self.state.stall_armed[name] = False
             armed = self.state.stall_armed.get(name, True)
             idle_min = act.get("idle_min", 0.0)
             gpu_idle = all(int(util.get(gpu, 0)) == 0 for gpu in gpus)
@@ -651,6 +815,7 @@ class Monitor:
                               "stall_min": cfg.get("stall_min")},
                     log_tail=self._tail(name))
                 if event:
+                    self.episodes.put("stall", name, {"key": key, "fired": True})
                     emitted.append(event)
         self.state.unknown_gpus = known
         return emitted
@@ -727,10 +892,11 @@ class Monitor:
             if not fresh:
                 continue
             cid = str(infos[name].get("id") or "") or f"name:{name}"
-            entry = self.state.early_armed.get(cid)
+            entry = self.episodes.get("early_error", cid)
             if entry is None:
-                entry = {"pattern": None, "count": 0}
-                self.state.early_armed[cid] = entry
+                entry = {"started_at": str(infos[name].get("started_at") or ""),
+                         "pattern": None, "count": 0, "fired": False}
+                self.episodes.put("early_error", cid, entry)
             first_hit = None
             hits: list[str] = []
             for pattern in patterns:
@@ -742,7 +908,16 @@ class Monitor:
                     entry["pattern"] = pattern.pattern
                     first_hit = pattern.pattern
                     hits = matched
+            # Mirror into the in-memory counters for status output and tests.
+            self.state.early_armed[cid] = {"started_at": entry.get("started_at", ""),
+                                           "patterns": [], "pattern": entry.get("pattern"),
+                                           "count": int(entry.get("count") or 0)}
             if first_hit is None:
+                self.episodes.put("early_error", cid, entry)
+                continue
+            if entry.get("fired"):
+                # One early_error per container lifetime: later matches only count.
+                self.episodes.put("early_error", cid, entry)
                 continue
             event = self._emit_rule(
                 "early_error", now,
@@ -752,7 +927,9 @@ class Monitor:
                           "match_count": int(entry.get("count") or 0)},
                 log_tail=hits[-TAIL_LINES:])
             if event:
+                entry["fired"] = True
                 emitted.append(event)
+            self.episodes.put("early_error", cid, entry)
         return emitted
 
     def _check_oom_killed(self, now, infos, util, activity, running) -> list[dict[str, Any]]:
@@ -812,9 +989,11 @@ class Monitor:
             pid_gone = True
         heartbeat_file = str(cfg.get("heartbeat_file") or "")
         heartbeat_age_min: float | None = None
+        heartbeat_mtime: float | None = None
         if heartbeat_file:
             try:
-                heartbeat_age_min = (now - os.path.getmtime(heartbeat_file)) / 60.0
+                heartbeat_mtime = os.path.getmtime(heartbeat_file)
+                heartbeat_age_min = (now - heartbeat_mtime) / 60.0
             except OSError:
                 heartbeat_age_min = None
         max_age_min = float(cfg.get("max_age_min") or 10.0)
@@ -830,12 +1009,14 @@ class Monitor:
             self.state.watcher_armed = True
             self.state.watcher_restarted = False
             self.state.drained_seen = False
+            self.episodes.drop("watcher_dead")
             return []
         if marker.get("consistent"):
             # D-232: the queue watcher exited after draining the queue.  That is a
             # normal end, not a failure: it feeds queue_empty once per transition.
             self.state.watcher_armed = True
             self.state.watcher_restarted = False
+            self.episodes.drop("watcher_dead")
             if not self.state.drained_seen:
                 self.state.drained_seen = True
                 self._feed_queue_empty(now)
@@ -853,6 +1034,14 @@ class Monitor:
             return []
         self.state.watcher_restarted = False
         self.state.drained_seen = False
+        death_key = f"{pid or 0}|{int(heartbeat_mtime) if heartbeat_mtime is not None else 0}"
+        dead_episode = self.episodes.get("watcher_dead")
+        if dead_episode and dead_episode.get("key") == death_key \
+                and dead_episode.get("fired"):
+            # Same death a previous engine already reported: stay quiet until the
+            # watcher actually comes back (alive) or dies again with a new pid.
+            self.state.watcher_armed = False
+            return []
         if not self.state.watcher_armed:
             return []
         self.state.watcher_armed = False
@@ -866,6 +1055,10 @@ class Monitor:
                       "drained_marker": marker,
                       "queue_log_tail": self._tail_lines(
                           str(cfg.get("queue_log_file") or ""), 5)})
+        if event:
+            self.episodes.set("watcher_dead", {"key": death_key, "fired": True,
+                                               "pid": pid,
+                                               "pid_file": pid_file})
         return [event] if event else []
 
     def _drained_marker(self, cfg: dict[str, Any]) -> dict[str, Any]:
@@ -941,10 +1134,16 @@ class Monitor:
     def _feed_queue_empty(self, now: float) -> None:
         """A drained watcher proves the queue is empty: let queue_empty fire once."""
         cfg = self._rule("queue_empty")
-        if cfg is None or self.state.containers or not self.state.armed_empty:
+        if cfg is None or self.state.containers:
             return
+        queued = self.episodes.get("queue_empty")
+        if queued and queued.get("fired"):
+            return  # a previous engine already reported this empty stretch
         span = float(cfg.get("empty_min") or 10.0)
         self.state.empty_since = now - span * 60.0
+        self.state.armed_empty = True
+        self.episodes.set("queue_empty", {"started_at": float(self.state.empty_since),
+                                          "fired": False, "reason": "drained"})
 
     def _check_disk(self, now, *unused) -> list[dict[str, Any]]:
         cfg = self._rule("disk_low")

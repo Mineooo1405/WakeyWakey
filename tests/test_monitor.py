@@ -919,3 +919,139 @@ def test_cap_is_per_rule_and_per_container() -> None:
     assert "early_error|da_b" in mon.state.rule_wakes
     assert "container_exited|da_a" in mon.state.rule_wakes
     assert len(emitted) == 6
+
+
+# -- episode state survives an engine restart --------------------------------
+
+
+def test_restart_during_an_empty_queue_that_fired_stays_quiet() -> None:
+    """A new engine must not re-announce an emptiness the old one reported."""
+    docker = FakeDocker()
+    clock = Clock()
+    emitted: list = []
+    first = make_monitor(docker, clock, emitted)
+    clock.now = BASE
+    first.tick()
+    clock.now = BASE + 600.0
+    first.tick()
+    assert [event["rule"] for event in emitted] == ["queue_empty"]
+    assert state.episodes_path("dense").is_file()
+
+    clock.now = BASE + 660.0
+    second = make_monitor(docker, clock, emitted, job_id="m-restart-0002")
+    second.tick()
+    clock.now = BASE + 720.0
+    second.tick()
+    assert [event["rule"] for event in emitted] == ["queue_empty"], \
+        "the restart repeated a queue_empty the previous engine already sent"
+
+
+def test_restart_after_the_queue_refilled_fires_once_for_the_new_episode() -> None:
+    docker = FakeDocker()
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(docker, clock, emitted)
+    clock.now = BASE
+    mon.tick()
+    clock.now = BASE + 600.0
+    mon.tick()
+    assert len(emitted) == 1
+    # A container appears: that ends the emptiness episode.
+    docker.names = ["da_new"]
+    docker.inspect["da_new"] = inspect_line(requests=[{"DeviceIDs": ["0"]}])
+    docker.logs = lambda name, argv: line_at(clock.now, "step")
+    clock.now = BASE + 700.0
+    mon.tick()
+    # Empty again: a new episode starts now, so it fires only 10 min later.
+    docker.names = []
+    clock.now = BASE + 800.0
+    mon.tick()
+    clock.now = BASE + 1400.0
+    mon.tick()
+    assert [event["rule"] for event in emitted] == ["queue_empty", "queue_empty"]
+    # A restart right after the second event must not add a third.
+    restart = make_monitor(docker, clock, emitted, job_id="m-restart-0003")
+    clock.now = BASE + 1460.0
+    restart.tick()
+    clock.now = BASE + 1520.0
+    restart.tick()
+    assert len(emitted) == 2
+
+
+def test_restart_does_not_repeat_a_reported_stall() -> None:
+    docker = FakeDocker()
+    docker.names = ["da_run"]
+    docker.inspect["da_run"] = inspect_line(requests=[{"DeviceIDs": ["1"]}])
+    docker.logs = lambda name, argv: line_at(BASE, "step 1")
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(docker, clock, emitted, rules=only("stall"))
+    clock.now = BASE
+    mon.tick()
+    clock.now = BASE + 31 * 60.0
+    mon.tick()
+    assert [event["rule"] for event in emitted] == ["stall"]
+
+    clock.now = BASE + 90 * 60.0
+    second = make_monitor(docker, clock, emitted, job_id="m-restart-0004",
+                          rules=only("stall"))
+    second.tick()
+    assert len(emitted) == 1, "the same silence was reported twice"
+    # A new log line ends the episode and re-arms the rule.
+    docker.logs = lambda name, argv: line_at(BASE + 91 * 60.0, "step 2")
+    clock.now = BASE + 91 * 60.0
+    second.tick()
+    clock.now = BASE + 125 * 60.0
+    second.tick()
+    assert len(emitted) == 2 and emitted[1]["rule"] == "stall"
+
+
+def test_restart_does_not_repeat_an_early_error_for_the_same_container() -> None:
+    docker = FakeDocker()
+    docker.names = ["da_err"]
+    docker.inspect["da_err"] = inspect_line(requests=[{"DeviceIDs": ["0"]}], cid="cid-a")
+    docker.logs = lambda name, argv: line_at(BASE + 60.0, "Traceback (most recent call last):")
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(docker, clock, emitted, rules=only("early_error"))
+    clock.now = BASE + 60.0
+    mon.tick()
+    assert len(emitted) == 1
+
+    clock.now = BASE + 120.0
+    second = make_monitor(docker, clock, emitted, job_id="m-restart-0005",
+                          rules=only("early_error"))
+    second.tick()
+    assert len(emitted) == 1, "one early_error per container lifetime"
+    assert second.episodes.get("early_error", "cid-a")["count"] == 2
+    # A new container id is a new lifetime and fires again.
+    docker.inspect["da_err"] = inspect_line(requests=[{"DeviceIDs": ["0"]}], cid="cid-b")
+    docker.logs = lambda name, argv: line_at(BASE + 180.0, "Traceback (most recent call last):")
+    clock.now = BASE + 180.0
+    second.tick()
+    assert len(emitted) == 2
+
+
+def test_restart_does_not_repeat_a_dead_watcher(tmp_path, monkeypatch) -> None:
+    pid_file = tmp_path / "watcher.pid"
+    pid_file.write_text("999999", encoding="utf-8")
+    clock = Clock()
+    emitted: list = []
+    rules = only("watcher_dead", pid_file=str(pid_file), max_age_min=10)
+    mon = make_monitor(FakeDocker(), clock, emitted, rules=rules)
+    monkeypatch.setattr(monitor, "pid_alive", lambda *_args: False)
+    mon.tick()
+    assert [event["rule"] for event in emitted] == ["watcher_dead"]
+
+    clock.now = BASE + 60.0
+    second = make_monitor(FakeDocker(), clock, emitted, job_id="m-restart-0006",
+                          rules=rules)
+    second.tick()
+    assert len(emitted) == 1, "the same dead watcher was reported twice"
+    # The watcher coming back ends the episode; a new death is a new episode.
+    monkeypatch.setattr(monitor, "pid_alive", lambda *_args: True)
+    second.tick()
+    monkeypatch.setattr(monitor, "pid_alive", lambda *_args: False)
+    clock.now = BASE + 120.0
+    second.tick()
+    assert len(emitted) == 2
