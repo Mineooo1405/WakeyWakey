@@ -57,6 +57,8 @@ def cmd_run(argv: list[str]) -> int:
     parser.add_argument("--cwd", default=None)
     parser.add_argument("--cmd-file", default=None,
                         help="file with the server command (JSON list or one argv per line)")
+    parser.add_argument("--expect", action="append", default=[], metavar="GLOB",
+                        help="file or glob the job must produce; the digest checks it")
     args = parser.parse_args(options)
     if args.cmd_file:
         if command:
@@ -72,7 +74,7 @@ def cmd_run(argv: list[str]) -> int:
     reap.reap_all()
     info = supervisor.start_job(command, name=args.name, stall_min=args.stall_min,
                                 timeout_s=args.timeout, session=args.session, cwd=args.cwd,
-                                test=args.test)
+                                test=args.test, expect=args.expect)
     print(f"job: {info['job_id']}")
     if args.name:
         print(f"  name: {args.name}")
@@ -92,6 +94,8 @@ def cmd_watch(argv: list[str]) -> int:
     parser.add_argument("--session", default=None)
     parser.add_argument("--cmd-file", default=None,
                         help="file with watch argv (JSON list or one argv per line)")
+    parser.add_argument("--expect", action="append", default=[], metavar="GLOB",
+                        help="host file or glob the watched job must produce")
     args = parser.parse_args(argv)
     if args.cmd_file:
         from wakey import remote as remote_mod
@@ -103,6 +107,9 @@ def cmd_watch(argv: list[str]) -> int:
         # The file is the complete server-side argv; parse it as such.
         return cmd_watch(extra)
     if args.container:
+        if args.expect:
+            parser.error("--expect cannot check paths inside a container; "
+                         "declare the glob on the host that runs the job")
         directory = supervisor.make_container_job(args.container, name=args.name,
                                                   stall_min=args.stall_min,
                                                   timeout_s=args.timeout,
@@ -114,7 +121,7 @@ def cmd_watch(argv: list[str]) -> int:
         parser.error("watch needs --pid and --log, or --container NAME")
     directory = supervisor.start_watch(args.pid, args.log, name=args.name,
                                        stall_min=args.stall_min, timeout_s=args.timeout,
-                                       session=args.session)
+                                       session=args.session, expect=args.expect)
     code = supervisor.supervise(directory)
     print(digest_mod.render_digest(digest_mod.build_digest(directory)))
     return code
@@ -1235,6 +1242,8 @@ def cmd_remote(argv: list[str]) -> int:
                             help="mark the remote job as a test job (concurrency cap)")
         parser.add_argument("--cmd-file", default=None,
                             help="file with the server command (JSON list or one argv per line)")
+        parser.add_argument("--expect", action="append", default=[], metavar="GLOB",
+                            help="file or glob the job must produce; the digest checks it")
         args = parser.parse_args(options)
         if args.cmd_file:
             if command:
@@ -1246,7 +1255,7 @@ def cmd_remote(argv: list[str]) -> int:
         if not command:
             parser.error("missing command after --")
         info = remote_mod.run_command(args.remote, command, job_name=args.name,
-                                      cwd=args.cwd, test=args.test)
+                                      cwd=args.cwd, test=args.test, expect=args.expect)
         print(f"job: {info['job_id']}")
         print(f"  remote: {info['remote']}")
         return 0
@@ -1407,17 +1416,18 @@ def cmd_remote(argv: list[str]) -> int:
 
 HELP = """usage: wakey <command> [options]
 
-  run   [--name N] [--stall-min M] [--timeout S] [--cmd-file F] -- CMD
+  run   [--name N] [--stall-min M] [--timeout S] [--expect GLOB ...] -- CMD
                                                           detached supervisor
   run   --cmd-file F                                    CMD from a JSON list / one argv per line
-  watch --pid P --log FILE [--stall-min M] [--timeout S]  watch an existing process
+  run   --expect 'out/*.json'                            the digest reports present/missing
+  watch --pid P --log FILE [--stall-min M] [--timeout S] [--expect GLOB]  watch a process
   watch --container NAME [--name N] [--timeout S]         watch a docker container
   digest JOB_ID                                           print one digest
   jobs                                                    list jobs
   kill JOB_ID                                             stop a running job's worker
   reap                                                    recover lost/missed jobs
   stream --after N [--once] [--keepalive S]               follow the event stream
-  remote run <HOST> [--name N] [--cmd-file F] -- CMD      launch on the server
+  remote run <HOST> [--name N] [--cmd-file F] [--expect GLOB] -- CMD  launch on the server
   remote watch <HOST> --container NAME                    watch a server container
   remote watch <HOST> --cmd-file F                        watch with server argv from F
   remote stream <HOST> --after N                          follow a server's stream

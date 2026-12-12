@@ -34,10 +34,18 @@ and Linux.
 
 ```
 wakey run --name train -- python train.py                    # local, detached supervisor
+wakey run --name train --expect 'ckpt/epoch=9*' -- python train.py   # digest checks the output
 wakey remote run lab --cmd-file run.json                     # job on the lab, survives app quit
 wakey remote watch lab --container wakey-michael-eval        # watch a running container
 wakey jobs                                                   # list, digests
 ```
+
+`--expect` takes a glob (repeatable) resolved against the job's cwd, and the digest reports each
+pattern as present (a sample path and size) or `MISSING`. An exit-0 job that skipped its last step
+therefore no longer reads as a clean success; the check is read-only (directory entries and
+`stat`, no file contents) and capped at 200 matches and 1 s per pattern. `watch --pid` accepts it
+too, `remote run` forwards it, and `watch --container` refuses it because those paths live inside
+the container.
 
 `--cmd-file` takes a JSON list of argv (`["python","train.py"]`) or one argv per line; prefer it
 for anything involving quotes, `$` or spaces, because a shell can split it differently

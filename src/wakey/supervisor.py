@@ -35,7 +35,8 @@ def supervisor_argv(directory: Path) -> list[str]:
 
 
 def build_spec(argv: list[str], name: str, cwd: str, stall_min: float, timeout_s: float,
-               mode: str, pid: int | None = None) -> dict[str, Any]:
+               mode: str, pid: int | None = None,
+               expect: list[str] | tuple[str, ...] | None = None) -> dict[str, Any]:
     argv = [str(item) for item in argv]
     cwd = str(Path(cwd).resolve())
     return {
@@ -47,6 +48,7 @@ def build_spec(argv: list[str], name: str, cwd: str, stall_min: float, timeout_s
         "timeout_s": float(timeout_s or 0.0),
         "mode": mode,
         "pid": pid,
+        "expect": [str(item).strip() for item in (expect or []) if str(item).strip()],
         "session": os.environ.get(state.ENV_SESSION) or "",
         "env": capture_env(),
         "created_at": iso(),
@@ -55,7 +57,8 @@ def build_spec(argv: list[str], name: str, cwd: str, stall_min: float, timeout_s
 
 def start_job(argv: list[str], name: str = "", cwd: str | None = None,
               stall_min: float = 10.0, timeout_s: float = 0.0,
-              session: str | None = None, test: bool = False) -> dict[str, Any]:
+              session: str | None = None, test: bool = False,
+              expect: list[str] | tuple[str, ...] | None = None) -> dict[str, Any]:
     """Create the job and spawn its detached supervisor; returns immediately."""
     if not argv:
         raise ValueError("empty command")
@@ -63,7 +66,7 @@ def start_job(argv: list[str], name: str = "", cwd: str | None = None,
     guard.check_concurrency()
     cwd = str(Path(cwd).resolve()) if cwd else os.getcwd()
     directory = state.make_job_dir()
-    spec = build_spec(argv, name, cwd, stall_min, timeout_s, mode="spawn")
+    spec = build_spec(argv, name, cwd, stall_min, timeout_s, mode="spawn", expect=expect)
     if session is not None:
         spec["session"] = session
     state.save_spec(directory, spec)
@@ -98,11 +101,12 @@ def start_job(argv: list[str], name: str = "", cwd: str | None = None,
 
 
 def start_watch(pid: int, log: str, name: str = "", stall_min: float = 10.0,
-                timeout_s: float = 0.0, session: str | None = None) -> Path:
+                timeout_s: float = 0.0, session: str | None = None,
+                expect: list[str] | tuple[str, ...] | None = None) -> Path:
     """Register a process started elsewhere; the caller then monitors it."""
     directory = state.make_job_dir()
     spec = build_spec(["<watch>", log], name or f"pid-{pid}", os.getcwd(), stall_min,
-                      timeout_s, mode="watch", pid=pid)
+                      timeout_s, mode="watch", pid=pid, expect=expect)
     spec["log"] = str(Path(log).resolve())
     if session is not None:
         spec["session"] = session

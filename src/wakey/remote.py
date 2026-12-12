@@ -166,7 +166,8 @@ def read_cmd_file(path: str | Path) -> list[str]:
 
 
 def run_args(command: list[str], job_name: str = "", cwd: str | None = None,
-             test: bool = False, session: str = "") -> list[str]:
+             test: bool = False, session: str = "",
+             expect: list[str] | tuple[str, ...] | None = None) -> list[str]:
     """The exact ``wakey.pyz`` argv used for ``remote run`` (shared with tests)."""
     args = ["run"]
     if job_name:
@@ -177,6 +178,8 @@ def run_args(command: list[str], job_name: str = "", cwd: str | None = None,
         args += ["--session", session]
     if cwd:
         args += ["--cwd", cwd]
+    for pattern in (expect or []):
+        args += ["--expect", str(pattern)]
     args += ["--", *command]
     return args
 
@@ -455,10 +458,12 @@ def upload_pyz(remote: dict[str, Any], directory: str, data: bytes) -> None:
 # ---------------------------------------------------------------------------
 
 def run_command(name: str, command: list[str], job_name: str = "",
-                cwd: str | None = None, test: bool = False) -> dict[str, Any]:
+                cwd: str | None = None, test: bool = False,
+                expect: list[str] | tuple[str, ...] | None = None) -> dict[str, Any]:
     remote = get(name)
     session = os.environ.get(state.ENV_SESSION) or ""
-    args = run_args(command, job_name=job_name, cwd=cwd, test=test, session=session)
+    args = run_args(command, job_name=job_name, cwd=cwd, test=test, session=session,
+                    expect=expect)
     proc = ssh_exec(remote, args)
     job_id = job_id_from(proc.stdout)
     if proc.returncode != 0 or job_id is None:

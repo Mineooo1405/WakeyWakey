@@ -102,6 +102,31 @@ def test_watch_dead_pid_still_reports(wakey_home, tmp_path) -> None:
     assert meta["status"] == "failed"
 
 
+def test_expected_artefacts_are_checked_end_to_end(wakey_home, tmp_path) -> None:
+    out = tmp_path / "out"
+    script = (
+        "from pathlib import Path\n"
+        f"out = Path({str(out)!r})\n"
+        "out.mkdir()\n"
+        "(out / 'result.json').write_text('{}')\n"
+        "print('done')\n"
+    )
+    directory = _job(script, cwd=str(tmp_path), expect=["out/result.json"])
+    wait_status(directory, ("success",))
+    dig = digest.build_digest(directory, with_gpu=False)
+    assert dig["artefacts"]["present"] == 1
+    assert "artefacts: 1/1 present" in digest.render_digest(dig)
+
+
+def test_a_missing_expected_artefact_is_reported_end_to_end(wakey_home, tmp_path) -> None:
+    directory = _job("print('done')", cwd=str(tmp_path), expect=["out/result.json"])
+    wait_status(directory, ("success",))
+    dig = digest.build_digest(directory, with_gpu=False)
+    assert dig["artefacts"]["missing"] == ["out/result.json"]
+    assert "MISSING out/result.json" in digest.render_digest(dig)
+
+
+
 def test_secrets_never_reach_the_digest(wakey_home) -> None:
     script = (
         "print('HF_TOKEN=hf_abcdefghijklmnopqrstuvwxyz123456')\n"

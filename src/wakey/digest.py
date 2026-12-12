@@ -10,6 +10,7 @@ import time as _time
 from pathlib import Path
 from typing import Any
 
+from wakey import artefacts as artefacts_mod
 from wakey import events as events_mod
 from wakey import state
 from wakey.redact import redact
@@ -19,6 +20,8 @@ ENV_EXACT = ("CUDA_VISIBLE_DEVICES",)
 TAIL_LINES = 20
 LINE_MAX = 240
 CMD_MAX = 300
+UNFINISHED_STATUSES = ("starting", "running", "stalled")
+MAX_ARTEFACT_ROWS = 10
 
 
 def whitelisted_env(source: dict[str, str] | None = None) -> dict[str, str]:
@@ -82,6 +85,7 @@ def build_digest(directory: Path, with_gpu: bool = True) -> dict[str, Any]:
     )
 
     log = Path(str(spec["log"])) if spec.get("log") else state.log_path(directory)
+    expect = spec.get("expect") or []
     return {
         "job": {
             "id": directory.name,
@@ -97,6 +101,7 @@ def build_digest(directory: Path, with_gpu: bool = True) -> dict[str, Any]:
         "hint": redact(str(meta.get("hint") or last.get("hint") or "")),
         "env": {key: redact(str(value))
                 for key, value in whitelisted_env(spec.get("env") or {}).items()},
+        "artefacts": artefacts_mod.check(expect, spec.get("cwd")),
         "gpu": gpu_snapshot() if want_gpu else [],
         "tail": [redact(line)[:LINE_MAX] for line in _log_tail(log)],
         "event_count": len(job_events),
@@ -409,6 +414,67 @@ def render_monitor_event(event: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _human_bytes(value: Any) -> str:
+    try:
+        size = float(value)
+    except (TypeError, ValueError):
+        return ""
+    if size < 1024:
+        return f"{int(size)} B"
+    for unit in ("KB", "MB", "GB", "TB"):
+        size /= 1024.0
+        if size < 1024 or unit == "TB":
+            return f"{size:.1f} {unit}"
+    return ""
+
+
+def _artefact_block(report: dict[str, Any] | None, *, final: bool,
+                    success: bool) -> list[str]:
+    """The digest's evidence that the job produced its declared output."""
+    if not report:
+        return []
+    expected = int(report.get("expected") or 0)
+    present = int(report.get("present") or 0)
+    missing = [str(item) for item in (report.get("missing") or [])]
+    head = (f"artefacts: {present}/{expected} present" if final
+            else f"artefacts so far: {present}/{expected} present")
+    if missing and final:
+        head += "  MISSING " + ", ".join(missing)
+    lines = [head]
+    rows = list(report.get("patterns") or [])
+    for row in rows[:MAX_ARTEFACT_ROWS]:
+        pattern = str(row.get("pattern") or "?")
+        count = int(row.get("count") or 0)
+        if not count:
+            lines.append(f"  {pattern}: MISSING (0 matches)")
+            continue
+        plural = "file" if count == 1 else "files"
+        extra = "+" if row.get("truncated") else ""
+        samples = []
+        for sample in (row.get("samples") or [])[:artefacts_mod.MAX_SAMPLES]:
+            label = str(sample.get("path") or "?")
+            if sample.get("dir"):
+                label += "/"
+            elif sample.get("bytes") is not None:
+                label += f" {_human_bytes(sample['bytes'])}"
+            samples.append(label)
+        detail = f"{count} {plural}{extra}"
+        if samples:
+            detail += " (" + ", ".join(samples) + ")"
+        lines.append(f"  {pattern}: {detail}")
+    hidden = len(rows) - MAX_ARTEFACT_ROWS
+    if hidden > 0:
+        lines.append(f"  ... {hidden} more pattern(s)")
+    if final and missing and success:
+        if present:
+            lines.append(f"  note: exit 0 but {len(missing)} expected pattern(s) matched nothing;"
+                         " the job may have skipped a step")
+        else:
+            lines.append("  note: exit 0 but none of the expected output exists;"
+                         " the job may have skipped a step")
+    return lines
+
+
 def render_digest(digest: dict[str, Any]) -> str:
     job = digest.get("job", {})
     lines = [f"wakey job {job.get('id')}" + (f" ({job.get('name')})" if job.get("name") else "")]
@@ -419,12 +485,20 @@ def render_digest(digest: dict[str, Any]) -> str:
     if digest.get("label"):
         head += f"  label: {digest.get('label')}"
     lines.append(head)
-    if digest.get("hint"):
+    status = str(digest.get("status") or "")
+    final = status not in UNFINISHED_STATUSES
+    block = _artefact_block(digest.get("artefacts"), final=final, success=status == "success")
+    # A success wake leads with the evidence; a failure keeps its error first.
+    if block and status == "success":
+        lines.extend(block)
+    if digest.get("hint") and not (block and status == "success"):
         lines.append(f"hint: {digest['hint']}")
     if digest.get("error_line"):
         lines.append(f"error: {digest['error_line']}")
     if job.get("command"):
         lines.append(f"cmd: {job['command']}")
+    if block and status != "success":
+        lines.extend(block)
     if digest.get("env"):
         lines.append("env: " + " ".join(f"{k}={v}" for k, v in digest["env"].items()))
     if digest.get("gpu"):

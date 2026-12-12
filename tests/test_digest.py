@@ -7,11 +7,13 @@ from wakey.digest import (build_digest, classify_failure, clip_lines, render_dig
                           render_monitor_event)
 
 
-def _seed(directory, log_lines, argv=None, env=None, status="failed", exit_code=1):
+def _seed(directory, log_lines, argv=None, env=None, status="failed", exit_code=1,
+          cwd="/data", expect=None):
     state.save_spec(directory, {
         "argv": argv or ["python", "train.py"],
         "name": "train",
-        "cwd": "/data",
+        "cwd": cwd,
+        "expect": expect or [],
         "env": env or {},
     })
     state.save_meta(directory, {
@@ -255,6 +257,73 @@ def test_clip_lines_keeps_the_newest_lines_within_the_byte_cap() -> None:
     clipped = clip_lines(lines, max_bytes=8192)
     assert 0 < len(clipped) <= 20
     assert clipped[-1] == lines[-1]
+
+
+def test_no_expectation_means_no_artefact_block(wakey_home) -> None:
+    directory = state.make_job_dir()
+    _seed(directory, ["done"], status="success", exit_code=0)
+    digest = build_digest(directory, with_gpu=False)
+    assert digest["artefacts"] is None
+    assert "artefacts" not in render_digest(digest)
+
+
+def test_a_complete_success_reports_the_artefacts_and_drops_the_hint(wakey_home,
+                                                                    tmp_path) -> None:
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "result.json").write_text("{}", encoding="utf-8")
+    directory = state.make_job_dir()
+    _seed(directory, ["done"], status="success", exit_code=0, cwd=str(tmp_path),
+          expect=["out/*.json"])
+    digest = build_digest(directory, with_gpu=False)
+    assert digest["artefacts"]["present"] == 1
+    assert digest["artefacts"]["missing"] == []
+    text = render_digest(digest)
+    assert "artefacts: 1/1 present" in text
+    assert "out/*.json: 1 file (out" in text
+    assert " 2 B)" in text
+    assert "MISSING" not in text
+    assert "hint:" not in text
+
+
+def test_a_success_with_a_missing_artefact_says_so(wakey_home, tmp_path) -> None:
+    directory = state.make_job_dir()
+    _seed(directory, ["done"], status="success", exit_code=0, cwd=str(tmp_path),
+          expect=["out/*.json", "ckpt/*.ckpt"])
+    digest = build_digest(directory, with_gpu=False)
+    assert digest["artefacts"]["missing"] == ["out/*.json", "ckpt/*.ckpt"]
+    text = render_digest(digest)
+    assert "artefacts: 0/2 present" in text
+    assert "MISSING out/*.json, ckpt/*.ckpt" in text
+    assert "  ckpt/*.ckpt: MISSING (0 matches)" in text
+    assert "note: exit 0 but none of the expected output exists" in text
+    assert "hint:" not in text
+    # the evidence is the third line of a success wake, before the command
+    assert text.splitlines()[2].startswith("artefacts:")
+
+
+def test_a_failed_job_keeps_its_error_before_the_artefacts(wakey_home, tmp_path) -> None:
+    directory = state.make_job_dir()
+    _seed(directory, ["boom"], status="failed", exit_code=1, cwd=str(tmp_path),
+          expect=["out/*.json"])
+    lines = render_digest(build_digest(directory, with_gpu=False)).splitlines()
+    assert lines[1].startswith("status: failed")
+    assert lines[2].startswith("hint: reduce batch size")
+    assert lines[3].startswith("error: ")
+    artefact_line = next(index for index, line in enumerate(lines)
+                         if line.startswith("artefacts:"))
+    assert artefact_line > 3
+    assert "note: exit 0" not in "\n".join(lines)
+
+
+def test_a_running_job_says_artefacts_so_far(wakey_home, tmp_path) -> None:
+    directory = state.make_job_dir()
+    _seed(directory, ["working"], status="running", exit_code=None, cwd=str(tmp_path),
+          expect=["out/*.json"])
+    state.save_meta(directory, {"status": "running", "started_at": time.time() - 3,
+                                "label": ""})
+    text = render_digest(build_digest(directory, with_gpu=False))
+    assert "artefacts so far: 0/1 present" in text
+    assert "note: exit 0" not in text
 
 
 def test_monitor_digest_container_removed_has_no_exit_code() -> None:

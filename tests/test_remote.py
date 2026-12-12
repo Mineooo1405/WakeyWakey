@@ -329,6 +329,22 @@ def test_run_args_and_stream_once_args_are_the_pyz_argv():
                                           "--client-host", remote.CLIENT_HOST]
 
 
+def test_run_args_carries_expect_before_the_separator():
+    assert remote.run_args(["true"], expect=["out/*.json", "ckpt/*"]) == [
+        "run", "--expect", "out/*.json", "--expect", "ckpt/*", "--", "true"]
+
+
+def test_run_command_forwards_expect(fake, monkeypatch):
+    _add_lab(fake)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(remote, "ssh_exec",
+                        lambda spec, args, *, timeout=120.0: (
+                            calls.append(list(args)) or cp(0, "job: j4\n")))
+    remote.run_command("lab", ["true"], expect=["out/*.json"])
+    assert "--expect" in calls[0]
+    assert calls[0].index("--expect") < calls[0].index("--")
+
+
 def test_read_cmd_file_json_and_lines(tmp_path):
     as_json = tmp_path / "cmd.json"
     as_json.write_text('["python3", "-c", "print(1)"]', encoding="utf-8")
