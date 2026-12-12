@@ -488,7 +488,10 @@ class Monitor:
         self.state = MonitorState()
         self._load()
         self.episodes = Episodes(self._episodes_path())
+        fresh = self.episodes.path is not None and not self.episodes.path.exists()
         self.episodes.load()
+        if fresh:
+            self._adopt_previous_episode()
         self._apply_episodes()
 
     # -- persistence -------------------------------------------------------
@@ -505,6 +508,43 @@ class Monitor:
 
     def _load(self) -> None:
         self.state.load(read_json(self._state_path(), {}) or {})
+
+    def _adopt_previous_episode(self) -> None:
+        """First start after the upgrade: import the previous engine's episode.
+
+        Engines before the episode file kept ``empty_since``/``armed_empty`` only in
+        their own job dir.  If the newest of them had already announced the current
+        emptiness (``armed_empty`` false) and no container ran, announcing it again
+        would be a duplicate: adopt it as a fired episode instead.
+        """
+        project = str(self.config.get("project") or "")
+        newest: tuple[float, dict[str, Any]] | None = None
+        for directory in state.all_job_dirs():
+            if directory == self.directory:
+                continue
+            meta = state.load_meta(directory)
+            if str(meta.get("kind") or "") not in ("monitor", "daemon"):
+                continue
+            if str(meta.get("project") or "") != project:
+                continue
+            raw = read_json(directory / "monitor.json", {}) or {}
+            started = raw.get("empty_since")
+            if not isinstance(started, (int, float)):
+                continue
+            if raw.get("containers"):
+                continue
+            try:
+                stamp = float(meta.get("heartbeat_at") or 0.0)
+            except (TypeError, ValueError):
+                stamp = 0.0
+            if newest is None or stamp > newest[0]:
+                newest = (stamp, {"started_at": float(started),
+                                  "fired": not bool(raw.get("armed_empty", True)),
+                                  "reason": "migrated"})
+        if newest is None:
+            return
+        self.episodes.set("queue_empty", newest[1])
+        self.episodes.save()
 
     def _apply_episodes(self) -> None:
         """A restarted engine continues the episode the previous one reported."""

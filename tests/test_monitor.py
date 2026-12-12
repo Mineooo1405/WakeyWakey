@@ -978,6 +978,48 @@ def test_restart_after_the_queue_refilled_fires_once_for_the_new_episode() -> No
     assert len(emitted) == 2
 
 
+def test_the_first_start_after_the_upgrade_adopts_the_previous_engine_episode() -> None:
+    """Old engines had no episode file; their own job dir is the migration source."""
+    previous = state.job_dir("d-old-0001")
+    previous.mkdir(parents=True, exist_ok=True)
+    state.save_meta(previous, {"id": "d-old-0001", "kind": "daemon", "status": "running",
+                               "project": "dense", "heartbeat_at": BASE - 30.0})
+    (previous / "monitor.json").write_text(json.dumps({
+        "empty_since": BASE - 900.0, "armed_empty": False, "containers": [],
+    }), encoding="utf-8")
+    docker = FakeDocker()
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(docker, clock, emitted, job_id="d-new-0001")
+    clock.now = BASE
+    mon.tick()
+    clock.now = BASE + 60.0
+    mon.tick()
+    assert emitted == [], "the migrated episode must not be announced again"
+    assert mon.episodes.get("queue_empty")["reason"] == "migrated"
+
+
+def test_migration_continues_an_unfired_timer_from_the_previous_engine() -> None:
+    """The previous engine had not reached the threshold yet: keep its start time."""
+    previous = state.job_dir("d-old-0002")
+    previous.mkdir(parents=True, exist_ok=True)
+    state.save_meta(previous, {"id": "d-old-0002", "kind": "daemon", "status": "running",
+                               "project": "dense", "heartbeat_at": BASE - 30.0})
+    (previous / "monitor.json").write_text(json.dumps({
+        "empty_since": BASE - 300.0, "armed_empty": True, "containers": [],
+    }), encoding="utf-8")
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(FakeDocker(), clock, emitted, job_id="d-new-0002")
+    clock.now = BASE
+    mon.tick()
+    assert emitted == [], "5 min idle is below the 10 min threshold"
+    clock.now = BASE + 320.0
+    mon.tick()
+    assert [event["rule"] for event in emitted] == ["queue_empty"], \
+        "the timer must continue from the previous engine's start time"
+
+
 def test_restart_does_not_repeat_a_reported_stall() -> None:
     docker = FakeDocker()
     docker.names = ["da_run"]
