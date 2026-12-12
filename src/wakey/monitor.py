@@ -1011,7 +1011,8 @@ class Monitor:
         source = f"status_file {self.config.get('status_file')}"
         if job_log:
             source += f" + job log {job_log}"
-        return self._emit_rule("container_exited", now, label=digest.classify_failure(scan),
+        return self._emit_rule("container_exited", now,
+                               label=digest.failure_label(status.get("exit_code"), scan),
                                job=job, job_name=job, log=job_log or "", evidence=evidence,
                                source=source, log_tail=scan[-TAIL_LINES:], log_scan=scan)
 
@@ -1071,7 +1072,7 @@ class Monitor:
                 evidence["job"] = job
             if early_count:
                 evidence["early_error_matches"] = early_count
-            failure = digest.classify_failure(scan)
+            failure = digest.failure_label(exit_code, scan)
             event = self._emit_rule(
                 "container_exited", now, label=failure, job=job, job_name=job,
                 log=job_log or "", evidence=evidence, source=source,
@@ -1102,7 +1103,8 @@ class Monitor:
             if job_log:
                 source += f"; job log {job_log}"
         event = self._emit_rule(
-            "container_exited", now, label=digest.classify_failure(scan), job=job,
+            "container_exited", now,
+            label=digest.failure_label(evidence.get("exit_code"), scan), job=job,
             job_name=job, log=job_log or "", evidence=evidence, source=source,
             log_tail=scan[-TAIL_LINES:], log_scan=scan)
         return [event] if event else []

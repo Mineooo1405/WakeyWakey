@@ -108,7 +108,7 @@ def _monitor_event(**overrides):
 def test_monitor_digest_queue_empty_headline_first() -> None:
     text = render_monitor_event(_monitor_event())
     first = text.splitlines()[0]
-    assert first == ("[wakey] queue_empty: no ^da_ container for 11.0 min (watcher drained)"), text
+    assert first == ("[wakey] queue_empty: no da_* container for 11 min (watcher drained)"), text
     assert "monitor: m1" in text.splitlines()[1]
     assert "target: workspace:D:\\workspace\\CD-QueryPredict" in text.splitlines()[1]
 

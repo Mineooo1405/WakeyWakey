@@ -105,6 +105,15 @@ def test_match_prefers_label_then_rule_then_wildcard():
     assert playbook.match({}, "nothing", "nothing") is None
 
 
+def test_a_clean_exit_never_matches_a_playbook():
+    """label "completed" is not a failure: not even the "*" fallback may act on it."""
+    books = {"container_exited": {"mode": "fix_and_rerun", "prompt": "x", "max_attempts": 1},
+             "*": {"mode": "fix_and_rerun", "prompt": "x", "max_attempts": 1}}
+    assert playbook.match(books, "container_exited", "completed") is None
+    assert playbook.match(books, "completed", "completed") is None
+    assert playbook.match(books, "container_exited", "shape_mismatch") is books["container_exited"]
+
+
 def test_job_and_log_placeholders_take_the_project_job_and_the_log_path():
     entry = {"mode": "fix_and_rerun", "labels": [], "max_attempts": 2,
              "prompt": "job {job} log {log} container {container} attempt {attempt}/{max_attempts}"}

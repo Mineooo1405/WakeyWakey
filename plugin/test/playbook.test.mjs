@@ -300,6 +300,15 @@ test('matchPlaybook looks up the label first, then the rule', () => {
   assert.equal(matchPlaybook({}, 'nothing', 'nothing'), null)
 })
 
+test('a clean exit never matches a playbook, not even the wildcard', () => {
+  const books = {
+    '*': { mode: 'fix_and_rerun', labels: [], maxAttempts: 2, prompt: 'go' },
+  }
+  assert.equal(matchPlaybook(books, 'container_exited', 'completed'), null)
+  assert.equal(matchPlaybook(books, 'completed', 'completed'), null)
+  assert.equal(matchPlaybook(books, 'container_exited', 'shape_mismatch').mode, 'fix_and_rerun')
+})
+
 test('normalizePlaybooks rejects an unknown placeholder and a bad mode', () => {
   assert.throws(() => normalizePlaybooks({ playbooks: { a: { mode: 'fix_and_rerun',
     prompt: 'use {nope}' } } }), /unknown placeholder/)

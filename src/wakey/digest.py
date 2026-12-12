@@ -177,6 +177,45 @@ def classify_failure(lines: list[Any] | None) -> str:
 
 
 
+def failure_label(exit_code: Any, lines: list[Any] | None) -> str:
+    """Label for a finished run; a clean exit is ``completed`` and is never classified.
+
+    Only a non-zero (or unknown) exit may carry a failure label: an exit-0 log
+    can still contain an old traceback or a warning, and labelling a successful
+    job as a failure woke the user with a wrong label on 2026-12-12.
+    """
+    try:
+        if exit_code is not None and int(str(exit_code).strip()) == 0:
+            return "completed"
+    except (TypeError, ValueError):
+        pass
+    return classify_failure(lines)
+
+
+_PATTERN_PREFIX_RE = re.compile(r"^\^(?:\(\?:)?([A-Za-z0-9_.-]+)")
+
+
+def pattern_label(pattern: Any) -> str:
+    """A regex as the short glob a person reads (``^(?:da_[...]+)$`` -> ``da_*``)."""
+    text = str(pattern or "").strip()
+    if not text:
+        return "matching"
+    match = _PATTERN_PREFIX_RE.match(text)
+    if not match:
+        return text
+    return match.group(1) + "*"
+
+
+def _minutes(value: Any) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if abs(number - round(number)) < 0.05:
+        return f"{int(round(number))}"
+    return f"{number:.1f}"
+
+
 def clip_lines(lines: list[Any], max_bytes: int = KEY_SCAN_BYTES) -> list[str]:
     """Keep the newest lines that fit in ``max_bytes`` (from the end backwards)."""
     kept: list[str] = []
@@ -276,9 +315,9 @@ def _monitor_headline(event: dict[str, Any]) -> str:
         return f"{head}: {line}{suffix}" if line else f"{head}{suffix}"
     if rule == "queue_empty":
         regex = event.get("name_regex") or "matching"
-        idle = event.get("idle_min", evidence.get("empty_min"))
+        idle = _minutes(event.get("idle_min", evidence.get("empty_min")))
         drained = " (watcher drained)" if event.get("drained") else ""
-        return f"[wakey] queue_empty: no {regex} container for {idle} min{drained}"
+        return f"[wakey] queue_empty: no {pattern_label(regex)} container for {idle} min{drained}"
     if rule == "stall":
         idle = evidence.get("idle_min", event.get("idle_min"))
         return f"[wakey] stall {container or '?'}: gpus at 0% for {idle} min, no new log line"

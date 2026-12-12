@@ -204,7 +204,11 @@ class Daemon:
         now = self.clock()
         # 1. the rules, exactly as the monitor runs them (container_exited,
         #    queue_empty, stall, early_error, ...)
+        previous = list(self.monitor.state.running)
         emitted = self.monitor.tick()
+        current = list(self.monitor.state.containers)
+        # 1b. a row we adopted must not stay active after its container is gone
+        self._close_finished(now, previous, current, emitted)
         # 2. first tick only: report jobs that ended while nobody was watching
         if not self.reconciled:
             emitted.extend(self._reconcile(now))
@@ -354,6 +358,61 @@ class Daemon:
                                 f"free={sorted(self._free_cards(cards))} changed={changed}")
 
     # -- adopt -------------------------------------------------------------
+
+    def _close_finished(self, now: float, previous: list[str], current: list[str],
+                        emitted: list[dict[str, Any]]) -> None:
+        """Close the row of an adopted job whose container is gone.
+
+        A row adopted from a running container is only its shadow in the queue;
+        when the container disappears (or a ``container_exited`` event fires for
+        it) the row must reach a terminal state, otherwise ``active`` counts
+        ghosts and the queue refuses to launch although no container runs.  The
+        exit code decides done vs failed; the event source is recorded.
+        """
+        exited: dict[str, dict[str, Any]] = {}
+        for event in emitted:
+            if str(event.get("rule") or "") != "container_exited":
+                continue
+            evidence = event.get("evidence") or {}
+            container = str(evidence.get("container") or "")
+            if container:
+                exited[container] = evidence
+        finished = [name for name in previous if name not in current or name in exited]
+        if not finished:
+            return
+        rows = queue.all_rows(self.project)
+        by_container = {str(row.get("container") or ""): row for row in rows}
+        by_job = {str(row.get("name") or ""): row for row in rows if row.get("name")}
+        for name in finished:
+            job = project.job_from_container(self.config, name)
+            row = by_container.get(name) or (by_job.get(job) if job else None)
+            if row is None or str(row.get("status")) not in ACTIVE:
+                continue
+            evidence = exited.get(name) or {}
+            code = evidence.get("exit_code")
+            try:
+                exit_code = int(code) if code is not None else None
+            except (TypeError, ValueError):
+                exit_code = None
+            state_text = str(evidence.get("status") or "")
+            ok = exit_code == 0 or state_text == "done"
+            status = "done" if ok else "failed"
+            if evidence and (exit_code is not None or state_text not in ("", "removed")):
+                source = "container_exited"
+            elif state_text and state_text != "removed":
+                source = "status_file"
+            else:
+                source = "container disappeared"
+            row["status"] = status
+            row["reason"] = f"{status}: container {name} gone ({source})"
+            row["ended_at"] = now
+            row.setdefault("history", []).append(
+                {"at": queue.iso(now), "status": status, "reason": row["reason"],
+                 "exit_code": exit_code, "source": source})
+            queue.write_row(row)
+            queue.append_log(self.project, "close", job=str(row.get("job_id")),
+                             container=name, status=status, source=source,
+                             exit_code=exit_code)
 
     def _adopt(self, now: float, containers: list[str]) -> None:
         rows = queue.all_rows(self.project)

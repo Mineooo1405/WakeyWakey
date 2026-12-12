@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Remote stream plumbing, against a fake ssh spawn and a fake clock.
  * No dsh imports: this is the dsh-free half, like wakey-bridge.
  */
@@ -271,13 +271,13 @@ test('bridge ingest dedupes by (remote, seq) and ack advances the cursor hook', 
   })
   const acked = []
   bridge.onDelivered = (batch) => acked.push(...batch)
-  const event = { remote: 'lab', seq: 3, type: 'finished', job: 'j', session: 's' }
+  const event = { id: 'd-test:3', remote: 'lab', seq: 3, type: 'finished', job: 'j', session: 's' }
   bridge.ingest(event)
   bridge.ingest({ ...event })
   bridge.pump()
   assert.equal(bridge.state.pending.s.length, 1)
   bridge._ack('s', bridge.state.pending.s, { jobs: new Set(), notes: [], delivered: 1 })
-  assert.deepEqual(acked.map((item) => item.id), ['r:lab:3'])
+  assert.deepEqual(acked.map((item) => item.id), ['d-test:3'])
 })
 
 test('one remote never has two live child streams', () => {
@@ -327,12 +327,12 @@ test('two concurrent streams delivering the same (remote, seq) yield one deliver
   }
   const first = makeStream()
   const second = makeStream()
-  const line = JSON.stringify({ seq: 5, type: 'finished', job: 'j', session: 's' })
+  const line = JSON.stringify({ id: 'd-test:5', seq: 5, type: 'finished', job: 'j', session: 's' })
   first._onLine('lab', line)
   second._onLine('lab', line)
   bridge.pump()
   assert.equal(bridge.state.pending.s.length, 1)
-  assert.equal(bridge.state.pending.s[0].id, 'r:lab:5')
+  assert.equal(bridge.state.pending.s[0].id, 'd-test:5')
 })
 
 test('a keepalive line is forwarded with its daemon heartbeats', () => {

@@ -25,6 +25,18 @@ def _count_lines(path: Path) -> int:
     return count
 
 
+def event_id(job_id: str, seq: Any) -> str:
+    """The only place an event id is built.
+
+    The seq is part of the id on purpose.  Events emitted inside one tick (two
+    containers exiting in the same second, a monitor and a daemon rule firing
+    together) share a timestamp, so a timestamp-only id made the second event
+    look already delivered to every consumer that dedupes by id.  Seq is dense
+    and monotonic per source, so (job, seq) is unique for good.
+    """
+    return f"{job_id}:{seq}"
+
+
 def append(directory: Path, event_type: str, **fields: Any) -> dict[str, Any]:
     """Append one event under a lock; seq is dense and monotonic per job."""
     directory = Path(directory)
@@ -34,6 +46,7 @@ def append(directory: Path, event_type: str, **fields: Any) -> dict[str, Any]:
         event = {"seq": _count_lines(path) + 1, "ts": iso(), "job_id": directory.name,
                  "type": event_type}
         event.update(fields)
+        event["id"] = event_id(directory.name, event["seq"])
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(event, ensure_ascii=False) + "\n")
             fh.flush()
@@ -58,7 +71,7 @@ def append_stream(job_id: str, event_type: str, **fields: Any) -> dict[str, Any]
         event: dict[str, Any] = {"seq": seq, "ts": iso(), "job": job_id, "type": event_type}
         event.update(fields)
         event.setdefault("session", "")
-        event["id"] = f"{job_id}:{event_type}:{event['ts']}"
+        event["id"] = event_id(job_id, seq)
         line = json.dumps(event, ensure_ascii=False) + "\n"
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(line)

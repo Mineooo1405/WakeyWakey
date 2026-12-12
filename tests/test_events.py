@@ -1,5 +1,48 @@
 """Append-only events: dense seq numbers and deliver-once cursors."""
+import re
+from pathlib import Path
+
 from wakey import events, state
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+def test_an_event_id_is_the_job_and_its_seq(wakey_home) -> None:
+    directory = state.make_job_dir()
+    first = events.append(directory, "finished", status="success")
+    second = events.append(directory, "finished", status="failed")
+    assert first["id"] == f"{directory.name}:1"
+    assert second["id"] == f"{directory.name}:2"
+    streamed = events.append_stream("d-test", "monitor", rule="container_exited")
+    assert streamed["id"] == f"d-test:{streamed['seq']}"
+
+
+def test_two_events_in_the_same_second_never_share_an_id(wakey_home, monkeypatch) -> None:
+    """Same tick, same timestamp: the seq keeps ids distinct (property test)."""
+    monkeypatch.setattr(events, "iso", lambda: "2026-12-12T00:22:27+00:00")
+    first = events.append_stream("d-test", "monitor", rule="container_exited",
+                                 evidence={"container": "da_a"})
+    second = events.append_stream("d-test", "monitor", rule="container_exited",
+                                  evidence={"container": "da_b"})
+    assert first["ts"] == second["ts"]
+    assert first["id"] != second["id"]
+    assert {first["id"], second["id"]} == {f"d-test:{first['seq']}", f"d-test:{second['seq']}"}
+
+
+def test_only_one_event_id_builder_exists() -> None:
+    """Grep test: the id comes from events.event_id, nowhere else."""
+    pattern = re.compile(r'\["id"\]\s*=\s*f["\']')
+    offenders = [path.name for path in (REPO / "src" / "wakey").glob("*.py")
+                 if path.name != "events.py" and pattern.search(path.read_text(encoding="utf-8"))]
+    assert offenders == []
+    source = (REPO / "src" / "wakey" / "events.py").read_text(encoding="utf-8")
+    assert source.count("def event_id(") == 1
+    assert source.count('event["id"] = event_id(') == 2
+    for path in (REPO / "plugin").glob("*.js"):
+        text = path.read_text(encoding="utf-8")
+        assert "event.id =" not in text, f"{path.name} builds its own event id"
+        assert ":${event.ts" not in text, f"{path.name} builds a timestamp-only id"
+        assert "`r:${remote}" not in text, f"{path.name} builds a remote id"
 
 
 def test_seq_is_dense_and_monotonic(wakey_home) -> None:

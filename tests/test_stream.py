@@ -20,7 +20,7 @@ def test_append_stream_writes_one_parseable_line(tmp_path, monkeypatch):
     assert event["session"] == "s1"
     assert event["type"] == "finished"
     assert isinstance(event["seq"], int) and event["seq"] >= 1
-    assert event["id"] == f"j1:finished:{event['ts']}"
+    assert event["id"] == f"j1:{event['seq']}"
     assert event["digest"].startswith("wakey job j1")
 
 

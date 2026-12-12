@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from wakey import monitor, state
+from wakey import digest, monitor, state
 
 BASE = 1_790_000_000.0  # synthetic wall clock (2026-09); log stamps derive from it
 STARTED = "2026-09-01T00:00:00.000000000Z"
@@ -469,6 +469,40 @@ def test_container_exited_reports_exit_code_and_log_tail() -> None:
     assert "container_exited" in event["digest"]
     mon.tick()
     assert len(emitted) == 1, "one event per exit"
+
+
+def test_a_clean_exit_is_labelled_completed_not_classified() -> None:
+    """Exit 0 never gets a failure label, even if the log still holds a traceback.
+
+    On 2026-12-12 eight successful containers woke the user with
+    ``label: unknown_failure`` in the event while the digest read
+    ``exit=0 (completed)``; the label is what playbooks and the plugin read.
+    """
+    docker = FakeDocker()
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(docker, clock, emitted)
+    docker.names = ["da_run"]
+    docker.inspect["da_run"] = inspect_line()
+    mon.tick()
+    docker.names = []
+    docker.inspect["da_run"] = inspect_line(running=False, status="exited", exit_code=0,
+                                            finished=started_at(BASE + 60.0))
+    docker.logs = lambda name, argv: line_at(BASE, "Traceback (most recent call last):")
+    clock.now = BASE + 60.0
+    mon.tick()
+    event = emitted[0]
+    assert event["label"] == "completed"
+    assert "exit=0 (completed)" in event["digest"]
+    assert "unknown_failure" not in event["digest"]
+
+
+def test_queue_empty_headline_shows_the_prefix_as_a_glob() -> None:
+    """The wake reads ``da_*``, not the derived regex."""
+    event = {"rule": "queue_empty", "label": "queue_empty",
+             "name_regex": "^(?:da_[A-Za-z0-9_.-]+)$", "idle_min": 11.0}
+    headline = digest.render_monitor_event(event).splitlines()[0]
+    assert headline == "[wakey] queue_empty: no da_* container for 11 min"
 
 
 def test_container_exited_reports_nonzero_exit_code() -> None:

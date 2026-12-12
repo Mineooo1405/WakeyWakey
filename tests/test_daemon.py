@@ -8,7 +8,7 @@ import subprocess
 
 import pytest
 
-from wakey import cli, daemon, monitor, preflight, project, queue, state, stream
+from wakey import cli, daemon, events, monitor, preflight, project, queue, state, stream
 from wakey import remote as remote_mod
 
 DENSE = {
@@ -43,11 +43,14 @@ def ok(out: str = "") -> subprocess.CompletedProcess:
     return subprocess.CompletedProcess([], 0, out, "")
 
 
-def inspect_line(running: bool = True) -> str:
+def inspect_line(running: bool = True, *, status: str | None = None,
+                 exit_code: int = 0) -> str:
+    if status is None:
+        status = "running" if running else "exited"
     return "|".join([
-        "/var/log/x.log", "true" if running else "false",
-        "running" if running else "exited", "false", "false", STARTED, "0",
-        "0001-01-01T00:00:00Z", "[]", "[]",
+        "/var/log/x.log", "true" if running else "false", json.dumps(status),
+        "false", "false", STARTED, json.dumps(exit_code),
+        "0001-01-01T00:00:00Z", "[]", "[]", "cid-1",
     ])
 
 
@@ -60,6 +63,8 @@ class FakeDocker:
         if argv[:2] == ["docker", "ps"]:
             return ok("\n".join(self.names))
         if argv[:2] == ["docker", "inspect"]:
+            if argv[-1] not in self.inspect:  # removed container: docker exits 1
+                return subprocess.CompletedProcess(argv, 1, "", "Error: No such object")
             return ok(self.inspect[argv[-1]])
         if argv[:2] == ["docker", "logs"]:
             return ok("")
@@ -286,6 +291,72 @@ def test_a_row_with_the_same_name_is_marked_running_instead_of_duplicated():
     rows = queue.all_rows("dense")
     assert len(rows) == 1 and rows[0]["job_id"] == existing["job_id"]
     assert rows[0]["status"] == "running" and rows[0]["container"] == "da_train_x"
+
+
+def test_eight_adopted_rows_close_when_their_containers_are_gone():
+    """active must equal the number of matching running containers.
+
+    On 2026-12-12 the daemon ended with ``active=8`` and ``containers: []``: the
+    adopted rows never reached a terminal state, so the queue counted ghosts and
+    refused to launch although no container was running.
+    """
+    names = [f"da_j{index}" for index in range(8)]
+    docker = FakeDocker()
+    docker.names = list(names)
+    docker.inspect = {name: inspect_line(running=True) for name in names}
+    inst = make(config(), docker=docker)
+    inst.tick()
+    assert inst._active(queue.all_rows("dense")) == 8
+
+    docker.names = []
+    docker.inspect = {name: inspect_line(running=False, status="exited", exit_code=0)
+                      for name in names}
+    inst.tick()
+    rows = queue.all_rows("dense")
+    assert inst._active(rows) == 0
+    assert {row["status"] for row in rows} == {"done"}
+    assert all(row["ended_at"] for row in rows)
+    assert all(row["reason"].endswith("(container_exited)") for row in rows)
+    assert log_actions().count("close") == 8
+
+
+def test_a_disappeared_container_closes_its_row_as_failed():
+    docker = FakeDocker()
+    docker.names = ["da_x"]
+    docker.inspect = {"da_x": inspect_line(running=True)}
+    inst = make(config(), docker=docker)
+    inst.tick()
+    docker.names = []
+    docker.inspect = {}
+    inst.tick()
+    row = queue.all_rows("dense")[0]
+    assert row["status"] == "failed"
+    assert "container disappeared" in row["reason"]
+    assert row["history"][-1]["source"] == "container disappeared"
+
+
+def test_two_events_in_one_tick_get_distinct_ids(wakey_home, monkeypatch):
+    """One id builder: job + seq. Two exits in the same second must not collide."""
+    monkeypatch.setattr(events, "iso", lambda: "2026-12-12T00:22:27+00:00")
+    docker = FakeDocker()
+    docker.names = ["da_a", "da_b"]
+    docker.inspect = {"da_a": inspect_line(running=True), "da_b": inspect_line(running=True)}
+    inst = daemon.Daemon("dense", config(), {"rules": {}, "poll": 60}, job_id="d-test",
+                         runner=docker, shell=free_cards(),
+                         read_text=lambda path: {}, clock=lambda: 1_796_000_000.0,
+                         sleep=lambda seconds: None)
+    inst.tick()
+    docker.names = []
+    docker.inspect = {"da_a": inspect_line(running=False, status="exited", exit_code=0),
+                      "da_b": inspect_line(running=False, status="exited", exit_code=0)}
+    inst.tick()
+    lines = [json.loads(line) for line in
+             state.stream_path().read_text(encoding="utf-8").splitlines() if line.strip()]
+    exits = [event for event in lines if event.get("rule") == "container_exited"]
+    assert len(exits) == 2
+    assert len({event["id"] for event in exits}) == 2
+    assert all(event["ts"] == "2026-12-12T00:22:27+00:00" for event in exits)
+    assert [event["id"] for event in exits] == [f"d-test:{event['seq']}" for event in exits]
 
 
 def test_only_the_current_watcher_plan_is_mirrored_as_shadow_rows():

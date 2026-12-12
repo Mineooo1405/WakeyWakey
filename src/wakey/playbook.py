@@ -147,10 +147,16 @@ def match(playbooks: dict[str, Any], rule: str, label: str) -> dict[str, Any] | 
 
     The label comes first because monitor events carry a failure classifier in
     ``label`` (``shape_mismatch``, ``oom``, …) while ``rule`` stays
-    ``container_exited``: a playbook is keyed by the failure label, never by the
-    rule name.  For rules whose label is the rule name this is unchanged.  ``*``
-    is the explicit fallback for every label.
+    ``container_exited``: a playbook is keyed by the failure, never by the rule
+    name.  For rules whose label is the rule name this is unchanged.  ``*`` is
+    the explicit fallback for every label.
+
+    A clean exit is not a failure: the label ``completed`` never matches a
+    playbook, not even the ``*`` fallback, because such a wake needs a look at
+    the results, not a fix-and-rerun.
     """
+    if str(label or "") == "completed":
+        return None
     for key in (label, rule, "*"):
         if key and key in playbooks:
             return playbooks[key]

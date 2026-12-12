@@ -1,4 +1,4 @@
-﻿import test from 'node:test'
+import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -17,8 +17,9 @@ function appendEvent(home, event) {
 let counter = 0
 function makeEvent(session, job, extra = {}) {
   counter += 1
+  // same shape as the server's one builder: job + stream seq
   return {
-    id: `${job}:finished:${Date.now()}-${counter}`,
+    id: `${job}:${extra.seq ?? counter}`,
     ts: new Date().toISOString(),
     job,
     session,

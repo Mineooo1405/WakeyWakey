@@ -167,11 +167,15 @@ export function loadPlaybookFile(directory, project) {
 
 /**
  * Entry for an event. The label is checked first: monitor events carry the
- * failure classifier in `label` (shape_mismatch, oom, â€¦) while `rule` stays
+ * failure classifier in `label` (shape_mismatch, oom, …) while `rule` stays
  * `container_exited`, and a playbook is keyed by the failure, never the rule.
  * `*` is the explicit fallback for every label.
+ *
+ * A clean exit (`label: "completed"`) never matches, not even `*`: that wake
+ * asks for a look at the results, and a fix-and-rerun prompt would be wrong.
  */
 export function matchPlaybook(playbooks, rule, label) {
+  if (String(label || '') === 'completed') return null
   for (const key of [label, rule, '*']) {
     if (key && playbooks[key]) return playbooks[key]
   }
@@ -433,7 +437,7 @@ export class WakeyBridge {
 
   _fresh() {
     return { offset: 0, pending: {}, wakes: {}, capped: {}, sessionWakes: {}, sessionCapped: {},
-      delivered: [], orphans: 0, workspacePending: [], attempts: {}, attemptTotals: {},
+      delivered: [], orphans: 0, noId: 0, workspacePending: [], attempts: {}, attemptTotals: {},
       daemonAlerts: {} }
   }
 
@@ -449,6 +453,7 @@ export class WakeyBridge {
         sessionWakes: raw.sessionWakes && typeof raw.sessionWakes === 'object' ? raw.sessionWakes : {},
         sessionCapped: raw.sessionCapped && typeof raw.sessionCapped === 'object' ? raw.sessionCapped : {},
         delivered: Array.isArray(raw.delivered) ? raw.delivered : [],
+        noId: Number(raw.noId) || 0,
         workspacePending: Array.isArray(raw.workspacePending) ? raw.workspacePending : [],
         attempts: raw.attempts && typeof raw.attempts === 'object' && !Array.isArray(raw.attempts)
           ? raw.attempts : {},
@@ -538,7 +543,13 @@ export class WakeyBridge {
         this.state.orphans += 1
         continue
       }
-      if (!event.id) event.id = `${event.job || 'job'}:${event.type || 'event'}:${event.ts || this.now()}`
+      // One id builder lives on the server (events.py:event_id, job + stream
+      // seq). The plugin never invents ids: a timestamp-only fallback here is
+      // what dropped the second event of a single tick twice.
+      if (!event.id) {
+        this.state.noId += 1
+        continue
+      }
       if (this.state.delivered.includes(event.id)) continue
       const queue = this.state.pending[session] || []
       if (queue.some((item) => item.id === event.id)) continue
@@ -572,15 +583,13 @@ export class WakeyBridge {
       const remote = typeof event.remote === 'string' ? event.remote : ''
       let session = typeof event.session === 'string' ? event.session : ''
       const target = typeof event.target === 'string' ? event.target : ''
-      // dedupe key per remote stream: the remote namespace plus its seq
-      if (remote) {
-        event.id = event.id || `r:${remote}:${event.seq ?? '?'}`
-      } else if (!event.id) {
-        // Several events can share one timestamp (one monitor tick emits one
-        // per container); the seq keeps their ids distinct, otherwise all but
-        // the first look already delivered and are dropped.
-        const seq = event.seq === undefined || event.seq === null ? '' : `:${event.seq}`
-        event.id = `${event.job || 'job'}:${event.type || 'event'}:${event.ts || this.now()}${seq}`
+      // The id is the server's (one builder, with the stream seq).
+      if (!event.id) {
+        // The server stamps every event id with its seq (events.py:event_id);
+        // nothing here rebuilds one. Count it and let the cursor move on.
+        this.state.noId += 1
+        if (remote) consumed.push(event)
+        continue
       }
       if (!session && target) {
         const resolved = this._resolveTarget(target)
