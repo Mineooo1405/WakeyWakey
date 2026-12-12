@@ -350,6 +350,19 @@ def test_an_adopted_row_closes_from_the_status_file_after_a_restart():
     assert inst._active(queue.all_rows("dense")) == 0
 
 
+def test_an_adopted_ghost_without_a_status_row_closes_as_disappeared():
+    """No container, no status row: the row must not stay active either."""
+    existing = row("dense-adopted-y", name="y", status="running")
+    existing.update({"adopted": True, "container": "da_y"})
+    queue.write_row(existing)
+    inst = make(config(), texts={})
+    inst.tick()
+    row_after = queue.all_rows("dense")[0]
+    assert row_after["status"] == "failed"
+    assert "container disappeared" in row_after["reason"]
+    assert inst._active(queue.all_rows("dense")) == 0
+
+
 def test_two_events_in_one_tick_get_distinct_ids(wakey_home, monkeypatch):
     """One id builder: job + seq. Two exits in the same second must not collide."""
     monkeypatch.setattr(events, "iso", lambda: "2026-12-12T00:22:27+00:00")

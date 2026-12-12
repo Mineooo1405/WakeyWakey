@@ -370,9 +370,10 @@ class Daemon:
         exit code decides done vs failed; the source is recorded.
 
         A restarted daemon has no memory of the containers it saw before, so an
-        adopted row is also closed when the project's status table already says
-        the job ended (rows it did not launch itself only: the queue's own rows
-        are closed by the queue, never by a stale table).
+        adopted row whose container is not in ``docker ps`` now is closed on the
+        first tick: from the status table when it already says the job ended, and
+        as ``container disappeared`` when the table has no row either.  Rows the
+        queue launched itself are never closed here (the table may be stale).
         """
         exited: dict[str, dict[str, Any]] = {}
         for event in emitted:
@@ -415,20 +416,19 @@ class Daemon:
             if str(row.get("job_id") or "") in closed:
                 continue
             name = str(row.get("container") or "")
-            if name and name in current:
+            if not name or name in current:
                 continue
-            entry = table.get(str(row.get("name") or ""))
-            if not entry:
-                continue
+            entry = table.get(str(row.get("name") or "")) or {}
             state_text = _column(entry, "state", "status", "result")
-            if state_text not in TERMINAL:
-                continue
             code = _column(entry, "exit_code", "exit", "code")
             try:
                 exit_code = int(code) if code not in ("", None) else None
             except (TypeError, ValueError):
                 exit_code = None
-            self._close_row(row, now, exit_code, state_text, "status_file", name)
+            if state_text in TERMINAL:
+                self._close_row(row, now, exit_code, state_text, "status_file", name)
+            else:
+                self._close_row(row, now, None, "removed", "container disappeared", name)
 
     def _status_by_job(self) -> dict[str, dict[str, str]]:
         """The project's status table, keyed by job name (read-only, one read)."""
