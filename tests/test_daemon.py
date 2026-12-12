@@ -335,6 +335,21 @@ def test_a_disappeared_container_closes_its_row_as_failed():
     assert row["history"][-1]["source"] == "container disappeared"
 
 
+def test_an_adopted_row_closes_from_the_status_file_after_a_restart():
+    """A restarted daemon has no container memory: the table closes the ghost."""
+    existing = row("dense-adopted-x", name="x", status="running")
+    existing.update({"adopted": True, "container": "da_x"})
+    queue.write_row(existing)
+    texts = {"/runlogs/queue_status.tsv": (
+        "job\tstate\texit_code\ttime_utc\nx\tdone\t0\t2026-12-12T00:00:00Z\n")}
+    inst = make(config(), texts=texts)
+    inst.tick()
+    row_after = queue.all_rows("dense")[0]
+    assert row_after["status"] == "done"
+    assert "status_file" in row_after["reason"]
+    assert inst._active(queue.all_rows("dense")) == 0
+
+
 def test_two_events_in_one_tick_get_distinct_ids(wakey_home, monkeypatch):
     """One id builder: job + seq. Two exits in the same second must not collide."""
     monkeypatch.setattr(events, "iso", lambda: "2026-12-12T00:22:27+00:00")

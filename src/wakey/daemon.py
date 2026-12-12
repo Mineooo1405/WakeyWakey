@@ -367,7 +367,12 @@ class Daemon:
         when the container disappears (or a ``container_exited`` event fires for
         it) the row must reach a terminal state, otherwise ``active`` counts
         ghosts and the queue refuses to launch although no container runs.  The
-        exit code decides done vs failed; the event source is recorded.
+        exit code decides done vs failed; the source is recorded.
+
+        A restarted daemon has no memory of the containers it saw before, so an
+        adopted row is also closed when the project's status table already says
+        the job ended (rows it did not launch itself only: the queue's own rows
+        are closed by the queue, never by a stale table).
         """
         exited: dict[str, dict[str, Any]] = {}
         for event in emitted:
@@ -378,11 +383,10 @@ class Daemon:
             if container:
                 exited[container] = evidence
         finished = [name for name in previous if name not in current or name in exited]
-        if not finished:
-            return
         rows = queue.all_rows(self.project)
         by_container = {str(row.get("container") or ""): row for row in rows}
         by_job = {str(row.get("name") or ""): row for row in rows if row.get("name")}
+        closed: set[str] = set()
         for name in finished:
             job = project.job_from_container(self.config, name)
             row = by_container.get(name) or (by_job.get(job) if job else None)
@@ -395,24 +399,63 @@ class Daemon:
             except (TypeError, ValueError):
                 exit_code = None
             state_text = str(evidence.get("status") or "")
-            ok = exit_code == 0 or state_text == "done"
-            status = "done" if ok else "failed"
             if evidence and (exit_code is not None or state_text not in ("", "removed")):
                 source = "container_exited"
             elif state_text and state_text != "removed":
                 source = "status_file"
             else:
                 source = "container disappeared"
-            row["status"] = status
-            row["reason"] = f"{status}: container {name} gone ({source})"
-            row["ended_at"] = now
-            row.setdefault("history", []).append(
-                {"at": queue.iso(now), "status": status, "reason": row["reason"],
-                 "exit_code": exit_code, "source": source})
-            queue.write_row(row)
-            queue.append_log(self.project, "close", job=str(row.get("job_id")),
-                             container=name, status=status, source=source,
-                             exit_code=exit_code)
+            self._close_row(row, now, exit_code, state_text, source, name)
+            closed.add(str(row.get("job_id") or ""))
+
+        table = self._status_by_job()
+        for row in rows:
+            if str(row.get("status")) not in ACTIVE or not row.get("adopted"):
+                continue
+            if str(row.get("job_id") or "") in closed:
+                continue
+            name = str(row.get("container") or "")
+            if name and name in current:
+                continue
+            entry = table.get(str(row.get("name") or ""))
+            if not entry:
+                continue
+            state_text = _column(entry, "state", "status", "result")
+            if state_text not in TERMINAL:
+                continue
+            code = _column(entry, "exit_code", "exit", "code")
+            try:
+                exit_code = int(code) if code not in ("", None) else None
+            except (TypeError, ValueError):
+                exit_code = None
+            self._close_row(row, now, exit_code, state_text, "status_file", name)
+
+    def _status_by_job(self) -> dict[str, dict[str, str]]:
+        """The project's status table, keyed by job name (read-only, one read)."""
+        status_file = str((self.config.get("migration") or {}).get("status_file") or "")
+        if not status_file:
+            return {}
+        by_job: dict[str, dict[str, str]] = {}
+        for row in monitor.parse_status_rows(self.read_text(status_file) or ""):
+            job = _column(row, "job", "name", "container", "run")
+            if job:
+                by_job[job] = row
+        return by_job
+
+    def _close_row(self, row: dict[str, Any], now: float, exit_code: int | None,
+                   state_text: str, source: str, container: str) -> None:
+        ok = exit_code == 0 or state_text == "done"
+        status = "done" if ok else "failed"
+        row["status"] = status
+        row["reason"] = f"{status}: container {container or '?'} gone ({source})"
+        row["ended_at"] = now
+        row.setdefault("history", []).append(
+            {"at": queue.iso(now), "status": status, "reason": row["reason"],
+             "exit_code": exit_code, "source": source})
+        queue.write_row(row)
+        queue.append_log(self.project, "close", job=str(row.get("job_id")),
+                         container=container, status=status, source=source,
+                         exit_code=exit_code)
 
     def _adopt(self, now: float, containers: list[str]) -> None:
         rows = queue.all_rows(self.project)
