@@ -205,11 +205,36 @@ export function copyNote({ home, job, seq, rule = '', label = '', text = '', now
   return appendEntry({ home, job, seq, rule, label, kind: 'note-copy', text, now, session })
 }
 
+export const PENDING_MAX_JOBS = 200
+
+/**
+ * Merge this wake's jobs into the session's pending file instead of replacing it.
+ *
+ * A later wake used to overwrite the file, so a note for a job of the earlier
+ * wake found nothing (`wakey_note` was refused). The file now keeps the union,
+ * newest seq per job, bounded to PENDING_MAX_JOBS jobs.
+ */
 export function writePending({ home, session, jobs, steered = false, now = Date.now() }) {
   const file = pendingFile(home, session)
   fs.mkdirSync(path.dirname(file), { recursive: true })
+  const previous = readPending({ home, session })
+  const merged = {}
+  const old = previous && previous.jobs && typeof previous.jobs === 'object' ? previous.jobs : {}
+  for (const [job, entry] of Object.entries(old)) {
+    if (entry && typeof entry === 'object') merged[job] = entry
+  }
+  for (const [job, entry] of Object.entries(jobs || {})) {
+    if (!entry || typeof entry !== 'object') continue
+    const kept = merged[job]
+    if (!kept || Number(entry.seq) >= Number(kept.seq)) merged[job] = entry
+  }
+  const bounded = Object.fromEntries(
+    Object.entries(merged)
+      .sort((a, b) => Number(a[1].seq) - Number(b[1].seq))
+      .slice(-PENDING_MAX_JOBS))
   const tmp = `${file}.tmp`
-  fs.writeFileSync(tmp, JSON.stringify({ session, at: now, steered: Boolean(steered), jobs }))
+  fs.writeFileSync(tmp, JSON.stringify({ session, at: now, steered: Boolean(steered),
+    jobs: bounded }))
   fs.renameSync(tmp, file)
   return file
 }

@@ -177,6 +177,30 @@ def test_note_for_a_jobless_event_writes_the_project_entry(wakey_home: Path):
     assert "_project-dense" in journal.known_jobs()
 
 
+def test_a_batched_jobless_event_still_writes_the_project_entry(wakey_home: Path):
+    """The wake that delivered a queue_empty puts the daemon id in the batch."""
+    _event("d20261214-113013-8426", rule="queue_empty", label="queue_empty",
+           project="dense", target="workspace:D:\\workspace\\CD-QueryPredict")
+    _pending("session-a", {"d20261214-113013-8426": {"seq": 131, "rule": "queue_empty",
+                                                    "label": "queue_empty"}})
+    row = journal.note("d20261214-113013-8426", "queue empty, nothing queued",
+                       session="session-a", when=1797000000.0)
+    assert row["path"].endswith("_project-dense.md") and row["kind"] == "note"
+    assert not journal.job_path("d20261214-113013-8426").exists()
+    assert "rule=queue_empty" in Path(row["path"]).read_text(encoding="utf-8")
+
+
+def test_a_pending_entry_marked_jobless_still_writes_the_project_entry(wakey_home: Path):
+    """The plugin marks a queue_empty entry jobless and carries its project name."""
+    _pending("session-a", {"d20261214-125047-5beb": {
+        "seq": 132, "rule": "queue_empty", "label": "queue_empty",
+        "jobless": True, "project": "dense"}})
+    row = journal.note("d20261214-125047-5beb", "queue empty, nothing queued",
+                       session="session-a", when=1797000000.0)
+    assert row["path"].endswith("_project-dense.md") and row["kind"] == "note"
+    assert not journal.job_path("d20261214-125047-5beb").exists()
+
+
 def test_note_still_refuses_an_unknown_job(wakey_home: Path):
     _event("m20261214-113013-8426", "q256_romqa_1e4_005_s1", project="dense")
     with pytest.raises(journal.JournalError) as err:

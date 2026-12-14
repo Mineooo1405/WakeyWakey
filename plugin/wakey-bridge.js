@@ -1069,6 +1069,10 @@ export class WakeyBridge {
         seq,
         rule: String(event.rule || ''),
         label: String(event.label || event.type || ''),
+        // A queue_empty names only the daemon: the note belongs to the project.
+        jobless: !event.job_name && !(Array.isArray(event.containers) && event.containers.length),
+        project: String(event.project || ''),
+        steered: Boolean(steered),
       }
     }
     if (Object.keys(jobs).length === 0) return

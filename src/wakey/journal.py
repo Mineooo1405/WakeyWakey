@@ -338,7 +338,10 @@ def note(job: str, text: str, *, session: str = "", seq: int | None = None,
         if found:
             pending = dict(pending)
             pending[job] = found
-    event = {} if job in pending else event_job(job)
+    # The event is read even when the job sits in the pending batch: a job-less
+    # event (queue_empty names only the daemon) writes the project entry, and the
+    # pending batch alone cannot tell us that.
+    event = event_job(job) or {}
     known = known_jobs()
     if job not in pending and not event and job not in known:
         valid = sorted(set(pending) | set(known))[:20]
@@ -351,8 +354,10 @@ def note(job: str, text: str, *, session: str = "", seq: int | None = None,
         meta = {"seq": event.get("seq"), "rule": event.get("rule"),
                 "label": event.get("label")}
     target = job
-    if event.get("jobless") and event.get("project"):
-        target = project_entry(str(event["project"]))
+    jobless = bool(event.get("jobless")) or bool(meta.get("jobless"))
+    project = str(meta.get("project") or event.get("project") or "")
+    if jobless and project:
+        target = project_entry(project)
     chosen = seq if seq is not None else meta.get("seq")
     if chosen is None:
         chosen = _last_seq(target)

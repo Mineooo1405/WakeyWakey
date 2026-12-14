@@ -236,3 +236,33 @@ test('writePending and copyNote keep the shared format', () => {
   assert.equal(isoAt(0), '1970-01-01T00:00:00Z')
   assert.match(isoAt(1797000000000), /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/)
 })
+
+test('a later wake merges into the pending file instead of dropping earlier jobs', () => {
+  const home = tmpHome()
+  writePending({ home, session: 'session-a', now: 1797000000000,
+    jobs: { q256_s1: { seq: 130, rule: 'container_exited', label: 'completed' } } })
+  writePending({ home, session: 'session-a', now: 1797000100000,
+    jobs: { d20261214: { seq: 131, rule: 'queue_empty', label: 'queue_empty',
+      jobless: true, project: 'dense' } } })
+  const pending = readPending({ home, session: 'session-a' })
+  assert.deepEqual(Object.keys(pending.jobs).sort(), ['d20261214', 'q256_s1'])
+  assert.equal(pending.jobs.q256_s1.seq, 130)
+  assert.equal(pending.jobs.d20261214.jobless, true)
+  assert.equal(pending.jobs.d20261214.project, 'dense')
+  assert.equal(pending.at, 1797000100000)
+})
+
+test('the pending file keeps the newest seq and stays bounded', () => {
+  const home = tmpHome()
+  writePending({ home, session: 'session-b',
+    jobs: { e_both_s0: { seq: 7, rule: 'r', label: 'l' } }, now: 1797000000000 })
+  writePending({ home, session: 'session-b',
+    jobs: { e_both_s0: { seq: 3, rule: 'r', label: 'l' } }, now: 1797000000000 })
+  assert.equal(readPending({ home, session: 'session-b' }).jobs.e_both_s0.seq, 7)
+  const many = {}
+  for (let index = 0; index < 210; index += 1) many[`job_${index}`] = { seq: index, rule: 'r', label: 'l' }
+  writePending({ home, session: 'session-c', jobs: many, now: 1797000000000 })
+  const kept = Object.keys(readPending({ home, session: 'session-c' }).jobs)
+  assert.equal(kept.length, 200)
+  assert.ok(kept.includes('job_209') && !kept.includes('job_0'))
+})
