@@ -992,3 +992,18 @@ def test_a_row_that_left_the_plan_is_pruned_on_the_next_scan():
     # the pruned row is archived, not deleted
     archive = queue.queue_root("dense") / "archive"
     assert any(archive.rglob("dense-shadow-drop_b.json"))
+
+
+def test_remote_daemon_stop_does_not_need_a_project(monkeypatch, capsys):
+    """The stop flag names the daemon id; the project is not part of that call."""
+    seen = {}
+
+    def fake_stop(remote: str, job_id: str) -> str:
+        seen["remote"] = remote
+        seen["job"] = job_id
+        return f"/wakey/state/jobs/{job_id}/STOP"
+
+    monkeypatch.setattr(remote_mod, "stop_daemon", fake_stop)
+    assert cli.cmd_remote(["daemon", "lab", "--stop", "d20261214-113013-8426"]) == 0
+    assert seen == {"remote": "lab", "job": "d20261214-113013-8426"}
+    assert "STOP" in capsys.readouterr().out

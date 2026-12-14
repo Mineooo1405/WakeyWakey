@@ -1353,7 +1353,7 @@ def cmd_remote(argv: list[str]) -> int:
                             help="stop one daemon through its job-scoped STOP file")
         parser.add_argument("--dry-run", action="store_true")
         args = parser.parse_args(rest)
-        if not args.project and not args.status:
+        if not args.project and not (args.status or args.stop):
             print("wakey: --project is required to start or dry-run a daemon", file=sys.stderr)
             return 2
         if args.status:
