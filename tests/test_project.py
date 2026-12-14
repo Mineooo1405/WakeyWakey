@@ -208,10 +208,11 @@ def test_a_family_carries_its_own_checkpoint_fraction_and_expected_wall_time():
     assert config["families"]["qf"]["checkpoint_at"] == 0.25   # the default fraction
     assert config["families"]["both"]["checkpoint_at"] == 0.10
     assert config["families"]["both"]["expect_min"] == 1633.0
-    with pytest.raises(project.ProjectError) as caught:
-        project.normalize({**DENSE, "families": {
-            "qf": {"timeout_min": 120, "output_gb": 10, "checkpoint_at": 0}}})
-    assert "checkpoint_at must be in (0, 1]" in str(caught.value)
+    # 0 is a real value: "this family has no checkpoint" (no progress lines), so a
+    # pure encode/rank pass is not woken twice for the same job.
+    off = project.normalize({**DENSE, "families": {
+        "qf": {"timeout_min": 120, "output_gb": 10, "checkpoint_at": 0}}})
+    assert off["families"]["qf"]["checkpoint_at"] == 0.0
     with pytest.raises(project.ProjectError) as caught:
         project.normalize({**DENSE, "families": {
             "qf": {"timeout_min": 120, "output_gb": 10, "checkpoint_at": 1.5}}})

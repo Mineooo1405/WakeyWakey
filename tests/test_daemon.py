@@ -1,4 +1,4 @@
-﻿"""Phase 3a shadow daemon: decisions, adoption, mirroring, heartbeat."""
+"""Phase 3a shadow daemon: decisions, adoption, mirroring, heartbeat."""
 from __future__ import annotations
 
 import io
@@ -1269,3 +1269,16 @@ def test_a_launched_smoke_exit_publishes_one_container_exited(tmp_path):
     assert ["docker", "logs"] in [call.split()[:2] for call in shell.calls]
     assert shell.removed == ["da_smoke_c"]
 
+
+def test_a_family_with_checkpoint_off_never_wakes_at_a_fraction(tmp_path):
+    """checkpoint_at 0 = no progress line to wake at: only container_exited wakes."""
+    cfg = checkpoint_config(tmp_path)
+    cfg["families"]["default"]["checkpoint_at"] = 0.0
+    running_row()
+    (tmp_path / "e_both_s0.log").write_text(
+        "\n".join(step_line(step) for step in (10, 200, 400)) + "\n", encoding="utf-8")
+    emitted = []
+    inst = make_checkpoint(cfg, tmp_path, emitted=emitted)
+    inst.tick()
+    assert emitted == []
+    assert [line for line in log_rows() if line["action"] == "would_checkpoint"] == []

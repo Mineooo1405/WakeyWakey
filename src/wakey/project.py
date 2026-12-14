@@ -142,8 +142,12 @@ def _parse_family(name: str, raw: Any) -> dict[str, Any]:
                                     f"families.{name}.checkpoint_at", low=0.0,
                                     high=1.0),
     }
-    if not 0 < float(family["checkpoint_at"]) <= 1.0:
-        raise ProjectError(f"families.{name}.checkpoint_at must be in (0, 1]")
+    # 0 means "no checkpoint for this family": jobs that print no progress lines
+    # (pure encode/rank/BEIR passes) have no percent to wake at, and the clock
+    # fallback would only duplicate container_exited.
+    if not 0.0 <= float(family["checkpoint_at"]) <= 1.0:
+        raise ProjectError(
+            f"families.{name}.checkpoint_at must be 0 (checkpoint off) or in (0, 1]")
     expect_min = raw.get("expect_min")
     if expect_min is not None:
         family["expect_min"] = _as_number(expect_min, f"families.{name}.expect_min",
@@ -826,6 +830,17 @@ def host_path(config: dict[str, Any], path: str, family: str | None = None) -> s
     _, host, target = best
     rest = path[len(target):].lstrip("/")
     return posixpath.normpath(host) if not rest else f"{posixpath.normpath(host)}/{rest}"
+
+
+SMOKE_LIMITS = {"cpus": "1", "memory": "512m"}
+"""Caps for smoke containers, from the approved phase-3b design (AGENTS 6.4/6.5).
+
+They are enforced by the daemon in ``_launch`` and shown by the preflight dry
+run, so what is reviewed is what docker receives.
+"""
+
+SMOKE_WORKDIR = "/tmp"
+"""Smoke containers run in ``/tmp``: they write nothing into the project tree."""
 
 
 def docker_argv(config: dict[str, Any], command: list[str], job: str, gpus: list[int],

@@ -41,8 +41,8 @@ SHADOW_REASON = "shadow mode: decisions only"
 MODES = ("shadow", "smoke-only")
 SMOKE_FAMILY = "smoke"
 SMOKE_JOB_PREFIX = "smoke_"
-SMOKE_LIMITS = {"cpus": "1", "memory": "512m"}
-SMOKE_WORKDIR = "/tmp"
+SMOKE_LIMITS = dict(project.SMOKE_LIMITS)
+SMOKE_WORKDIR = project.SMOKE_WORKDIR
 GPU_ENV_KEYS = ("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES")
 TERMINAL = ("done", "failed", "timed_out", "cancelled", "skipped")
 ACTIVE = ("launching", "running")
@@ -523,15 +523,20 @@ class Daemon:
                 continue
             entry = (self.config.get("families") or {}).get(family) or {}
             try:
+                checkpoint_at = float(entry.get("checkpoint_at", 0.25))
+            except (TypeError, ValueError):
+                checkpoint_at = 0.25
+            if checkpoint_at <= 0.0:
+                # "checkpoint off": a pass with no progress lines has no percent to
+                # wake at; container_exited already covers its end.
+                continue
+            try:
                 expect_min = float(row.get("expect_min") or entry.get("expect_min") or 0.0)
             except (TypeError, ValueError):
                 continue
             if expect_min <= checkpoint.MIN_EXPECT_MIN:
                 continue
-            try:
-                percent = 100.0 * float(entry.get("checkpoint_at") or 0.25)
-            except (TypeError, ValueError):
-                percent = checkpoint.FIRST_WAKE_PERCENT
+            percent = 100.0 * checkpoint_at
             try:
                 pattern = checkpoint.compile_progress(str(entry.get("progress_regex") or ""))
             except checkpoint.CheckpointError as exc:

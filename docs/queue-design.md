@@ -434,9 +434,21 @@ the checkpoint fraction follow the arm, not the script:
 
 | family | covers | `timeout_min` | `checkpoint_at` | `expect_min` | `max_concurrent` |
 |---|---|---|---|---|---|
-| `qf` | every job except `e_both_*` (qf arms, smoke sub-jobs, encoders) | 120 | 0.25 (no wake in practice: jobs finish under 30 min) | 6 (measured 4–6 min) | 4 |
+| `qf` | every job except the patterns below (qf arms, encoders) | 120 | 0.25 (no wake in practice: jobs finish under 30 min) | 6 (measured 4–6 min) | 4 |
 | `both` | `e_both_*` (1,500 steps, full corpus) | 3300 | 0.10 | 1633 (measured 97,982 s) | 4 |
+| `es750` | `es750_*` (750 steps; a `total_steps` header in the log wins) | 1320 | 0.10 | 660 | 4 |
+| `wa_e5b` | `wa_e5b_*` (encode + rank + BEIR, no training) | 540 | 0 (off) | 270 | 4 |
+| `beir_logicol` | `beir_logicol_*` (encode + BEIR) | 120 | 0 (off) | 60 | 4 |
 | `smoke` | `smoke_*` | 10 | 0.25 | — | 1 |
+
+`checkpoint_at: 0` means **checkpoint off**: a family whose log has no `step … loss …`
+lines (encode, rank, BEIR passes) prints no percent, so there is no point to wake at and
+`container_exited` already covers the end. The daemon skips the checkpoint for such a
+family; the validator accepts `0` or `(0, 1]` and refuses anything else.
+
+Family `smoke` is launched with `--cpus 1 --memory 512m -w /tmp` whatever the project
+`resources` say (AGENTS 6.4, phase-3b design): the preflight dry run prints that same
+argv, so the command a user approves is the command docker receives.
 
 `max_concurrent` is the cap for CPU-only rows of that family; GPU rows are capped by
 `gpus.max_concurrent`. `smoke = 1` is what makes the phase-3b smoke run serial
@@ -487,6 +499,11 @@ Superseded and never allowed: `colbert-quest:v1`–`v5`.
 One wake per job, once, at `families.<family>.checkpoint_at` of the way in (default
 0.25, `both` 0.10) — early enough to stop a job that is going nowhere, late enough
 that the log says something real.
+
+`checkpoint_at: 0` disables the checkpoint for that family. `wa_e5b` and
+`beir_logicol` use it: encode, rank and BEIR passes print no `step … loss …` lines, so
+the percent would come only from the clock and the wake would duplicate
+`container_exited`.
 
 - Progress comes from the family's `progress_regex` over the job log
   (`runlogs/jobs/<job>.log`), with named groups `step` (required), `loss`,

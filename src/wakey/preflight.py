@@ -346,8 +346,14 @@ def run(shell: Shell, config: dict[str, Any], command: list[str], job: str, *,
     try:
         # mount validation happens here, before anything could be launched
         project.mount_specs(config, wakey_dir, job, family_name)
+        # Family "smoke" is launched by the daemon with the fixed test caps and a
+        # /tmp working directory (AGENTS 6.4, approved phase-3b design).  The dry
+        # run must show that same argv, or the review compares two commands.
+        smoke = family_name == "smoke"
         argv = project.docker_argv(config, command, job, decision["wanted"], wakey_dir,
-                                   family_name)
+                                   family_name,
+                                   limits=project.SMOKE_LIMITS if smoke else None,
+                                   workdir=project.SMOKE_WORKDIR if smoke else None)
     except project.ProjectError as err:
         argv_error = str(err)
         checks.append({"name": "docker argv", "ok": False, "detail": argv_error})

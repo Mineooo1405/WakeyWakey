@@ -228,7 +228,10 @@ def test_run_builds_the_argv_and_reads_nothing_else():
     assert '"device=0,1"' in argv
     assert "-v" in argv and "/data/michael/logicol:/data/logicol:ro" in argv
     assert argv[-3:] == ["9fc6ed1139f3", "python", "scripts/p311_colbert_smoke.py"]
-    assert "--cpus" not in argv and "--memory" not in argv
+    # family "smoke" always carries the approved test caps and cwd (AGENTS 6.4)
+    assert argv[argv.index("--cpus") + 1] == "1"
+    assert argv[argv.index("--memory") + 1] == "512m"
+    assert argv[argv.index("-w") + 1] == "/tmp"
     forbidden = ("docker run", "mkdir", " rm ", "rm -", "docker rm", "docker stop", "nvidia-smi -r")
     for script in shell.scripts:
         assert not any(token in script for token in forbidden), script
@@ -287,6 +290,39 @@ def test_submit_dry_run_prints_the_argv_and_never_writes_state(tmp_path, monkeyp
     assert "--gpus" not in out
     assert "submit: preflight passed" in out
     assert not state.jobs_dir().exists() or not list(state.jobs_dir().iterdir())
+
+
+def test_the_smoke_argv_shown_by_the_dry_run_carries_the_approved_caps(
+        tmp_path, monkeypatch, capsys):
+    """AGENTS 6.4 and the phase-3b design: smoke runs with the fixed test caps.
+
+    The daemon enforces ``--cpus 1 --memory 512m -w /tmp`` in ``_launch``; the dry
+    run has to show the same argv, or the command a user approves is not the
+    command docker receives.  A real family keeps the project defaults: no cap is
+    invented for it.
+    """
+    from wakey import cli, project
+
+    path = tmp_path / project.FILE_NAME
+    project.save(path, DENSE)
+    _fake_remote(monkeypatch, healthy())
+    cmd = tmp_path / "cmd.json"
+    cmd.write_text(json.dumps(["python", "x.py"]), encoding="utf-8")
+    code = cli.main(["submit", "--dry-run", "--project-file", str(path),
+                     "--cmd-file", str(cmd), "--cpu-only", "--name", "smoke1",
+                     "--family", "smoke"])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "--cpus 1" in out
+    assert "--memory 512m" in out
+    assert "-w /tmp" in out
+    code = cli.main(["submit", "--dry-run", "--project-file", str(path),
+                     "--cmd-file", str(cmd), "--cpu-only", "--name", "job1",
+                     "--family", "default"])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "--cpus" not in out
+    assert "-w /tmp" not in out
 
 
 def test_submit_live_gpu_refused_without_a_plan(tmp_path, monkeypatch, capsys):

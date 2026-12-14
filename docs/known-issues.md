@@ -76,3 +76,24 @@ plugin load; an installation that restarts many times a day will collect them.
 No fix yet (2026-12-09, user decision: note it, do not build a cleaner): a future `wakey gc-locks`
 command should send names older than N days to the Recycle Bin via `tools\recycle.ps1`, never
 delete them itself.
+
+## `--help` mismatches (cleanup ticket, 2026-12-14)
+
+Found while writing `docs/USAGE.md`; documented there as they behave today, not fixed. Each is
+small and independent:
+
+1. `wakey daemon --help`, `wakey docker --help`, `wakey hook --help`, `wakey playbook --help`
+   print `unknown … action: --help` — a command group has no help page of its own.
+2. `wakey reap --help` prints `wakey reap takes no arguments` instead of the reap description.
+3. `wakey jobs --help` ignores the flag and lists jobs.
+4. There is no `wakey journal note` on the CLI: notes exist only as the `wakey_note` MCP tool.
+5. `wakey docker` has only `run` and `rm`; `status`/`logs`/`stop` do not exist (the monitor and
+   the daemon cover inspection).
+6. `wakey remote queue` takes the action before the host: `wakey remote queue list lab`.
+7. `wakey remote monitor` shows `--name-regex` and `--target` as optional in `--help`, but
+   starting a monitor requires both (only `--status`/`--finalize` work without them).
+8. `wakey daemon run --rules` is accepted by argparse but refused at run time (rules come from
+   the project config); the flag should not be advertised.
+9. `wakey project set` accepts only `container.prefix`; any other key is refused.
+10. `wakey submit --gpus` help says "all, none, or e.g. 2,3" while `none` duplicates
+    `--cpu-only`.
