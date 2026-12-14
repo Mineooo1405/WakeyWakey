@@ -7,6 +7,7 @@ plugin build, and checks what it routes to.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import textwrap
@@ -152,3 +153,29 @@ def test_pyz_accepts_the_exact_laptop_argv(tmp_path):
                                          "poll": 60.0, "target": "da_orchestrator",
                                          "project": "dense", "rules_path":
                                          "/data/michael/wakeywakey/state/rules/dense.json"}
+
+
+def test_a_server_run_pins_itself_to_a_copy_of_the_archive(tmp_path):
+    """`python wakey.pyz …` with WAKEY_SERVER=1 must re-exec from wakey-<sha12>.pyz.
+
+    The upload rewrites wakey.pyz in place; a live process reading that path with
+    zipimport could import a mix of two builds.  The copy makes the bytes stable.
+    """
+    import hashlib
+
+    pyz = _build_pyz()
+    directory = tmp_path / "home"
+    directory.mkdir()
+    env = {**os.environ, "WAKEY_SERVER": "1", "WAKEY_DIR": str(directory),
+           "WAKEY_HOME": str(tmp_path / "state")}
+    result = subprocess.run([sys.executable, str(pyz), "--version"], env=env,
+                            capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stderr
+    digest = hashlib.sha256(pyz.read_bytes()).hexdigest()
+    pinned = directory / f"wakey-{digest[:12]}.pyz"
+    assert pinned.is_file()
+    assert pinned.read_bytes() == pyz.read_bytes()
+    again = subprocess.run([sys.executable, str(pyz), "--version"], env=env,
+                           capture_output=True, text=True, timeout=120)
+    assert again.returncode == 0
+    assert sorted(path.name for path in directory.glob("wakey-*.pyz")) == [pinned.name]

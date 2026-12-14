@@ -1553,6 +1553,16 @@ def _utf8_stdio() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     _utf8_stdio()
+    # A server process pins itself to wakey-<sha12>.pyz before doing any work, so
+    # an upload that rewrites wakey.pyz cannot change the bytes it reads.  The
+    # zipapp's generated __main__ only calls main(), so this is the one hook that
+    # covers the daemon, the stream and every short command.
+    try:
+        from wakey import archives
+
+        archives.reexec_from_copy()
+    except (ImportError, OSError):
+        pass
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(HELP.strip())
