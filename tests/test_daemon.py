@@ -902,6 +902,32 @@ def test_the_gap_reconcile_falls_back_to_the_status_row():
     assert [e for e in third if e.get("rule") == "container_exited"] == []
 
 
+def test_the_first_start_adopts_the_exits_the_log_already_reports():
+    """No cursor and no delivered map: the event log is the only memory."""
+    clock = [1796962000.0]
+    reported = json.dumps({"seq": 158, "job": "grid_1e4", "type": "monitor",
+                           "rule": "container_exited", "label": "completed",
+                           "evidence": {"container": "da_grid_1e4"}})
+    state.stream_path().parent.mkdir(parents=True, exist_ok=True)
+    state.stream_path().write_text(reported + "\n", encoding="utf-8")
+    docker = FakeDocker()
+    docker.die_events = [f"{int(clock[0] - 30)}|da_grid_1e4|0|aaaabbbbcccc"]
+    emitted: list[dict] = []
+    one = gap_daemon(docker, emitted, {STATUS: ""}, lambda: clock[0], "d-seed-one")
+    one._start_meta()
+    one.tick()
+    assert [e for e in emitted if e.get("rule") == "container_exited"] == []
+
+    # A different exit in the same window is still reported.
+    docker.die_events = [f"{int(clock[0] - 20)}|da_grid_1e5|3|dddddddddddd"]
+    again: list[dict] = []
+    two = gap_daemon(docker, again, {STATUS: ""}, lambda: clock[0], "d-seed-two")
+    two._start_meta()
+    two.tick()
+    exits = [e for e in again if e.get("rule") == "container_exited"]
+    assert len(exits) == 1 and exits[0]["job"] == "grid_1e5"
+
+
 def previous_monitor(heartbeat: float, job_id: str = "d-prev") -> None:
     directory = state.job_dir(job_id)
     directory.mkdir(parents=True, exist_ok=True)

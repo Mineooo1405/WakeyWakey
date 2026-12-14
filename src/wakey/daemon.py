@@ -247,6 +247,35 @@ class Daemon:
         if container_id:
             self.delivered[f"{job}|{container_id[:12]}"] = stamp
 
+    def _seed_delivered_from_log(self) -> None:
+        """Adopt the exits the stream already reports into the delivered set.
+
+        The first start after the upgrade has no project cursor and no delivered
+        map, while the previous engine still reported exits.  Reading them back
+        from the event log is what stops that start from sending seven of them
+        again (2026-12-14 16:52: pn_k2_*, pn_k4_s0/s2, pn_k8_s0/s1).
+        """
+        try:
+            text = state.stream_path().read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return
+        stamp = float(self.clock())
+        for line in text.splitlines()[-4000:]:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if str(event.get("rule") or "") != "container_exited":
+                continue
+            job = str(event.get("job") or "")
+            container = str((event.get("evidence") or {}).get("container") or "")
+            if not job or not container:
+                continue
+            self.delivered.setdefault(f"{job}|{container}", stamp)
+
     # -- lifecycle ---------------------------------------------------------
 
     def _start_meta(self) -> None:
@@ -996,7 +1025,8 @@ class Daemon:
         prefix = project.name_prefix(self.config)
         if not prefix:
             return
-        since = float(self._cursor_value("since") or 0.0) or (now - 3600.0)
+        since = (float(self._cursor_value("since") or 0.0) or self.previous_tick
+                 or self._previous_heartbeat() or (now - 3600.0))
         argv = ["docker", "events",
                 "--since", str(int(since)), "--until", str(int(now) + 1),
                 "--filter", "type=container", "--filter", "event=die",
@@ -1234,6 +1264,7 @@ class Daemon:
         exclude = list(self.rules_config.get("exclude") or [])
         emitted: list[dict[str, Any]] = []
         jobs: set[str] = set()
+        self._seed_delivered_from_log()
 
         for item in self.die_window:
             name = str(item.get("container") or "")
