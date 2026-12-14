@@ -42,6 +42,47 @@ TAIL_LINES = 20
 CAP_WINDOW_S = 3600.0
 
 
+DEFAULT_WATCHER_GLOB = rules.DEFAULT_WATCHER_GLOB
+WATCHER_MAX_AGE_MIN = rules.DEFAULT_WATCHER_MAX_AGE_MIN
+
+
+def discover_watchers(pattern: str, base: dict[str, Any], now: float,
+                      max_age_min: float = WATCHER_MAX_AGE_MIN
+                      ) -> list[dict[str, Any]]:
+    """One watcher config per runlogs dir that holds a ``watcher.pid``.
+
+    The dir name is the watcher name, and its TSV, job logs, plan, heartbeat
+    and drained marker live in that dir.  A dir whose pid file and heartbeat
+    both stopped moving more than ``max_age_min`` ago is a leftover test dir,
+    not a watcher, and is skipped.
+    """
+    if not pattern:
+        return []
+    found: list[dict[str, Any]] = []
+    for raw in sorted(globmod.glob(pattern)):
+        pid_file = Path(raw)
+        directory = pid_file.parent
+        heartbeat = directory / "watcher_heartbeat"
+        clock = heartbeat if heartbeat.exists() else pid_file
+        try:
+            age_min = (now - os.path.getmtime(clock)) / 60.0
+        except OSError:
+            continue
+        if age_min > max_age_min:
+            continue
+        found.append({**base,
+                      "name": directory.name,
+                      "pid_file": str(pid_file),
+                      "heartbeat_file": str(heartbeat),
+                      "drained_file": str(directory / "watcher.drained"),
+                      "queue_log_file": str(directory / "queue.log"),
+                      "plan_file": str(directory / "watcher.plan"),
+                      "status_file": str(directory / "queue_status.tsv"),
+                      "job_log_glob": str(directory / "jobs" / "{job}.log"),
+                      "discovered": True})
+    return found
+
+
 class MonitorError(RuntimeError):
     pass
 
@@ -1066,8 +1107,25 @@ class Monitor:
                 entry["name"] = name
                 merged.append(entry)
             if merged:
-                return merged
-        return [{"name": "main", **base}]
+                configs = merged
+            else:
+                configs = []
+        else:
+            configs = []
+        if not configs:
+            configs = [{"name": "main", **base}]
+        seen_names = {str(cfg.get("name") or "") for cfg in configs}
+        seen_pids = {str(cfg.get("pid_file") or "") for cfg in configs}
+        pattern = str(self.config.get("watcher_glob") or DEFAULT_WATCHER_GLOB)
+        age = float(self.config.get("watcher_max_age_min") or WATCHER_MAX_AGE_MIN)
+        for discovered in discover_watchers(pattern, base, now=self.clock(),
+                                           max_age_min=age):
+            if discovered["name"] in seen_names or discovered["pid_file"] in seen_pids:
+                continue
+            seen_names.add(discovered["name"])
+            seen_pids.add(discovered["pid_file"])
+            configs.append(discovered)
+        return configs
 
     def _check_one_watcher(self, now: float,
                            cfg: dict[str, Any]) -> dict[str, Any] | None:
@@ -1118,14 +1176,18 @@ class Monitor:
             # normal end, not a failure: it feeds queue_empty once per transition.
             self.state.watcher_alive[name] = True
             self.state.watcher_armed = True
-            self.state.watcher_restarted = False
+            self.state.watcher_restarted[name] = False
             self.episodes.drop("watcher_dead", name)
             if not self.state.drained_by.get(name):
                 self.state.drained_by[name] = True
                 self.state.drained_seen = True
                 self._feed_queue_empty(now)
             return None
-        if heartbeat_fresh and not heartbeat_old:
+        # A discovered watcher has no history here, so a fresh heartbeat with a
+        # dead pid is its death, not a restart in progress.  An explicit watcher
+        # keeps the D-232 reading: a kill-first restart looks the same.
+        seen_before = bool(self.state.watcher_alive.get(name)) or not cfg.get("discovered")
+        if heartbeat_fresh and not heartbeat_old and seen_before:
             # Kill-first restart: the pid is gone from the file we just read while
             # the heartbeat is still fresh.  Not a death; log it, wake nobody.
             self.state.watcher_alive[name] = True
@@ -1215,24 +1277,37 @@ class Monitor:
         return lines[-count:]
 
     def _job_log(self, job: str) -> str:
-        pattern = str(self.config.get("job_log_glob") or "")
-        if not pattern or not job:
+        if not job:
             return ""
-        path = pattern.replace("{job}", job)
-        return path if os.path.isfile(path) else ""
+        for pattern in self._watcher_sources("job_log_glob"):
+            path = pattern.replace("{job}", job)
+            if os.path.isfile(path):
+                return path
+        return ""
+
+    def _watcher_sources(self, key: str) -> list[str]:
+        """The project-wide path plus one per watcher, without duplicates."""
+        paths = [str(self.config.get(key) or "")]
+        base = self._rule("watcher_dead") or {}
+        for cfg in self._watcher_configs(base):
+            paths.append(str(cfg.get(key) or ""))
+        return [path for path in dict.fromkeys(paths) if path]
 
     def _status_lookup(self, job: str) -> dict[str, Any] | None:
-        path = str(self.config.get("status_file") or "")
-        if not path or not job:
+        if not job:
             return None
-        try:
-            size = os.path.getsize(path)
-            with open(path, "rb") as handle:
-                handle.seek(max(0, size - STATUS_MAX_BYTES))
-                text = handle.read().decode("utf-8", errors="replace")
-        except OSError:
-            return None
-        return status_row(parse_status_rows(text), job)
+        for path in self._watcher_sources("status_file"):
+            try:
+                size = os.path.getsize(path)
+                with open(path, "rb") as handle:
+                    handle.seek(max(0, size - STATUS_MAX_BYTES))
+                    text = handle.read().decode("utf-8", errors="replace")
+            except OSError:
+                continue
+            row = status_row(parse_status_rows(text), job)
+            if row:
+                return row
+        return None
 
     def _expect_min(self, job: str) -> float:
         """The job family's expected wall time, for the "finished too fast" note."""

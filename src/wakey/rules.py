@@ -49,6 +49,11 @@ from typing import Any
 
 DEFAULT_PATTERNS = ["Traceback", "loss.*nan", "CUDA out of memory", "Killed"]
 
+# One queue watcher per runlogs dir.  A project may start several (dense: main,
+# es750c, wa2); discovery means a new one is covered without a config edit.
+DEFAULT_WATCHER_GLOB = "/data/michael/runlogs*/watcher.pid"
+DEFAULT_WATCHER_MAX_AGE_MIN = 1440.0
+
 RULE_DEFAULTS: dict[str, dict[str, Any]] = {
     "queue_empty": {"enabled": True, "empty_min": 10.0},
     "stall": {"enabled": True, "stall_min": 30.0},
@@ -157,6 +162,9 @@ def normalize_rules(config: dict[str, Any]) -> dict[str, Any]:
 
     def _source_text(key: str) -> str:
         value = config.get(key, status_cfg.get(key))
+        if value is None and isinstance(config.get("rules"), dict):
+            # a caller may hand over the whole monitor config instead of its rules map
+            value = config["rules"].get(key)
         if value is None:
             return ""
         if not isinstance(value, str):
@@ -197,6 +205,24 @@ def normalize_rules(config: dict[str, Any]) -> dict[str, Any]:
                 entry[key] = value.strip()
             watchers.append(entry)
     out["watchers"] = watchers
+
+    def _discovery_text(key: str) -> str:
+        value = config.get(key)
+        if value is None and isinstance(config.get("rules"), dict):
+            value = config["rules"].get(key)
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise RulesError(f"{key} must be a string")
+        return value.strip()
+
+    out["watcher_glob"] = _discovery_text("watcher_glob")
+    age = config.get("watcher_max_age_min")
+    if age is None and isinstance(config.get("rules"), dict):
+        age = config["rules"].get("watcher_max_age_min")
+    if age is None:
+        age = DEFAULT_WATCHER_MAX_AGE_MIN
+    out["watcher_max_age_min"] = _as_float(age, "watcher_max_age_min")
     if legacy:
         out["name_regex"] = str(config.get("name_regex") or "")
     return out

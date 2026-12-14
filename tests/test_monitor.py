@@ -1156,3 +1156,134 @@ def test_a_restart_log_line_is_written_once_per_watcher(tmp_path, monkeypatch,
     mon.tick()
     err = capsys.readouterr().err
     assert err.count("watcher main restarted") == 1, err
+
+
+def _watcher_dir(root, name: str, pid: str, *, heartbeat_age_s: float = 30.0,
+                 drained: bool = False, plan: str = "") -> "object":
+    """One runlogs dir as a watcher: pid file, fresh heartbeat, optional drain."""
+    directory = root / name
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "watcher.pid").write_text(pid, encoding="utf-8")
+    _write_at(directory / "watcher_heartbeat", BASE - heartbeat_age_s)
+    if drained:
+        (directory / "watcher.drained").write_text("drained\n", encoding="utf-8")
+        _write_at(directory / "watcher.drained", BASE - heartbeat_age_s)
+    if plan:
+        (directory / "watcher.plan").write_text(plan, encoding="utf-8")
+    return directory
+
+
+def _discovery_rules(root, *, max_age_min: float = 1440.0) -> dict:
+    return {"watcher_dead": {"enabled": True, "max_age_min": 30},
+            "watcher_glob": str(root / "runlogs*" / "watcher.pid"),
+            "watcher_max_age_min": max_age_min}
+
+
+def test_watcher_discovery_reports_a_dead_watcher_and_ignores_stale_dirs(
+        tmp_path, monkeypatch) -> None:
+    """A new runlogs dir is covered without a config edit; old test dirs are not."""
+    root = tmp_path / "data"
+    root.mkdir()
+    _watcher_dir(root, "runlogs", "777", plan="j1\n")
+    _watcher_dir(root, "runlogs_new", "888", plan="j2\n")
+    stale = _watcher_dir(root, "runlogs_old", "999", heartbeat_age_s=86400 * 7)
+    _watcher_dir(root, "runlogs_drained", "555", drained=True)
+    emitted: list = []
+    mon = make_monitor(FakeDocker(), Clock(), emitted, rules=_discovery_rules(root))
+    monkeypatch.setattr(monitor, "pid_alive", lambda pid, *_a: pid == 777)
+    mon.tick()
+    dead = [event for event in emitted if event["rule"] == "watcher_dead"]
+    assert [event["evidence"]["watcher"] for event in dead] == ["runlogs_new"], emitted
+    assert dead[0]["evidence"]["pid"] == 888
+    assert str(stale) not in json.dumps(emitted)
+
+
+def test_watcher_discovery_picks_up_a_dir_that_appears_between_ticks(
+        tmp_path, monkeypatch) -> None:
+    """DenseAnalysis starts another watcher: the next tick covers it."""
+    root = tmp_path / "data"
+    root.mkdir()
+    _watcher_dir(root, "runlogs", "777")
+    emitted: list = []
+    clock = Clock()
+    mon = make_monitor(FakeDocker(), clock, emitted, rules=_discovery_rules(root))
+    monkeypatch.setattr(monitor, "pid_alive", lambda pid, *_a: pid == 777)
+    mon.tick()
+    assert not [event for event in emitted if event["rule"] == "watcher_dead"]
+    _watcher_dir(root, "runlogs_wa3", "1234")
+    clock.now += 60
+    mon.tick()
+    dead = [event for event in emitted if event["rule"] == "watcher_dead"]
+    assert len(dead) == 1, emitted
+    assert dead[0]["evidence"]["watcher"] == "runlogs_wa3"
+
+
+def test_watcher_discovery_drained_dir_is_queue_empty_not_dead(
+        tmp_path, monkeypatch) -> None:
+    """A discovered watcher that drained the queue is a normal exit."""
+    root = tmp_path / "data"
+    root.mkdir()
+    _watcher_dir(root, "runlogs", "777")
+    discovered = _watcher_dir(root, "runlogs_drained", "555", drained=True)
+    emitted: list = []
+    mon = make_monitor(FakeDocker(), Clock(), emitted, rules=_discovery_rules(root))
+    monkeypatch.setattr(monitor, "pid_alive", lambda pid, *_a: pid == 777)
+    mon.tick()
+    assert not [event for event in emitted if event["rule"] == "watcher_dead"], emitted
+    assert mon.state.watcher_alive["runlogs_drained"] is True
+    assert mon.state.drained_by.get("runlogs_drained") is True
+
+
+def test_an_explicit_watcher_entry_wins_over_discovery(tmp_path, monkeypatch) -> None:
+    """The migration entry keeps its name and paths; the same dir is not added twice."""
+    root = tmp_path / "data"
+    root.mkdir()
+    directory = _watcher_dir(root, "runlogs", "888")
+    rules = {"watcher_dead": {"enabled": True, "max_age_min": 30,
+                              "pid_file": str(directory / "watcher.pid"),
+                              "heartbeat_file": str(directory / "watcher_heartbeat")},
+             "watchers": [{"name": "main",
+                           "watcher_pid_file": str(directory / "watcher.pid"),
+                           "heartbeat_file": str(directory / "watcher_heartbeat")}],
+             "watcher_glob": str(root / "runlogs*" / "watcher.pid")}
+    mon = make_monitor(FakeDocker(), Clock(), [], rules=rules)
+    configs = mon._watcher_configs(mon._rule("watcher_dead") or {})
+    assert [cfg["name"] for cfg in configs] == ["main"], configs
+
+
+def test_a_discovered_watcher_supplies_its_status_row_and_job_log(
+        tmp_path, monkeypatch) -> None:
+    """Exits of a watcher-owned job are read from that watcher's TSV and jobs dir."""
+    root = tmp_path / "data"
+    root.mkdir()
+    _watcher_dir(root, "runlogs", "777")
+    directory = _watcher_dir(root, "runlogs_wa2", "1234")
+    (directory / "queue_status.tsv").write_text(
+        "time_utc\tjob\tdevice\texit\tseconds\tstate\n"
+        "2026-12-14T08:14:08Z\twa_e5b_s1\t3\t1\t120\tfailed\n", encoding="utf-8")
+    (directory / "jobs").mkdir()
+    (directory / "jobs" / "wa_e5b_s1.log").write_text("Traceback: boom\n",
+                                                       encoding="utf-8")
+    mon = make_monitor(FakeDocker(), Clock(), [], rules=_discovery_rules(root))
+    row = mon._status_lookup("wa_e5b_s1")
+    assert row and row["exit_code"] == 1, row
+    assert mon._job_log("wa_e5b_s1").endswith("wa_e5b_s1.log")
+
+
+def test_a_flat_project_status_file_is_tried_before_the_watcher_dirs(
+        tmp_path) -> None:
+    """The project-wide TSV stays authoritative when it has the row."""
+    root = tmp_path / "data"
+    root.mkdir()
+    project_tsv = tmp_path / "queue_status.tsv"
+    project_tsv.write_text(
+        "time_utc\tjob\tdevice\texit\tseconds\tstate\n"
+        "2026-12-14T07:58:24Z\tpn_k8_s2\t3\t0\t361\tdone\n", encoding="utf-8")
+    directory = _watcher_dir(root, "runlogs", "777")
+    (directory / "queue_status.tsv").write_text(
+        "time_utc\tjob\tdevice\texit\tseconds\tstate\n"
+        "2026-12-14T08:14:08Z\tpn_k8_s2\t3\t9\t120\tfailed\n", encoding="utf-8")
+    rules = {**_discovery_rules(root), "status_file": str(project_tsv)}
+    mon = make_monitor(FakeDocker(), Clock(), [], rules=rules)
+    row = mon._status_lookup("pn_k8_s2")
+    assert row and row["exit_code"] == 0, row

@@ -457,6 +457,13 @@ def normalize(config: Any) -> dict[str, Any]:
                                            "migration.job_log_glob"),
         "watcher_pattern": _as_str(migration.get("watcher_pattern") or "",
                                    "migration.watcher_pattern"),
+        # Discovery: one watcher per runlogs* dir, so a new watcher needs no
+        # config edit.  Empty means "derive it from watcher_pid_file".
+        "watcher_glob": _as_posix_or_empty(migration.get("watcher_glob") or "",
+                                           "migration.watcher_glob"),
+        "watcher_max_age_min": _as_number(
+            migration.get("watcher_max_age_min", 1440.0),
+            "migration.watcher_max_age_min", low=1.0, high=525600.0),
         "cron_contains": _as_str(migration.get("cron_contains") or
                                  DEFAULT_MIGRATION["cron_contains"], "cron_contains"),
     }
@@ -585,6 +592,12 @@ def monitor_rules(config: dict[str, Any], *, poll: float | None = None) -> dict[
         watcher.setdefault("process_pattern", pattern)
     watcher.setdefault("max_age_min", WATCHER_MAX_AGE_MIN)
 
+    watch_glob = str(migration.get("watcher_glob") or "")
+    if not watch_glob:
+        seed = str(migration.get("watcher_pid_file") or "")
+        if seed:
+            root = posixpath.dirname(posixpath.dirname(seed))
+            watch_glob = posixpath.join(root, "runlogs*", "watcher.pid")
     cfg: dict[str, Any] = {
         "project": config.get("project") or "",
         "target": config.get("target") or "",
@@ -599,6 +612,8 @@ def monitor_rules(config: dict[str, Any], *, poll: float | None = None) -> dict[
         # one watcher_dead episode per queue watcher (v8); the flat keys above
         # stay as the default for rules that read them directly.
         "watchers": watcher_list(config),
+        "watcher_glob": watch_glob,
+        "watcher_max_age_min": float(migration.get("watcher_max_age_min", 1440.0)),
         "rules": overrides,
     }
     return rules_mod.normalize_rules(cfg)
