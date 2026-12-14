@@ -488,6 +488,7 @@ Superseded and never allowed: `colbert-quest:v1`–`v5`.
 |---|---|---|
 | job `done` | one wake, digest | silent (recorded) |
 | `failed` / `timed_out` / `cancelled` | one wake, digest | one wake; remaining members become `skipped` |
+| `unknown` (row only: container gone, no exit code anywhere) | no extra wake; the row is terminal but never a failure | same |
 | `preflight_failed` | one wake, report-only, no playbook | same |
 | chain finished | — | one wake with the member table |
 | `queue_empty`, `stall`, `disk_low`, `oom_killed`, `restarting`, `daemon_dead` | unchanged rules | unchanged rules |
