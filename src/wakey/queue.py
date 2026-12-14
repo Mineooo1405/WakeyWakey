@@ -475,11 +475,41 @@ def chain_status(project_name: str, chain: str) -> dict[str, Any]:
             "members": members}
 
 
+def find_row(project_name: str, ref: str) -> dict[str, Any]:
+    """A row by job id, or by job name when exactly one active row carries it.
+
+    ``wakey cancel`` and ``wakey remote cancel`` take either form; a name that
+    matches several active rows is refused so a typo cannot cancel the wrong job.
+    """
+    ref = str(ref or "").strip()
+    if not ref:
+        raise QueueError("empty job reference", 2)
+    if row_path(project_name, ref).is_file():
+        return read_row(project_name, ref)
+    matches = [row for row in all_rows(project_name) if str(row.get("name") or "") == ref]
+    if not matches:
+        raise QueueError(f"no job or row named {ref!r} in project {project_name!r}", 2)
+    active = [row for row in matches if row.get("status") not in TERMINAL]
+    if len(active) > 1:
+        raise QueueError(
+            f"{ref!r} names {len(active)} active rows; pass the row id instead", 2)
+    return active[0] if active else matches[-1]
+
+
 def cancel_job(project_name: str, job_id: str, *, reason: str = "",
                now: float | None = None) -> dict[str, Any]:
-    row = read_row(project_name, job_id)
+    row = find_row(project_name, job_id)
+    job_id = str(row.get("job_id") or job_id)
     if row.get("status") in TERMINAL:
         raise QueueError(f"job {job_id} is already {row['status']}", 1)
+    # A running GPU row this queue did not launch belongs to the project watcher;
+    # cancelling it would stop work we do not own (AGENTS 6.3/6.4).  CPU rows and
+    # rows the daemon launched itself are ours to cancel.
+    if (row.get("status") == "running" and (row.get("gpus") or [])
+            and not row.get("launched_by")):
+        raise QueueError(
+            f"job {job_id} runs on GPUs and was not launched by this queue "
+            "(watcher-owned); cancel refused", 3)
     flag = state.job_dir(job_id) / "CANCEL"
     flag.parent.mkdir(parents=True, exist_ok=True)
     flag.write_text(json.dumps({"at": iso(now), "reason": reason or "user"}) + "\n",

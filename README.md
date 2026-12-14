@@ -33,7 +33,7 @@ laptop                                    lab (optional, over ssh)
 | remote install, `remote run/watch/stream`, server guard + audit | working | `docs/lab-results-2026-12-10.md` (L1–L12) |
 | project monitor and its rules | working | wakes on the lab 2026-12-12 … 12-14, `tests/test_monitor.py` |
 | daemon, shadow mode (decisions only) | working | 2026-12-12 … 12-14 shadow logs, `tests/test_daemon.py` |
-| daemon, smoke-only (launches family `smoke`) | limited | 3 smoke jobs launched/closed 2026-12-14 04:36–04:39Z; the wake on close was fixed the same day and is not yet re-run end to end |
+| daemon, smoke-only (launches family `smoke`) | working | 3 smoke jobs launched, woke and removed 2026-12-14 05:05–05:09Z (events #132–#134), `tests/test_daemon.py` |
 | daemon, live (GPU jobs, plan gate) | planned | no launch path for GPU families yet |
 | mid-job `checkpoint` rule | working (tested, no live wake yet) | `tests/test_checkpoint.py`, replay of recorded logs |
 | journal, MCP tools, playbooks | working | `tests/test_journal.py`, `tests/test_mcp*.py`, `tests/test_playbook.py` |

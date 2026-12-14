@@ -316,13 +316,19 @@ wakey remote monitor <HOST> [--name-regex R] [--exclude X] [--empty-min M] [--st
 wakey remote daemon <HOST> [--project P] [--shadow] [--mode {shadow,smoke-only}] [--poll S]
                    [--rules F] [--status] [--stop ID] [--dry-run]
 wakey remote status <HOST> [JOB_ID] [--project P] [--json]
-wakey remote cancel <HOST> JOB_ID [--project P] [--reason TEXT] [--json]
+wakey remote cancel <HOST> JOB-OR-ROW-ID [--project P] [--reason TEXT] [--json]
 wakey remote queue {list,pause,resume} <HOST> [--project P] [--reason TEXT] [--json]
 ```
 
 `remote monitor` needs `--name-regex` and `--target` to start but accepts `--status` /
 `--finalize` without them. `remote daemon --rules` is accepted and refused: the daemon's rules come
 from the project config only.
+
+`remote cancel` takes a row id (`dense-20261214-0505-e778`) or a job name that matches exactly one
+active row. It removes only rows of our project: a **running GPU row the queue did not launch**
+(the watcher's own job) is refused with exit 3, and a row already terminal is refused with exit 1.
+It writes the `CANCEL` flag read by the daemon and appends `action=queue-cancel` to `audit.log`;
+nothing is signalled directly. There is no ad-hoc server command for this: use this verb.
 
 ### Queue
 

@@ -120,6 +120,29 @@ def test_cancel_of_a_pending_job_sets_cancelled_and_the_flag():
     assert caught.value.code == 1 and "already cancelled" in str(caught.value)
 
 
+def test_cancel_takes_a_job_name_and_refuses_an_ambiguous_one():
+    first = row("dense-20261211-1200-0001")
+    for job_id in ("dense-20261211-1200-0002", "dense-20261211-1200-0003"):
+        queue.add_job(config(), spec(job_id, name="same"), preflight_ok(),
+                      wakey_dir_text="/data/michael/wakeywakey")
+    with pytest.raises(queue.QueueError) as caught:
+        queue.cancel_job("dense", "same")
+    assert "active rows" in str(caught.value)
+    assert queue.cancel_job("dense", first["name"])["status"] == "cancelled"
+
+
+def test_cancel_refuses_a_running_gpu_row_the_queue_did_not_launch():
+    data = row("dense-20261211-1200-0001")
+    queue.write_row({**data, "status": "running", "gpus": [1], "started_at": 1.0})
+    with pytest.raises(queue.QueueError) as caught:
+        queue.cancel_job("dense", data["job_id"])
+    assert "watcher-owned" in str(caught.value)
+    assert not (state.job_dir(data["job_id"]) / "CANCEL").exists()
+    queue.write_row({**data, "status": "running", "gpus": [1], "started_at": 1.0,
+                     "launched_by": "d-20261214-0000-aaaa"})
+    assert queue.cancel_job("dense", data["job_id"])["status"] == "cancel_requested"
+
+
 def test_a_gpu_submit_without_an_approved_plan_is_refused_and_writes_nothing():
     with pytest.raises(queue.QueueError) as caught:
         queue.add_job(config(), spec(gpus=[0], family="train_e5_base"),

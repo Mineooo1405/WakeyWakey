@@ -1270,6 +1270,24 @@ def test_a_launched_smoke_exit_publishes_one_container_exited(tmp_path):
     assert shell.removed == ["da_smoke_c"]
 
 
+def test_closing_a_row_stores_the_exit_code_and_the_wall_time(tmp_path):
+    """After the container is removed the row is the only record of the outcome."""
+    cfg = config()
+    shell = SmokeShell()
+    inst = daemon.Daemon("dense", cfg, {"rules": {}, "poll": 60}, job_id="d-test",
+                         runner=FakeDocker(), shell=shell, read_text=lambda path: None,
+                         emit=lambda event: None, clock=daemon._wall_clock,
+                         sleep=lambda seconds: None, mode="smoke-only")
+    item = queue_row("smoke_c", submitted_at="2026-12-14T04:36:02Z")
+    inst._launch(item, 1_790_000_000.0)
+    shell.containers["da_smoke_c"] = {"Running": False, "ExitCode": 7}
+    inst._close_launched(1_790_000_060.5)
+    row = queue.read_row("dense", item["job_id"])
+    assert row["status"] == "failed"
+    assert row["exit_code"] == 7
+    assert row["duration_s"] == 60.5
+
+
 def test_a_family_with_checkpoint_off_never_wakes_at_a_fraction(tmp_path):
     """checkpoint_at 0 = no progress line to wake at: only container_exited wakes."""
     cfg = checkpoint_config(tmp_path)

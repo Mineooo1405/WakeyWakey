@@ -825,6 +825,14 @@ class Daemon:
         row["status"] = status
         row["reason"] = f"{status}: container {container or '?'} gone ({source})"
         row["ended_at"] = now
+        # The wake carried these from the start; the row kept neither, so a job
+        # could not be inspected after the container was removed (2026-12-14).
+        row["exit_code"] = exit_code
+        try:
+            started = float(row.get("started_at") or 0.0)
+        except (TypeError, ValueError):
+            started = 0.0
+        row["duration_s"] = round(max(0.0, now - started), 3) if started else None
         row.setdefault("history", []).append(
             {"at": queue.iso(now), "status": status, "reason": row["reason"],
              "exit_code": exit_code, "source": source})

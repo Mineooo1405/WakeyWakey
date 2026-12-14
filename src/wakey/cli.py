@@ -1265,7 +1265,8 @@ def cmd_remote(argv: list[str]) -> int:
     if action == "cancel":
         parser = argparse.ArgumentParser(prog="wakey remote cancel")
         parser.add_argument("remote")
-        parser.add_argument("job_id")
+        parser.add_argument("job_id", metavar="job-or-row-id",
+                            help="row id, or a job name with exactly one active row")
         parser.add_argument("--project", default="")
         parser.add_argument("--reason", default="")
         parser.add_argument("--json", action="store_true")
