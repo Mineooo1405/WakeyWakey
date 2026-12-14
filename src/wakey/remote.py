@@ -697,10 +697,16 @@ def queue_rows(name: str, project: str = "") -> list[dict[str, Any]]:
         err = proc.stderr if isinstance(proc.stderr, str) else proc.stderr.decode(errors="replace")
         raise RemoteError(f"remote queue list failed: {(err or out).strip()[-400:]}")
     try:
-        data = json.loads(out or "[]")
+        data = json.loads(out or "{}")
     except ValueError as err:
         raise RemoteError(f"remote queue list returned invalid JSON: {err}") from err
-    return data if isinstance(data, list) else []
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        for key in ("rows", "jobs"):
+            if isinstance(data.get(key), list):
+                return data[key]
+    return []
 
 
 def finalize_monitor(name: str, job_id: str, *, reason: str = "stale meta") -> str:

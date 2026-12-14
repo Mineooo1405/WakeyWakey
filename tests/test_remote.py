@@ -573,3 +573,18 @@ def test_orphan_probe_counts_only_events_with_neither_session_nor_target(tmp_pat
     proc = subprocess.run([sys.executable, "-c", remote_install._ORPHAN_CODE, str(events)],
                           capture_output=True, text=True, check=True)
     assert proc.stdout.strip() == "1"
+
+
+def test_queue_rows_reads_the_summary_shape(monkeypatch):
+    """``queue list --json`` prints a summary object with ``jobs``, not a list."""
+    from wakey import remote
+
+    class Proc:
+        returncode = 0
+        stdout = '{"project": "dense", "counts": {}, "jobs": [{"name": "pn_k4_s1"}]}'
+        stderr = ""
+
+    monkeypatch.setattr(remote, "get", lambda name: {"name": name})
+    monkeypatch.setattr(remote, "ssh_exec",
+                        lambda spec, args, timeout=120: Proc())
+    assert remote.queue_rows("lab") == [{"name": "pn_k4_s1"}]
