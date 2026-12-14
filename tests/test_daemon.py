@@ -450,7 +450,8 @@ def test_eight_adopted_rows_close_when_their_containers_are_gone():
     assert log_actions().count("close") == 8
 
 
-def test_a_disappeared_container_closes_its_row_as_failed():
+def test_a_disappeared_container_closes_its_row_as_unknown():
+    """Gone, and nothing recorded how it ended: unknown, never "failed"."""
     docker = FakeDocker()
     docker.names = ["da_x"]
     docker.inspect = {"da_x": inspect_line(running=True)}
@@ -460,9 +461,10 @@ def test_a_disappeared_container_closes_its_row_as_failed():
     docker.inspect = {}
     inst.tick()
     row = queue.all_rows("dense")[0]
-    assert row["status"] == "failed"
-    assert "container disappeared" in row["reason"]
-    assert row["history"][-1]["source"] == "container disappeared"
+    assert row["status"] == "unknown"
+    assert "no exit code" in row["reason"]
+    assert row["exit_code"] is None
+    assert row["history"][-1]["source"] == "no exit code recorded"
 
 
 def test_an_adopted_row_closes_from_the_status_file_after_a_restart():
@@ -480,7 +482,7 @@ def test_an_adopted_row_closes_from_the_status_file_after_a_restart():
     assert inst._active(queue.all_rows("dense")) == 0
 
 
-def test_an_adopted_ghost_without_a_status_row_closes_as_disappeared():
+def test_an_adopted_ghost_without_a_status_row_closes_as_unknown():
     """No container, no status row: the row must not stay active either."""
     existing = row("dense-adopted-y", name="y", status="running")
     existing.update({"adopted": True, "container": "da_y"})
@@ -488,8 +490,8 @@ def test_an_adopted_ghost_without_a_status_row_closes_as_disappeared():
     inst = make(config(), texts={})
     inst.tick()
     row_after = queue.all_rows("dense")[0]
-    assert row_after["status"] == "failed"
-    assert "container disappeared" in row_after["reason"]
+    assert row_after["status"] == "unknown"
+    assert "no exit code" in row_after["reason"]
     assert inst._active(queue.all_rows("dense")) == 0
 
 
@@ -515,15 +517,15 @@ def test_a_removed_container_closes_done_from_the_status_table():
     assert after["duration_s"] == 138.0
 
 
-def test_a_removed_container_without_any_exit_source_stays_failed():
+def test_a_removed_container_without_any_exit_source_is_unknown_not_failed():
     existing = row("dense-shadow-zz", name="zz", status="running")
     existing.update({"adopted": True, "container": "da_zz"})
     queue.write_row(existing)
     inst = make(config(), texts={})
     inst.tick()
     after = queue.all_rows("dense")[0]
-    assert after["status"] == "failed"
-    assert after["exit_source"] == "container disappeared"
+    assert after["status"] == "unknown"
+    assert after["exit_source"] == "no exit code recorded"
     assert after["exit_code"] is None
 
 

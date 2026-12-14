@@ -21,9 +21,11 @@ from wakey.util import read_json, write_json
 QUEUE_DIR = "queue"
 PROJECTS_DIR = "projects"
 STATUSES = ("pending", "ready", "blocked", "launching", "running",
-            "done", "failed", "timed_out", "cancelled", "skipped")
+            "done", "failed", "timed_out", "cancelled", "skipped", "unknown")
 ACTIVE = ("pending", "ready", "blocked", "launching", "running")
-TERMINAL = ("done", "failed", "timed_out", "cancelled", "skipped")
+# "unknown" ends a row that finished with no exit code anywhere (container gone,
+# no status-table row, no event); it is terminal but never a failure.
+TERMINAL = ("done", "failed", "timed_out", "cancelled", "skipped", "unknown")
 LOG_MAX_BYTES = 20 * 1024 * 1024
 
 Shell = Callable[[str], "tuple[int, str, str]"]
@@ -391,12 +393,19 @@ def add_job(config: dict[str, Any], spec: dict[str, Any], preflight: dict[str, A
                 break
     failed = [dep for dep, item in dep_rows.items()
               if item.get("status") in ("failed", "timed_out", "cancelled", "skipped")]
+    unknown = [dep for dep, item in dep_rows.items()
+               if item.get("status") == "unknown"]
     waiting = [dep for dep, item in dep_rows.items()
                if item.get("status") not in TERMINAL]
     if not preflight.get("ok"):
         status, reason = "blocked", blocked_reason(preflight)
     elif failed:
         status, reason = "skipped", "a dependency did not finish: " + ", ".join(failed)
+    elif unknown:
+        # A dependency with no exit code is not a failure, but running this job
+        # on top of it would be a guess; the user decides.
+        status, reason = "blocked", "a dependency ended without an exit code: " + \
+            ", ".join(unknown)
     elif waiting:
         status, reason = "pending", "waiting for " + ", ".join(waiting)
     else:

@@ -44,7 +44,9 @@ SMOKE_JOB_PREFIX = "smoke_"
 SMOKE_LIMITS = dict(project.SMOKE_LIMITS)
 SMOKE_WORKDIR = project.SMOKE_WORKDIR
 GPU_ENV_KEYS = ("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES")
-TERMINAL = ("done", "failed", "timed_out", "cancelled", "skipped")
+# "unknown" is terminal for a row whose exit code no source could supply; it is
+# not a failure and must not be counted as one.
+TERMINAL = ("done", "failed", "timed_out", "cancelled", "skipped", "unknown")
 ACTIVE = ("launching", "running")
 SUMMARY_SECONDS = 3600.0
 
@@ -828,7 +830,10 @@ class Daemon:
                 duration = None
             if code2 is not None or text in TERMINAL:
                 return code2, text, "status_file", duration
-        return None, "removed", "container disappeared", None
+        # No exit code anywhere: the container is gone and nothing recorded how it
+        # ended.  That is "unknown", not "failed" — calling it failed invented a
+        # failure for a run that may well have succeeded (es750 smokes, 2026-12-14).
+        return None, "unknown", "no exit code recorded", None
 
     def _status_by_job(self) -> dict[str, dict[str, str]]:
         """The project's status table, keyed by job name (read-only, one read)."""
@@ -845,10 +850,17 @@ class Daemon:
     def _close_row(self, row: dict[str, Any], now: float, exit_code: int | None,
                    state_text: str, source: str, container: str,
                    emit: bool = False, duration: float | None = None) -> None:
-        ok = exit_code == 0 or state_text == "done"
-        status = "done" if ok else "failed"
+        if exit_code is None and state_text in ("unknown", "removed"):
+            status = "unknown"
+        else:
+            ok = exit_code == 0 or state_text == "done"
+            status = "done" if ok else "failed"
         row["status"] = status
-        row["reason"] = f"{status}: container {container or '?'} gone ({source})"
+        if status == "unknown":
+            row["reason"] = (f"unknown: container {container or '?'} gone, "
+                             f"no exit code ({source})")
+        else:
+            row["reason"] = f"{status}: container {container or '?'} gone ({source})"
         row["ended_at"] = now
         # The wake carried these from the start; the row kept neither, so a job
         # could not be inspected after the container was removed (2026-12-14).

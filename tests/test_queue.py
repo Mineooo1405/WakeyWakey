@@ -100,6 +100,24 @@ def test_a_job_behind_an_active_dep_is_pending_and_a_failed_dep_skips_it():
     assert first["job_id"] in third["reason"]
 
 
+def test_an_unknown_dep_blocks_instead_of_skipping_and_is_not_a_failure():
+    """A dep with no exit code is terminal but not failed (2026-12-14)."""
+    first = row("dense-20261211-1200-0011")
+    path = queue.row_path("dense", first["job_id"])
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    stored["status"] = "unknown"
+    stored["exit_code"] = None
+    stored["exit_source"] = "no exit code recorded"
+    path.write_text(json.dumps(stored), encoding="utf-8")
+    second = queue.add_job(config(), spec("dense-20261211-1200-0012", name="smoke4",
+                                          deps=[first["job_id"]]),
+                           preflight_ok(), wakey_dir_text="/data/michael/wakeywakey")
+    assert second["status"] == "blocked"
+    assert "without an exit code" in second["reason"]
+    assert first["job_id"] in second["reason"]
+    assert "unknown" in queue.TERMINAL
+
+
 def test_cancel_of_a_pending_job_sets_cancelled_and_the_flag():
     first = row("dense-20261211-1200-0001")
     second = queue.add_job(config(), spec("dense-20261211-1200-0002", name="smoke2",
