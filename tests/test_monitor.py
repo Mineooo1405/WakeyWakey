@@ -1130,3 +1130,29 @@ def test_two_watchers_report_only_the_dead_one(tmp_path, monkeypatch) -> None:
     assert len(dead) == 1, emitted
     assert dead[0]["evidence"]["watcher"] == "es750c"
     assert dead[0]["evidence"]["pid"] == 999999
+
+
+def test_a_restart_log_line_is_written_once_per_watcher(tmp_path, monkeypatch,
+                                                        capsys) -> None:
+    """main is pid-gone but its heartbeat is fresh: one line, not one per tick."""
+    main_pid = tmp_path / "watcher.pid"
+    main_pid.write_text("777", encoding="utf-8")
+    main_beat = tmp_path / "watcher_heartbeat"
+    _write_at(main_beat, BASE - 30)
+    es_pid = tmp_path / "es750c.pid"
+    es_pid.write_text("4242", encoding="utf-8")
+    es_beat = tmp_path / "es750c_heartbeat"
+    _write_at(es_beat, BASE - 30)
+    rules = {"watcher_dead": {"enabled": True, "max_age_min": 30},
+             "watchers": [
+                 {"name": "main", "watcher_pid_file": str(main_pid),
+                  "heartbeat_file": str(main_beat), "process_pattern": ""},
+                 {"name": "es750c", "watcher_pid_file": str(es_pid),
+                  "heartbeat_file": str(es_beat), "process_pattern": ""},
+             ]}
+    mon = make_monitor(FakeDocker(), Clock(), [], rules=rules)
+    monkeypatch.setattr(monitor, "pid_alive", lambda pid, *_a: pid == 4242)
+    mon.tick()
+    mon.tick()
+    err = capsys.readouterr().err
+    assert err.count("watcher main restarted") == 1, err

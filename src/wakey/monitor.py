@@ -333,7 +333,7 @@ class MonitorState:
         self.stall_armed: dict[str, bool] = {}
         self.silent_armed: dict[str, bool] = {}
         self.watcher_armed = True
-        self.watcher_restarted = False
+        self.watcher_restarted: dict[str, bool] = {}
         self.disk_armed = True
         self.results_armed = True
         self.eta_armed: dict[str, bool] = {}
@@ -366,10 +366,11 @@ class MonitorState:
             value = raw[name]
             if name in ("empty_since",):
                 self.empty_since = float(value) if value is not None else None
-            elif name in ("armed_empty", "watcher_armed", "watcher_restarted", "disk_armed",
+            elif name in ("armed_empty", "watcher_armed", "disk_armed",
                           "results_armed", "drained_seen"):
                 setattr(self, name, bool(value))
-            elif name in ("stall_armed", "silent_armed", "oom_armed", "restart_armed"):
+            elif name in ("stall_armed", "silent_armed", "oom_armed", "restart_armed",
+                          "watcher_restarted"):
                 setattr(self, name, {str(k): bool(v) for k, v in (value or {}).items()})
             elif name in ("watcher_alive", "drained_by"):
                 setattr(self, name, {str(k): bool(v) for k, v in (value or {}).items()})
@@ -1108,7 +1109,7 @@ class Monitor:
         if not pid_gone:
             self.state.watcher_alive[name] = True
             self.state.watcher_armed = True
-            self.state.watcher_restarted = False
+            self.state.watcher_restarted[name] = False
             self.state.drained_by[name] = False
             self.episodes.drop("watcher_dead", name)
             return None
@@ -1130,13 +1131,13 @@ class Monitor:
             self.state.watcher_alive[name] = True
             self.state.watcher_armed = True
             self.state.drained_by[name] = False
-            if not self.state.watcher_restarted:
-                self.state.watcher_restarted = True
+            if not self.state.watcher_restarted.get(name):
+                self.state.watcher_restarted[name] = True
                 print(f"monitor: watcher {name} restarted (pid {pid} gone from {pid_file}, "
                       f"heartbeat {round(heartbeat_age_min, 1)} min fresh)", file=sys.stderr,
                       flush=True)
             return None
-        self.state.watcher_restarted = False
+        self.state.watcher_restarted[name] = False
         self.state.drained_by[name] = False
         death_key = f"{pid or 0}|{int(heartbeat_mtime) if heartbeat_mtime is not None else 0}"
         dead_episode = self.episodes.get("watcher_dead", name)
