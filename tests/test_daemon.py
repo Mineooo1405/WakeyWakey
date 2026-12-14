@@ -59,6 +59,10 @@ class FakeDocker:
     def __init__(self) -> None:
         self.names: list[str] = []
         self.inspect: dict[str, str] = {}
+        # ``docker events … die`` answers: "<epoch>|<container>|<exit code>" lines
+        self.die_events: list[str] = []
+        # container stdout, keyed by container name (``docker logs``)
+        self.logs: dict[str, str] = {}
 
     def run(self, argv: list[str]) -> subprocess.CompletedProcess:
         if argv[:2] == ["docker", "ps"]:
@@ -68,7 +72,9 @@ class FakeDocker:
                 return subprocess.CompletedProcess(argv, 1, "", "Error: No such object")
             return ok(self.inspect[argv[-1]])
         if argv[:2] == ["docker", "logs"]:
-            return ok("")
+            return ok(self.logs.get(argv[-1], ""))
+        if argv[:2] == ["docker", "events"]:
+            return ok("\n".join(self.die_events))
         if argv[:1] == ["nvidia-smi"]:
             return ok("")
         raise AssertionError(f"unexpected: {argv}")
@@ -1369,3 +1375,112 @@ def test_a_family_with_checkpoint_off_never_wakes_at_a_fraction(tmp_path):
     inst.tick()
     assert emitted == []
     assert [line for line in log_rows() if line["action"] == "would_checkpoint"] == []
+
+
+# -- v8: container stdout, docker events, two watchers, shared episodes ------
+
+ES750C_HEADER = ("G296_START tag=es750c_s0 arm=both steps=1500 stop_at=750 "
+                 "save_at=375,750 seed=0")
+ES750C_STEP = ("step {step} loss {loss} gold_in_band 112 masked 14 "
+               "step_s 17.26 peak 19.9 GB t=520s")
+
+
+def es750c_config(**patch):
+    families = {"default": {"timeout_min": 60, "output_gb": 5},
+                "es750c": {"timeout_min": 1440, "output_gb": 40, "gpus": [0, 1],
+                           "progress_regex": STEP_RE, "total_steps": 750,
+                           "checkpoint_at": 0.10, "expect_min": 720}}
+    migration = {"plan_file": "/runlogs/watcher.plan",
+                 "status_file": "/runlogs/queue_status.tsv"}
+    return config(families=families, migration=migration,
+                  family_match=[{"pattern": "^es750c_", "family": "es750c"}], **patch)
+
+
+def test_progress_falls_back_to_container_stdout_for_an_adopted_job():
+    """es750c was started outside the watcher: progress only in docker logs."""
+    cfg = es750c_config()
+    docker = FakeDocker()
+    docker.names = ["da_es750c_s0"]
+    docker.inspect = {"da_es750c_s0": inspect_line(running=True)}
+    docker.logs["da_es750c_s0"] = "\n".join([
+        "2026-12-14T07:00:00.000000000Z " + ES750C_HEADER,
+        "2026-12-14T07:05:00.000000000Z " + ES750C_STEP.format(step=20, loss="3.60"),
+        "2026-12-14T08:10:00.000000000Z " + ES750C_STEP.format(step=240, loss="2.90"),
+    ])
+    inst = make(cfg, docker=docker)
+    inst.tick()
+    logged = [line for line in log_rows() if line["action"] == "would_checkpoint"]
+    assert len(logged) == 1, logged
+    assert logged[0]["job"] == "dense-adopted-es750c_s0"
+    assert logged[0]["percent"] == pytest.approx(32.0, rel=1e-3)
+    assert logged[0]["percent_source"] == "steps"
+    row_after = queue.all_rows("dense")[0]
+    assert row_after["family"] == "es750c"
+
+
+def test_exit_code_comes_from_docker_events_for_a_removed_container():
+    """--rm removes the container before inspect: the die event still has the code."""
+    docker = FakeDocker()
+    docker.names = ["da_es750c_s0"]
+    docker.inspect = {"da_es750c_s0": inspect_line(running=True)}
+    inst = make(es750c_config(), docker=docker)
+    inst.tick()
+    docker.names = []
+    docker.inspect = {}
+    docker.die_events = ["1797229000|da_es750c_s0|0"]
+    inst.tick()
+    row_after = queue.all_rows("dense")[0]
+    assert row_after["status"] == "done"
+    assert row_after["exit_code"] == 0
+    assert "docker events" in row_after["reason"]
+
+
+def test_two_watchers_status_tables_are_merged():
+    """The es750c watcher keeps its own TSV: a row closed there still closes."""
+    cfg = config(migration={
+        "plan_file": "/runlogs/watcher.plan",
+        "status_file": "/runlogs/queue_status.tsv",
+        "job_log_glob": "/runlogs/jobs/{job}.log",
+        "watchers": [
+            {"name": "main", "status_file": "/runlogs/queue_status.tsv",
+             "job_log_glob": "/runlogs/jobs/{job}.log"},
+            {"name": "es750c", "status_file": "/runlogs_es750c/queue_status.tsv",
+             "job_log_glob": "/runlogs_es750c/jobs/{job}.log"},
+        ],
+    })
+    existing = row("dense-es750c_grid", name="es750c_grid", status="running")
+    existing.update({"adopted": True, "container": "da_es750c_grid"})
+    queue.write_row(existing)
+    texts = {"/runlogs_es750c/queue_status.tsv": (
+        "job\tstate\texit_code\ttime_utc\n"
+        "es750c_grid\tdone\t0\t2026-12-14T08:00:00Z\n")}
+    inst = make(cfg, texts=texts)
+    inst.tick()
+    row_after = queue.all_rows("dense")[0]
+    assert row_after["status"] == "done"
+    assert "status_file" in row_after["reason"]
+
+
+def test_a_restart_does_not_repeat_a_checkpoint(tmp_path):
+    """checkpointed lives in the project episodes file, not the daemon state."""
+    cfg = checkpoint_config(tmp_path)
+    running_row()
+    (tmp_path / "e_both_s0.log").write_text(
+        "\n".join(step_line(step) for step in (10, 400)) + "\n", encoding="utf-8")
+
+    def build(job_id):
+        return daemon.Daemon("dense", cfg, {"rules": {}, "poll": 60}, job_id=job_id,
+                             mode="shadow", runner=FakeDocker(), shell=free_cards(),
+                             read_text=lambda path: None,
+                             emit=lambda event: None, clock=daemon._wall_clock,
+                             sleep=lambda seconds: None,
+                             log_tail=lambda path: (tmp_path / path.rsplit("/", 1)[-1])
+                             .read_text(encoding="utf-8")
+                             if (tmp_path / path.rsplit("/", 1)[-1]).is_file() else "")
+
+    build("d-first").tick()
+    first = [line for line in log_rows() if line["action"] == "would_checkpoint"]
+    assert len(first) == 1
+    build("d-second").tick()
+    second = [line for line in log_rows() if line["action"] == "would_checkpoint"]
+    assert len(second) == 1, "a restarted daemon repeated the same checkpoint"

@@ -460,6 +460,7 @@ def normalize(config: Any) -> dict[str, Any]:
         "cron_contains": _as_str(migration.get("cron_contains") or
                                  DEFAULT_MIGRATION["cron_contains"], "cron_contains"),
     }
+    out["migration"]["watchers"] = _parse_watchers(migration, out["migration"])
 
     monitor_raw = config.get("monitor") or {}
     if not isinstance(monitor_raw, dict):
@@ -493,6 +494,63 @@ def monitor_regex(config: dict[str, Any]) -> str:
         body = pattern.strip("^$")
         parts.append(re.sub(r"\(\?P<job>", "(?:", body))
     return "^(?:" + "|".join(parts) + ")$"
+
+
+WATCHER_KEYS = ("plan_file", "status_file", "watcher_pid_file", "heartbeat_file",
+                "drained_file", "queue_log_file", "job_log_glob")
+
+
+def _parse_watchers(migration: dict[str, Any], flat: dict[str, Any]) -> list[dict[str, Any]]:
+    """``migration.watchers`` with the flat keys as the first watcher (v8).
+
+    The flat ``migration.*`` keys stay the single-watcher form; a list adds the
+    other queue watchers of the same project (each with its own runlog dir).
+    """
+    raw = migration.get("watchers")
+    if raw is None:
+        return [{"name": "main", **{key: flat.get(key, "") for key in WATCHER_KEYS},
+                 "watcher_pattern": flat.get("watcher_pattern", "")}]
+    if not isinstance(raw, list) or not raw:
+        raise ProjectError("migration.watchers must be a non-empty list")
+    watchers: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ProjectError(f"migration.watchers[{index}] must be an object")
+        name = _as_str(item.get("name") or f"watcher{index}",
+                       f"migration.watchers[{index}].name")
+        if not re.match(r"^[A-Za-z0-9_.-]+$", name):
+            raise ProjectError(f"migration.watchers[{index}].name may only use "
+                               "letters, digits, '_', '.', '-'")
+        if name in seen:
+            raise ProjectError(f"migration.watchers names must be unique: {name!r}")
+        seen.add(name)
+        entry: dict[str, Any] = {"name": name}
+        for key in WATCHER_KEYS:
+            if key in item:
+                entry[key] = _as_posix_or_empty(item[key] or "",
+                                                f"migration.watchers[{index}].{key}")
+            else:
+                entry[key] = flat.get(key, "")
+        if "watcher_pattern" in item:
+            entry["watcher_pattern"] = _as_str(item["watcher_pattern"] or "",
+                                               f"migration.watchers[{index}].watcher_pattern")
+        else:
+            entry["watcher_pattern"] = flat.get("watcher_pattern", "")
+            if not any(entry[key] for key in
+                       ("watcher_pid_file", "heartbeat_file", "status_file",
+                        "job_log_glob", "queue_log_file", "drained_file", "plan_file")):
+                # watcher_dead needs a pid or heartbeat file; a watcher that only
+                # contributes a status table or log glob is also valid (v8).
+                raise ProjectError(f"migration.watchers[{index}] names no path at all; "
+                                   "give it watcher_pid_file or heartbeat_file")
+        watchers.append(entry)
+    return watchers
+
+
+def watcher_list(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every queue watcher of the project, in config order."""
+    return list((config.get("migration") or {}).get("watchers") or [])
 
 
 def monitor_rules(config: dict[str, Any], *, poll: float | None = None) -> dict[str, Any]:
@@ -538,6 +596,9 @@ def monitor_rules(config: dict[str, Any], *, poll: float | None = None) -> dict[
         "status_file": status_file,
         "job_log_glob": job_log_glob,
         "families": dict(config.get("families") or {}),
+        # one watcher_dead episode per queue watcher (v8); the flat keys above
+        # stay as the default for rules that read them directly.
+        "watchers": watcher_list(config),
         "rules": overrides,
     }
     return rules_mod.normalize_rules(cfg)

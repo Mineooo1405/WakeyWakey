@@ -91,7 +91,7 @@ class DaemonState:
     """Small, persisted tick memory: card polls, reserved sets, warned keys."""
 
     FIELDS = ("polls", "cards", "free_cards", "ticks", "skipped", "decisions",
-              "checkpointed", "last_summary_at")
+              "checkpointed", "last_summary_at", "progress", "events_since", "die")
 
     def __init__(self) -> None:
         self.polls: dict[str, int] = {}
@@ -102,6 +102,12 @@ class DaemonState:
         self.decisions: dict[str, str] = {}
         self.checkpointed: dict[str, str] = {}
         self.last_summary_at = 0.0
+        # v8: incremental ``docker logs`` cursors per container and the last
+        # ``docker events`` watermark (epoch seconds).
+        self.progress: dict[str, dict[str, Any]] = {}
+        self.events_since = 0.0
+        # container -> {"exit": code, "at": epoch} from ``docker events … die``
+        self.die: dict[str, dict[str, Any]] = {}
 
     def load(self, data: dict[str, Any]) -> None:
         if not isinstance(data, dict):
@@ -116,6 +122,14 @@ class DaemonState:
         self.decisions = {str(k): str(v) for k, v in (data.get("decisions") or {}).items()}
         self.checkpointed = {str(k): str(v)
                              for k, v in (data.get("checkpointed") or {}).items()}
+        self.progress = {str(k): dict(v) for k, v in (data.get("progress") or {}).items()
+                         if isinstance(v, dict)}
+        try:
+            self.events_since = float(data.get("events_since") or 0.0)
+        except (TypeError, ValueError):
+            self.events_since = 0.0
+        self.die = {str(k): dict(v) for k, v in (data.get("die") or {}).items()
+                    if isinstance(v, dict)}
         try:
             self.last_summary_at = float(data.get("last_summary_at") or 0.0)
         except (TypeError, ValueError):
@@ -126,6 +140,8 @@ class DaemonState:
                 "free_cards": self.free_cards,
                 "skipped": self.skipped, "decisions": self.decisions,
                 "checkpointed": self.checkpointed,
+                "progress": self.progress, "events_since": self.events_since,
+                "die": self.die,
                 "last_summary_at": self.last_summary_at}
 
 
@@ -240,6 +256,9 @@ class Daemon:
         previous = list(self.monitor.state.running)
         emitted = self.monitor.tick()
         current = list(self.monitor.state.containers)
+        # 1a. exit codes of containers that died since the last tick: a --rm
+        #     container is gone before inspect, but its die event still carries one
+        self._read_die_events(now)
         # 1b. a row we adopted must not stay active after its container is gone
         self._close_finished(now, previous, current, emitted)
         # 2. first tick only: report jobs that ended while nobody was watching
@@ -506,16 +525,19 @@ class Daemon:
         """
         migration = self.config.get("migration") or {}
         glob = str(migration.get("job_log_glob") or "")
-        if not glob:
-            return []
+        # No watcher log is fine: ``_progress_text`` falls back to container stdout
+        # (a job started outside the watcher, es750c 2026-12-14).
         target = str((self.config.get("monitor") or {}).get("target") or "")
         fired: list[dict[str, Any]] = []
         for row in queue.all_rows(self.project):
             job = str(row.get("job_id") or "")
             name = str(row.get("name") or "")
-            if str(row.get("status")) not in ACTIVE or row.get("shadow") or not job:
+            # A shadow row (adopted, not launched by us) is exactly the one whose
+            # progress we cannot see any other way, so it is not skipped here; it
+            # only logs ``would_checkpoint`` instead of waking.
+            if str(row.get("status")) not in ACTIVE or not job:
                 continue
-            if job in self.state.checkpointed or name.startswith("smoke_"):
+            if job in self._checkpointed() or name.startswith("smoke_"):
                 continue
             try:
                 family = project.family_for(self.config, row.get("family"))
@@ -544,7 +566,7 @@ class Daemon:
             except checkpoint.CheckpointError as exc:
                 self._log_skip(job, str(exc))
                 continue
-            text = self.log_tail(glob.format(job=name))
+            text = self._progress_text(name, glob, str(row.get("container") or ""))
             lines = text.splitlines()
             points = checkpoint.parse_points(lines, pattern)
             started = row.get("started_at")
@@ -561,7 +583,7 @@ class Daemon:
                 percent=percent)
             if not kind:
                 continue
-            self.state.checkpointed[job] = kind
+            self._mark_checkpointed(job, kind)
             event = {
                 "rule": "checkpoint",
                 "label": "nan_loss" if kind == "nan" else "checkpoint",
@@ -573,7 +595,7 @@ class Daemon:
                 "evidence": {**summary, "job": name, "expect": checkpoint_one_line(
                     row.get("expect"))},
             }
-            if self.shadow:
+            if self.shadow or row.get("shadow"):
                 queue.append_log(self.project, "would_checkpoint", job=job,
                                  reason=kind, percent=summary.get("percent"),
                                  percent_source=summary.get("percent_source"),
@@ -588,6 +610,76 @@ class Daemon:
                              percent=summary.get("percent"), daemon=self.job_id)
             fired.append(event)
         return fired
+
+    def _progress_text(self, name: str, fallback: str = "", container: str = "") -> str:
+        """Lines to parse for progress: a watcher's job log, else container stdout.
+
+        The queue watcher writes ``runlogs/jobs/<job>.log``; a container started
+        outside it (es750c, 2026-12-14) has nothing there, so read its stdout with
+        ``docker logs --timestamps`` and keep a cursor in the daemon state.
+        """
+        patterns = [str(watcher.get("job_log_glob") or "")
+                    for watcher in project.watcher_list(self.config)]
+        if fallback:
+            patterns.append(fallback)
+        for pattern in patterns:
+            if not pattern:
+                continue
+            text = self.log_tail(pattern.format(job=name))
+            if text:
+                return text
+        # The job log is named after the job; the container stdout after the
+        # container (``da_<job>`` for an adopted row).
+        return self._container_stdout(container or name)
+
+    def _container_stdout(self, name: str) -> str:
+        """Incremental container stdout (progress + the p179 header once)."""
+        entry = self.state.progress.setdefault(name, {"since": 0.0, "lines": []})
+        since = entry.get("since") or 0.0
+        argv = ["docker", "logs", "--timestamps"]
+        argv += ["--since", monitor.iso_utc(float(since))] if since else ["--tail", "2000"]
+        argv.append(name)
+        proc = self.runner.run(argv)
+        text = (proc.stdout or "") if proc.returncode == 0 else ""
+        if isinstance(text, bytes):
+            text = text.decode(errors="replace")
+        lines = [line.rstrip() for line in text.splitlines() if line.strip()]
+        if not lines:
+            return "\n".join(entry.get("lines") or [])
+        newest = since
+        fresh: list[str] = []
+        for line in lines:
+            stamp, _, body = line.partition(" ")
+            moment = monitor.parse_log_ts(stamp)
+            if moment is None:
+                body = line
+            if moment is not None and moment <= since:
+                continue
+            if moment is not None and moment > newest:
+                newest = moment
+            fresh.append(body)
+        window = list(entry.get("lines") or []) + fresh
+        entry["lines"] = window[-400:]
+        entry["since"] = newest
+        return "\n".join(entry["lines"])
+
+    # -- checkpoint memory (survives a daemon restart) ----------------------
+
+    def _checkpointed(self) -> dict[str, str]:
+        record = self.monitor.episodes.data.get("checkpointed_jobs")
+        jobs = record.get("jobs") if isinstance(record, dict) else None
+        if not isinstance(jobs, dict):
+            return {}
+        return {str(k): str(v) for k, v in jobs.items()}
+
+    def _mark_checkpointed(self, job: str, kind: str) -> None:
+        jobs = self._checkpointed()
+        jobs[job] = kind
+        # The project episodes file outlives the daemon id, so a restart at the
+        # same step does not announce the same checkpoint twice (v8).
+        self.monitor.episodes.set("checkpointed_jobs", {"jobs": jobs})
+        self.monitor.episodes.save()
+        self.state.checkpointed[job] = kind
 
     def _log_skip(self, job: str, reason: str) -> None:
         try:
@@ -812,6 +904,15 @@ class Daemon:
             return exit_code, state_text or "exited", "container_exited", None
         if state_text and state_text != "removed":
             return None, state_text, "container_exited", None
+        died = self.state.die.get(name) or {}
+        try:
+            code3 = int(died.get("exit")) if died.get("exit") is not None else None
+        except (TypeError, ValueError):
+            code3 = None
+        if code3 is not None:
+            # ``docker events … die`` saw the exit code even though ``--rm`` already
+            # removed the container (v8).
+            return code3, "exited", "docker events", None
         entry = table.get(job) or {}
         if not entry:
             stripped = project.job_from_container(self.config, name)
@@ -835,16 +936,62 @@ class Daemon:
         # failure for a run that may well have succeeded (es750 smokes, 2026-12-14).
         return None, "unknown", "no exit code recorded", None
 
+    def _read_die_events(self, now: float) -> None:
+        """Record exit codes from ``docker events … die`` for our containers only.
+
+        Read-only and local: the daemon filters to the project's container prefix,
+        so another user's containers are never inspected.  ``--until`` makes the
+        query return immediately instead of streaming.
+        """
+        prefix = project.name_prefix(self.config)
+        if not prefix:
+            return
+        since = self.state.events_since or (now - 3600.0)
+        argv = ["docker", "events",
+                "--since", str(int(since)), "--until", str(int(now) + 1),
+                "--filter", "type=container", "--filter", "event=die",
+                "--format",
+                "{{.Time}}|{{.Actor.Attributes.name}}|{{.Actor.Attributes.exitCode}}"]
+        proc = self.runner.run(argv)
+        self.state.events_since = now
+        text = (proc.stdout or "") if proc.returncode == 0 else ""
+        if isinstance(text, bytes):
+            text = text.decode(errors="replace")
+        for line in text.splitlines():
+            parts = [item.strip() for item in line.split("|")]
+            if len(parts) < 3 or not parts[1].startswith(prefix):
+                continue
+            try:
+                code = int(parts[2])
+            except (TypeError, ValueError):
+                continue
+            self.state.die[parts[1]] = {"exit": code, "at": now}
+        if len(self.state.die) > 200:
+            keep = sorted(self.state.die.items(),
+                          key=lambda item: float(item[1].get("at") or 0.0))[-200:]
+            self.state.die = dict(keep)
+
     def _status_by_job(self) -> dict[str, dict[str, str]]:
-        """The project's status table, keyed by job name (read-only, one read)."""
-        status_file = str((self.config.get("migration") or {}).get("status_file") or "")
-        if not status_file:
-            return {}
+        """The project's status tables merged, keyed by job name (one read each).
+
+        A project may run several queue watchers (v8), each with its own runlog
+        dir: every ``status_file`` is read in config order and a later watcher's
+        row wins for the same job name.
+        """
+        migration = self.config.get("migration") or {}
+        files = [str(w.get("status_file") or "")
+                 for w in project.watcher_list(self.config)]
+        flat = str(migration.get("status_file") or "")
+        if flat and flat not in files:
+            files.append(flat)
         by_job: dict[str, dict[str, str]] = {}
-        for row in monitor.parse_status_rows(self.read_text(status_file) or ""):
-            job = _column(row, "job", "name", "container", "run")
-            if job:
-                by_job[job] = row
+        for status_file in files:
+            if not status_file:
+                continue
+            for row in monitor.parse_status_rows(self.read_text(status_file) or ""):
+                job = _column(row, "job", "name", "container", "run")
+                if job:
+                    by_job[job] = row
         return by_job
 
     def _close_row(self, row: dict[str, Any], now: float, exit_code: int | None,

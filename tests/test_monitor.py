@@ -863,7 +863,7 @@ def test_watcher_pid_gone_with_a_fresh_heartbeat_is_a_restart(
     assert mon.tick() == []
     assert emitted == [], "pid gone but the heartbeat is 5 min fresh: no wake"
     err = capsys.readouterr().err
-    assert "watcher restarted" in err and "fresh" in err
+    assert "watcher main restarted" in err and "fresh" in err
     clock.now = BASE + 60.0
     assert mon.tick() == []
     assert capsys.readouterr().err == "", "the restart is logged once per episode"
@@ -1097,3 +1097,36 @@ def test_restart_does_not_repeat_a_dead_watcher(tmp_path, monkeypatch) -> None:
     clock.now = BASE + 120.0
     second.tick()
     assert len(emitted) == 2
+
+
+# -- v8: one watcher_dead episode per watcher -------------------------------
+
+def test_two_watchers_report_only_the_dead_one(tmp_path, monkeypatch) -> None:
+    """main beats, es750c is gone with no drain evidence: one wake, named."""
+    alive_pid = tmp_path / "watcher.pid"
+    alive_pid.write_text("4242", encoding="utf-8")
+    alive_beat = tmp_path / "watcher_heartbeat"
+    _write_at(alive_beat, BASE - 30)
+    dead_pid = tmp_path / "es750c.pid"
+    dead_pid.write_text("999999", encoding="utf-8")
+    dead_beat = tmp_path / "es750c_heartbeat"
+    _write_at(dead_beat, BASE - 3600)
+    queue_log = tmp_path / "es750c.log"
+    queue_log.write_text("2026-12-14T06:00:00Z starting job es750c_s0\n",
+                         encoding="utf-8")
+    rules = {"watcher_dead": {"enabled": True, "max_age_min": 30},
+             "watchers": [
+                 {"name": "main", "watcher_pid_file": str(alive_pid),
+                  "heartbeat_file": str(alive_beat), "process_pattern": ""},
+                 {"name": "es750c", "watcher_pid_file": str(dead_pid),
+                  "heartbeat_file": str(dead_beat),
+                  "queue_log_file": str(queue_log), "process_pattern": ""},
+             ]}
+    emitted: list = []
+    mon = make_monitor(FakeDocker(), Clock(), emitted, rules=rules)
+    monkeypatch.setattr(monitor, "pid_alive", lambda pid, *_a: pid == 4242)
+    mon.tick()
+    dead = [event for event in emitted if event["rule"] == "watcher_dead"]
+    assert len(dead) == 1, emitted
+    assert dead[0]["evidence"]["watcher"] == "es750c"
+    assert dead[0]["evidence"]["pid"] == 999999

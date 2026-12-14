@@ -67,6 +67,10 @@ RULE_DEFAULTS: dict[str, dict[str, Any]] = {
 
 RULE_ORDER = tuple(RULE_DEFAULTS)
 
+# Paths a per-watcher entry may override (v8).  ``name`` identifies the watcher.
+WATCHER_KEYS = ("plan_file", "status_file", "watcher_pid_file", "heartbeat_file",
+                "drained_file", "queue_log_file", "job_log_glob", "watcher_pattern")
+
 
 class RulesError(ValueError):
     pass
@@ -162,6 +166,37 @@ def normalize_rules(config: dict[str, Any]) -> dict[str, Any]:
     out["status_file"] = _source_text("status_file")
     out["job_log_glob"] = _source_text("job_log_glob")
     out["container_to_job"] = _source_text("container_to_job")
+    # One queue watcher per project used to be enough; a project may run several
+    # (dense: main + es750c, v8).  Each entry overrides the flat key of the same
+    # name for that watcher only.
+    raw_watchers = config.get("watchers")
+    if raw_watchers is None and isinstance(config.get("rules"), dict):
+        # a caller may hand over the whole monitor config instead of its rules map
+        raw_watchers = config["rules"].get("watchers")
+    watchers: list[dict[str, str]] = []
+    if raw_watchers is not None:
+        if not isinstance(raw_watchers, list):
+            raise RulesError("watchers must be a list of objects")
+        seen: set[str] = set()
+        for index, item in enumerate(raw_watchers):
+            if not isinstance(item, dict):
+                raise RulesError(f"watchers[{index}] must be an object")
+            name = str(item.get("name") or f"watcher{index}").strip()
+            if not name:
+                raise RulesError(f"watchers[{index}].name is empty")
+            if name in seen:
+                raise RulesError(f"watchers names must be unique: {name!r}")
+            seen.add(name)
+            entry = {"name": name}
+            for key in WATCHER_KEYS:
+                value = item.get(key)
+                if value is None:
+                    continue
+                if not isinstance(value, str):
+                    raise RulesError(f"watchers[{index}].{key} must be a string")
+                entry[key] = value.strip()
+            watchers.append(entry)
+    out["watchers"] = watchers
     if legacy:
         out["name_regex"] = str(config.get("name_regex") or "")
     return out

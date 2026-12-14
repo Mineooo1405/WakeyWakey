@@ -506,11 +506,18 @@ that the log says something real.
 the percent would come only from the clock and the wake would duplicate
 `container_exited`.
 
-- Progress comes from the family's `progress_regex` over the job log
-  (`runlogs/jobs/<job>.log`), with named groups `step` (required), `loss`,
-  `step_s`, `peak`, `elapsed`, `total`. `total_steps` in the family config, or a
-  `total` group in the log, gives the percentage; without either the elapsed time
-  against `expect_min` is used and the digest says `[from expect_min]`.
+- Progress comes from the family's `progress_regex`, with named groups `step`
+  (required), `loss`, `step_s`, `peak`, `elapsed`, `total`. The source is the first
+  that answers, in this order: each queue watcher's `job_log_glob`
+  (`runlogs/jobs/<job>.log`), then the container's own stdout read with
+  `docker logs --since <last read>` (v8). The second path exists because a job can
+  be started outside the watcher with its output only in the container log
+  (`es750c`, 2026-12-14). `total_steps` in the family config, a `stop_at` printed in
+  the log header, or a `total` group in a step line sets the denominator; order is
+  step line, header `stop_at`, configured `total_steps`, header `steps` (the header
+  prints the *schedule* length, which can exceed the steps the job runs). Without any
+  of them the elapsed time against `expect_min` is used and the digest says
+  `[from expect_min]`.
 - `expect_min` comes from the submit (`--expect-min`) or, for a job the watcher
   launched, from the family's `expect_min`. A job with no expectation at all gets no
   checkpoint, because "a quarter of the way in" has no denominator.
@@ -524,8 +531,27 @@ the percent would come only from the clock and the wake would duplicate
 - A nan/inf loss fires immediately as `nan_loss`, whatever the percent.
 - Only jobs with `expect_min > 30`, never `smoke_*`; the shadow daemon only writes
   `would_checkpoint` (job, reason, percent, percent source, ETA) to `queue.log`.
-- Fire state is one entry per job in the daemon state file, so a restart does not
-  repeat a checkpoint.
+- Fire state is one entry per job in the project episodes file
+  (`state/daemons/<project>.episodes.json`, rule `checkpointed_jobs`), so a restart
+  -- with a new daemon id, another job dir -- does not repeat a checkpoint (v8).
+
+### 7b. Several queue watchers, and exits docker already forgot
+
+A project may run more than one queue watcher (DenseAnalysis: `main` plus `es750c`
+since 2026-12-14). `migration.watchers` is a list; the older flat keys
+(`status_file`, `job_log_glob`, `watcher_pid_file`, ...) describe `watchers[0]`, so
+a config without the list behaves exactly as before.
+
+- `watcher_dead` runs once per watcher, with its own episode keyed by watcher name,
+  its own pid/heartbeat files, its own drained marker and its own queue log. One
+  watcher dying does not silence the other.
+- Status tables (`status_file`) and job log globs are tried for every watcher in
+  config order; the first row found for a job name wins.
+- Exit code for a container that `--rm` already removed comes from
+  `docker events --since <last tick> --until <now> --filter event=die`, filtered to
+  this project's container prefix. `_close_finished` order is: the
+  `container_exited` event, then the die event, then the status table, then
+  `unknown`. The row stores which source it used.
 
 - Coalescing stays: events within `coalesceSeconds` become one message, one block
   per event, digest first.

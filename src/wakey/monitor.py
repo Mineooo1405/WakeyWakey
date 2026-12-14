@@ -324,6 +324,7 @@ class MonitorState:
         "disk_armed", "results_armed", "eta_armed", "eta_started", "early_armed",
         "oom_armed", "restart_armed", "log_ts", "log_size", "unknown_gpus",
         "containers", "running", "drained_seen", "rule_wakes",
+        "watcher_alive", "drained_by",
     )
 
     def __init__(self) -> None:
@@ -346,6 +347,10 @@ class MonitorState:
         self.containers: list[str] = []
         self.running: list[str] = []
         self.drained_seen = False
+        # per queue watcher (migration.watchers, v8): armed once it was seen alive,
+        # and whether its drained marker was already turned into a queue_empty hint
+        self.watcher_alive: dict[str, bool] = {}
+        self.drained_by: dict[str, bool] = {}
         self.rule_wakes: dict[str, list[float]] = {}
 
     def as_dict(self, now: float) -> dict[str, Any]:
@@ -365,6 +370,8 @@ class MonitorState:
                           "results_armed", "drained_seen"):
                 setattr(self, name, bool(value))
             elif name in ("stall_armed", "silent_armed", "oom_armed", "restart_armed"):
+                setattr(self, name, {str(k): bool(v) for k, v in (value or {}).items()})
+            elif name in ("watcher_alive", "drained_by"):
                 setattr(self, name, {str(k): bool(v) for k, v in (value or {}).items()})
             elif name in ("eta_started",):
                 self.eta_started = {str(k): str(v) for k, v in (value or {}).items()}
@@ -408,7 +415,7 @@ class Episodes:
     Until then a new engine loads the record, sees ``fired`` and stays quiet.
     """
 
-    RULES = ("queue_empty", "watcher_dead", "stall", "early_error")
+    RULES = ("queue_empty", "watcher_dead", "stall", "early_error", "checkpointed_jobs")
 
     def __init__(self, path: Path | None):
         self.path = path
@@ -1016,9 +1023,49 @@ class Monitor:
         cfg = self._rule("watcher_dead")
         if cfg is None:
             return []
+        emitted: list[dict[str, Any]] = []
+        for watcher in self._watcher_configs(cfg):
+            event = self._check_one_watcher(now, watcher)
+            if event:
+                emitted.append(event)
+        return emitted
+
+    def _watcher_configs(self, base: dict[str, Any]) -> list[dict[str, Any]]:
+        """One rule config per queue watcher; the flat keys are watcher ``main``."""
+        raw = self.config.get("watchers")
+        if isinstance(raw, list) and raw:
+            merged: list[dict[str, Any]] = []
+            for index, item in enumerate(raw):
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or f"watcher{index}")
+                entry = {**base}
+                # The project config names the paths per watcher (watcher_pid_file,
+                # watcher_pattern); the rule itself uses the shorter names.
+                for key, target in (("watcher_pid_file", "pid_file"),
+                                    ("heartbeat_file", "heartbeat_file"),
+                                    ("drained_file", "drained_file"),
+                                    ("queue_log_file", "queue_log_file"),
+                                    ("watcher_pattern", "process_pattern"),
+                                    ("plan_file", "plan_file"),
+                                    ("status_file", "status_file"),
+                                    ("job_log_glob", "job_log_glob")):
+                    value = item.get(key)
+                    if value:
+                        entry[target] = value
+                entry["name"] = name
+                merged.append(entry)
+            if merged:
+                return merged
+        return [{"name": "main", **base}]
+
+    def _check_one_watcher(self, now: float,
+                           cfg: dict[str, Any]) -> dict[str, Any] | None:
+        """``watcher_dead`` for one watcher (D-232 semantics, per watcher since v8)."""
+        name = str(cfg.get("name") or "main")
         pid_file = str(cfg.get("pid_file") or "")
         if not pid_file:
-            return []
+            return None
         # Fresh read every tick: a kill-first restart replaces the pid file, so the
         # pid seen on an earlier tick proves nothing about the watcher now.
         pid: int | None = None
@@ -1050,48 +1097,51 @@ class Monitor:
                          or heartbeat_age_min > max_age_min)
         marker = self._drained_marker(cfg)
         if not pid_gone:
+            self.state.watcher_alive[name] = True
             self.state.watcher_armed = True
             self.state.watcher_restarted = False
-            self.state.drained_seen = False
-            self.episodes.drop("watcher_dead")
-            return []
+            self.state.drained_by[name] = False
+            self.episodes.drop("watcher_dead", name)
+            return None
         if marker.get("consistent"):
             # D-232: the queue watcher exited after draining the queue.  That is a
             # normal end, not a failure: it feeds queue_empty once per transition.
+            self.state.watcher_alive[name] = True
             self.state.watcher_armed = True
             self.state.watcher_restarted = False
-            self.episodes.drop("watcher_dead")
-            if not self.state.drained_seen:
+            self.episodes.drop("watcher_dead", name)
+            if not self.state.drained_by.get(name):
+                self.state.drained_by[name] = True
                 self.state.drained_seen = True
                 self._feed_queue_empty(now)
-            return []
+            return None
         if heartbeat_fresh and not heartbeat_old:
             # Kill-first restart: the pid is gone from the file we just read while
             # the heartbeat is still fresh.  Not a death; log it, wake nobody.
+            self.state.watcher_alive[name] = True
             self.state.watcher_armed = True
-            self.state.drained_seen = False
+            self.state.drained_by[name] = False
             if not self.state.watcher_restarted:
                 self.state.watcher_restarted = True
-                print(f"monitor: watcher restarted (pid {pid} gone from {pid_file}, "
+                print(f"monitor: watcher {name} restarted (pid {pid} gone from {pid_file}, "
                       f"heartbeat {round(heartbeat_age_min, 1)} min fresh)", file=sys.stderr,
                       flush=True)
-            return []
+            return None
         self.state.watcher_restarted = False
-        self.state.drained_seen = False
+        self.state.drained_by[name] = False
         death_key = f"{pid or 0}|{int(heartbeat_mtime) if heartbeat_mtime is not None else 0}"
-        dead_episode = self.episodes.get("watcher_dead")
+        dead_episode = self.episodes.get("watcher_dead", name)
         if dead_episode and dead_episode.get("key") == death_key \
                 and dead_episode.get("fired"):
             # Same death a previous engine already reported: stay quiet until the
             # watcher actually comes back (alive) or dies again with a new pid.
             self.state.watcher_armed = False
-            return []
-        if not self.state.watcher_armed:
-            return []
+            return None
+        self.state.watcher_alive[name] = False
         self.state.watcher_armed = False
         event = self._emit_rule(
             "watcher_dead", now,
-            evidence={"pid_file": pid_file, "pid": pid, "alive": False,
+            evidence={"watcher": name, "pid_file": pid_file, "pid": pid, "alive": False,
                       "heartbeat_age_min": (round(heartbeat_age_min, 1)
                                             if heartbeat_age_min is not None else None),
                       "max_age_min": cfg.get("max_age_min"),
@@ -1100,10 +1150,10 @@ class Monitor:
                       "queue_log_tail": self._tail_lines(
                           str(cfg.get("queue_log_file") or ""), 5)})
         if event:
-            self.episodes.set("watcher_dead", {"key": death_key, "fired": True,
-                                               "pid": pid,
-                                               "pid_file": pid_file})
-        return [event] if event else []
+            self.episodes.put("watcher_dead", name,
+                              {"key": death_key, "fired": True, "pid": pid,
+                               "pid_file": pid_file})
+        return event
 
     def _drained_marker(self, cfg: dict[str, Any]) -> dict[str, Any]:
         """README D-232: a drained-exit marker, consistent with heartbeat/queue log.
