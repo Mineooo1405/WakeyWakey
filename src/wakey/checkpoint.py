@@ -30,6 +30,9 @@ PROGRESS_GROUPS = ("step", "loss", "step_s", "peak", "elapsed", "total")
 # ``total_steps``, then the header's ``steps``.
 HEADER_TOTAL_RE = re.compile(r"(?<![\w.])steps\s*[=:]?\s*(\d+)", re.IGNORECASE)
 HEADER_STOP_RE = re.compile(r"(?<![\w.])stop[_-]?at\s*[=:]?\s*(\d+)", re.IGNORECASE)
+# p179 prints both: "G292_START … steps=1500 stop_at=750" and, one line later,
+# "schedule steps 1500 warmup 150 over 750 run steps".  Either names the stop.
+HEADER_OVER_RE = re.compile(r"(?<![\w.])over\s+(\d+)\s+run\s+steps?\b", re.IGNORECASE)
 HEADER_LINES = 60
 
 
@@ -70,19 +73,19 @@ def header_total(lines: Iterable[str]) -> int | None:
 
 
 def header_stop_at(lines: Iterable[str]) -> int | None:
-    """The step the job says it stops at (``--stop-at 750``), if the header prints it."""
-    for index, line in enumerate(lines):
-        if index >= HEADER_LINES:
-            break
-        found = HEADER_STOP_RE.search(line or "")
-        if not found:
-            continue
-        try:
-            value = int(found.group(1))
-        except (TypeError, ValueError):
-            continue
-        if value > 0:
-            return value
+    """The step the job stops at: ``stop_at=750`` or ``over 750 run steps``."""
+    head = list(lines)[:HEADER_LINES]
+    for pattern in (HEADER_STOP_RE, HEADER_OVER_RE):
+        for line in head:
+            found = pattern.search(line or "")
+            if not found:
+                continue
+            try:
+                value = int(found.group(1))
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                return value
     return None
 
 

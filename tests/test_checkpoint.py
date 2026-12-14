@@ -120,3 +120,40 @@ def test_without_a_configured_total_the_header_still_counts():
     points = checkpoint.parse_points(lines, checkpoint.compile_progress(REGEX))
     summary = checkpoint.summarise(points, total_steps=None, header_steps=750)
     assert summary["total_steps"] == 750
+
+
+P179_HEADER = [
+    "G292_START tag=es750_s0 steps=1500 stop_at=750 save_at=375,750 split=dev",
+    "script_sha256 bf272eca2875bf00f1e822659930c91cd89214053652669198d97d23539b0b94 "
+    "/data/DenseAnalysis/scripts/p179_quest_both_train.py",
+    "optimiser AdamW lr 1e-05 wd 0.01 betas (0.9, 0.999) eps 1e-08 clip 1.0; "
+    "schedule steps 1500 warmup 150 over 750 run steps; fp32; gradcache off",
+]
+P179_STEP = ("step 1 loss 3.79063 gold_in_band 99 masked 0 step_s 0.45 peak 3.2 GB t=13s")
+P179_STEP_750 = ("step 750 loss 2.61601 gold_in_band 88 masked 1 step_s 0.14 "
+                 "peak 3.5 GB t=119s")
+
+
+def test_the_real_p179_header_names_the_stop_twice():
+    """The wording as printed by p179 on 2026-12-14 (es750_s0.log, header lines)."""
+    assert checkpoint.header_total(P179_HEADER) == 1500
+    assert checkpoint.header_stop_at(P179_HEADER) == 750
+    assert checkpoint.header_stop_at([P179_HEADER[2]]) == 750  # "over 750 run steps"
+
+
+def test_the_real_p179_step_lines_parse():
+    pattern = checkpoint.compile_progress(
+        r"^step (?P<step>\d+) loss (?P<loss>[-\w.+eE]+) .*?step_s (?P<step_s>[\d.]+) "
+        r".*?peak (?P<peak>[\d.]+) GB .*?t=(?P<elapsed>\d+)s")
+    points = checkpoint.parse_points([P179_STEP, P179_STEP_750], pattern)
+    assert [point["step"] for point in points] == [1.0, 750.0]
+    assert points[-1]["loss"] == pytest.approx(2.61601)
+    assert points[-1]["step_s"] == pytest.approx(0.14)
+    assert points[-1]["peak"] == pytest.approx(3.5)
+    summary = checkpoint.summarise(points, total_steps=750,
+                                   header_steps=checkpoint.header_total(P179_HEADER),
+                                   stop_at=checkpoint.header_stop_at(P179_HEADER),
+                                   expect_min=750.0)
+    assert summary["total_steps"] == 750
+    assert summary["percent"] == pytest.approx(100.0)
+    assert summary["eta_s"] == pytest.approx(0.0)
