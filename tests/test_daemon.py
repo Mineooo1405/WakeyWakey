@@ -814,6 +814,94 @@ def reconcile_daemon(emitted: list, texts: dict, clock, job_id: str = "d-recon")
                          emit=emitted.append, clock=clock, sleep=lambda seconds: None)
 
 
+def gap_daemon(docker: FakeDocker, emitted: list, texts: dict, clock,
+               job_id: str) -> daemon.Daemon:
+    cfg = config()
+    return daemon.Daemon("dense", cfg, project.monitor_rules(cfg), job_id=job_id,
+                         runner=docker, shell=free_cards(),
+                         read_text=lambda path: texts.get(path),
+                         emit=emitted.append, clock=clock, sleep=lambda seconds: None)
+
+
+def test_an_exit_in_the_restart_gap_is_reported_once():
+    """One daemon stops, the job dies, the next start must still report it."""
+    clock = [1796962000.0]
+    docker = FakeDocker()
+    first: list[dict] = []
+    before = gap_daemon(docker, first, {STATUS: ""}, lambda: clock[0], "d-gap-one")
+    before._start_meta()
+    before.tick()
+    assert [e for e in first if e.get("rule") == "container_exited"] == []
+
+    clock[0] += 120.0
+    died = int(clock[0] - 30.0)
+    docker.die_events = [f"{died}|da_grid_1e4|0|9f2b1c4d77aa"]
+
+    second: list[dict] = []
+    after = gap_daemon(docker, second, {STATUS: ""}, lambda: clock[0], "d-gap-two")
+    after._start_meta()
+    after.tick()
+    exits = [e for e in second if e.get("rule") == "container_exited"]
+    assert len(exits) == 1
+    assert exits[0]["evidence"]["container"] == "da_grid_1e4"
+    assert exits[0]["evidence"]["exit_code"] == 0
+    assert exits[0]["source"].startswith("docker events")
+
+    clock[0] += 60.0
+    third: list[dict] = []
+    again = gap_daemon(docker, third, {STATUS: ""}, lambda: clock[0], "d-gap-three")
+    again._start_meta()
+    again.tick()
+    assert [e for e in third if e.get("rule") == "container_exited"] == []
+
+
+def test_an_exit_already_delivered_is_not_sent_again_by_the_next_start():
+    clock = [1796962000.0]
+    docker = FakeDocker()
+    docker.die_events = [f"{int(clock[0] - 10)}|da_grid_1e4|0|abc123abc123"]
+    first: list[dict] = []
+    one = gap_daemon(docker, first, {STATUS: ""}, lambda: clock[0], "d-dup-one")
+    one._start_meta()
+    one.tick()
+    assert len([e for e in first if e.get("rule") == "container_exited"]) == 1
+
+    clock[0] += 60.0
+    second: list[dict] = []
+    two = gap_daemon(docker, second, {STATUS: ""}, lambda: clock[0], "d-dup-two")
+    two._start_meta()
+    two.tick()
+    assert [e for e in second if e.get("rule") == "container_exited"] == []
+
+
+def test_the_gap_reconcile_falls_back_to_the_status_row():
+    """No die event survived (docker events pruned): the row still tells."""
+    clock = [1796962000.0]
+    docker = FakeDocker()
+    first: list[dict] = []
+    one = gap_daemon(docker, first, {STATUS: ""}, lambda: clock[0], "d-row-one")
+    one._start_meta()
+    one.tick()
+
+    clock[0] = 1796963000.0
+    row = ("time_utc\tjob\tdevice\texit\tseconds\tstate\n"
+           "2026-12-11T04:20:00Z\tgrid_1e4\t0\t0\t360\tdone\n")
+    second: list[dict] = []
+    two = gap_daemon(docker, second, {STATUS: row}, lambda: clock[0], "d-row-two")
+    two._start_meta()
+    two.tick()
+    exits = [e for e in second if e.get("rule") == "container_exited"]
+    assert len(exits) == 1
+    assert exits[0]["evidence"]["exit_code"] == 0
+    assert exits[0]["source"].startswith("status_file ")
+
+    clock[0] += 60.0
+    third: list[dict] = []
+    three = gap_daemon(docker, third, {STATUS: row}, lambda: clock[0], "d-row-three")
+    three._start_meta()
+    three.tick()
+    assert [e for e in third if e.get("rule") == "container_exited"] == []
+
+
 def previous_monitor(heartbeat: float, job_id: str = "d-prev") -> None:
     directory = state.job_dir(job_id)
     directory.mkdir(parents=True, exist_ok=True)

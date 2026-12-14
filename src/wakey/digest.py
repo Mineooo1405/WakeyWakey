@@ -418,11 +418,19 @@ def _monitor_headline(event: dict[str, Any]) -> str:
                 loss += f" ({data.get('loss_trend')})"
         eta = ""
         if isinstance(data.get("eta_s"), (int, float)):
-            eta = f", ETA {_minutes(float(data['eta_s']) / 60.0)} min"
+            # A schedule position gives the training ETA only; two corpus encodes
+            # and the evaluation come after it, so the job estimate is separate.
+            label = "train ETA" if data.get("percent_source") == "steps" else "ETA"
+            eta = f", {label} {_minutes(float(data['eta_s']) / 60.0)} min"
+        estimate = ""
+        expect = data.get("expect_min")
+        if isinstance(expect, (int, float)) and float(expect) > 0:
+            estimate = f", job estimate ~{_minutes(float(expect))} min"
         source = ""
         if data.get("percent_source") == "clock":
             source = " [from expect_min]"
-        return f"[wakey] checkpoint {job or '?'}: {share}{steps}{loss}{eta}{source}"
+        return (f"[wakey] checkpoint {job or '?'}: {share}{steps}{loss}{eta}"
+                f"{estimate}{source}")
     return f"[wakey] {rule}: {_one_line(event.get('label') or '')}".rstrip()
 
 

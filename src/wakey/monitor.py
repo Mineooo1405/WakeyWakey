@@ -415,7 +415,8 @@ class Episodes:
     Until then a new engine loads the record, sees ``fired`` and stays quiet.
     """
 
-    RULES = ("queue_empty", "watcher_dead", "stall", "early_error", "checkpointed_jobs")
+    RULES = ("queue_empty", "watcher_dead", "stall", "early_error", "checkpointed_jobs",
+             "containers")
 
     def __init__(self, path: Path | None):
         self.path = path
@@ -470,6 +471,10 @@ class Episodes:
             if key not in keys:
                 del bucket[key]
                 self._dirty = True
+
+    def touch(self) -> None:
+        """Mark the record as changed after a direct edit of ``data``."""
+        self._dirty = True
 
     def save(self) -> None:
         if self.path is None or not self._dirty:
@@ -1304,7 +1309,8 @@ class Monitor:
         return [event] if event else []
 
     def emit_status_exit(self, now: float, container: str, job: str,
-                         status: dict[str, Any] | None = None) -> dict[str, Any] | None:
+                         status: dict[str, Any] | None = None, *,
+                         source: str = "", note: str = "") -> dict[str, Any] | None:
         """One ``container_exited`` event from the status file alone.
 
         A daemon's first tick uses this for jobs that ended while no monitor or
@@ -1318,10 +1324,10 @@ class Monitor:
         evidence = {"container": container, "job": job,
                     "exit_code": status.get("exit_code"),
                     "status": status.get("state") or "unknown",
-                    "note": "ended before this daemon started; from the status file"}
+                    "note": note or "ended before this daemon started; from the status file"}
         if status.get("time_utc"):
             evidence["status_time_utc"] = status.get("time_utc")
-        source = f"status_file {self.config.get('status_file')}"
+        source = source or f"status_file {self.config.get('status_file')}"
         if job_log:
             source += f" + job log {job_log}"
         return self._emit_rule("container_exited", now,

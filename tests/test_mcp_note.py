@@ -60,3 +60,42 @@ def test_wakey_note_works_with_the_remote_feed_installed(wakey_home: Path, monke
         mcp_server.set_remote_feed(None)
     assert "seq=2" in out
     assert json.loads(json.dumps(journal.entries("e_both_s0")))[0]["text"] == "remote turn"
+
+
+class _Feed:
+    remote_name = "lab"
+
+
+def test_wakey_note_accepts_a_job_that_only_has_a_row_on_the_remote(wakey_home: Path,
+                                                                   monkeypatch):
+    """``pn_k4_s1`` ended in a restart gap: no wake, no local job dir, a queue row."""
+    from wakey import remote
+
+    monkeypatch.setenv("DSH_SESSION_ID", "session-test")
+    monkeypatch.setattr(remote, "queue_rows",
+                        lambda name, project="": [{"name": "pn_k4_s1", "status": "done"},
+                                                  {"name": "da_es750c_s0", "status": "running"}])
+    mcp_server.set_remote_feed(_Feed())  # type: ignore[arg-type]
+    try:
+        out = mcp_server.call_tool("wakey_note",
+                                   {"job": "pn_k4_s1", "text": "exit 0, 362 s, late event"})
+    finally:
+        mcp_server.set_remote_feed(None)
+    assert out.startswith("journal: "), out
+    assert "kind=note" in out
+    assert journal.entries("pn_k4_s1")[0]["text"] == "exit 0, 362 s, late event"
+
+
+def test_wakey_note_still_rejects_an_unknown_job_with_the_remote_feed(wakey_home: Path,
+                                                                    monkeypatch):
+    from wakey import remote
+
+    monkeypatch.setenv("DSH_SESSION_ID", "session-test")
+    monkeypatch.setattr(remote, "queue_rows",
+                        lambda name, project="": [{"name": "pn_k4_s1", "status": "done"}])
+    mcp_server.set_remote_feed(_Feed())  # type: ignore[arg-type]
+    try:
+        out = mcp_server.call_tool("wakey_note", {"job": "pn_k4_typo", "text": "x"})
+    finally:
+        mcp_server.set_remote_feed(None)
+    assert out.startswith("error:")

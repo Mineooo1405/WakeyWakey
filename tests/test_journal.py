@@ -227,3 +227,20 @@ def test_note_from_a_remote_wake_replaces_its_auto_entry(wakey_home: Path):
     assert row["replaced"] is True
     text = Path(row["path"]).read_text(encoding="utf-8")
     assert "real note" in text and "auto body" not in text
+
+
+def test_note_accepts_a_job_the_caller_vouches_for(wakey_home: Path):
+    """``pn_k4_s1`` has a queue row but no wake and no local job dir."""
+    with pytest.raises(journal.JournalError) as err:
+        journal.note("pn_k4_s1", "exit 0, 362 s, closed from the status row")
+    assert "wakey does not know it" in str(err.value)
+    row = journal.note("pn_k4_s1", "exit 0, 362 s, closed from the status row",
+                       extra_known={"pn_k4_s1"}, when=1797000002.0)
+    assert row["kind"] == "note"
+    assert Path(row["path"]).name == "pn_k4_s1.md"
+    assert "exit 0, 362 s" in Path(row["path"]).read_text(encoding="utf-8")
+
+
+def test_unknown_jobs_are_still_rejected_with_extra_known(wakey_home: Path):
+    with pytest.raises(journal.JournalError):
+        journal.note("pn_k4_typo", "text", extra_known={"pn_k4_s1"})

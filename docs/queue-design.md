@@ -571,6 +571,18 @@ a config without the list behaves exactly as before.
   `attempt+1`, `resubmitted_from`; `max_total_attempts_per_job` counts both.
 - `smoke_*` jobs are always report-only.
 
+### 7c. A restart must not lose an exit
+
+The docker-events cursor, the last-seen container set and the exits already reported are
+project state (`state/daemons/<project>.episodes.json`, group `containers`), not daemon state. On
+start the daemon reconciles the gap: `docker events --since <previous last_tick>` first (source
+`docker events`, so a `--rm` container's exit code survives), the status tables second (source
+`status_file`). Dedupe is by job plus container id, or the row's end time when the container is
+gone, so a second start cannot resend an exit that was already delivered; an exit that happened
+while no engine ran is still a normal `container_exited` event and a wake. `wakey_note` accepts a
+job that has a queue row on the lab even without a wake of its own, and still rejects an unknown
+one.
+
 ## 8. Laptop-local jobs
 
 Same interface, one flag: `--local`, running through `supervisor.start_job`

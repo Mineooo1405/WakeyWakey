@@ -313,7 +313,7 @@ def write_pending(session_id: str, jobs: dict[str, Any], *, steered: bool = Fals
     return path
 
 
-def known_jobs() -> list[str]:
+def known_jobs(extra: Iterable[str] = ()) -> list[str]:
     names = set()
     try:
         names.update(path.name for path in state.jobs_dir().iterdir() if path.is_dir())
@@ -323,12 +323,18 @@ def known_jobs() -> list[str]:
         names.update(path.stem for path in directory().glob("*.md") if path.stem != "INDEX")
     except OSError:
         pass
+    names.update(str(name) for name in extra if str(name or "").strip())
     return sorted(names)
 
 
 def note(job: str, text: str, *, session: str = "", seq: int | None = None,
-         when: float | None = None) -> dict[str, Any]:
-    """A note from the woken turn: this wake's job, a stream job, or a known job."""
+         when: float | None = None, extra_known: Iterable[str] = ()) -> dict[str, Any]:
+    """A note from the woken turn: this wake's job, a stream job, or a known job.
+
+    ``extra_known`` lets a caller vouch for a job the local state cannot see: a
+    project row on the lab (``pn_k4_s1``) has no wake of its own and no local job
+    dir, but it is a job of this project, so its note must be accepted.
+    """
     safe_job(job)
     if not str(text or "").strip():
         raise JournalError("text is required: result, decision, next step")
@@ -342,7 +348,7 @@ def note(job: str, text: str, *, session: str = "", seq: int | None = None,
     # event (queue_empty names only the daemon) writes the project entry, and the
     # pending batch alone cannot tell us that.
     event = event_job(job) or {}
-    known = known_jobs()
+    known = known_jobs(extra_known)
     if job not in pending and not event and job not in known:
         valid = sorted(set(pending) | set(known))[:20]
         raise JournalError(

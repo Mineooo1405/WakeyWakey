@@ -680,6 +680,29 @@ def monitor_status_remote(name: str) -> str:
     return out.strip()
 
 
+def queue_rows(name: str, project: str = "") -> list[dict[str, Any]]:
+    """The project's queue rows on the remote, read-only, as JSON.
+
+    Used to accept a note for a job whose only trace is a row on the lab
+    (``pn_k4_s1``): the laptop has no job dir and no wake for it, but it is still
+    a job of this project.
+    """
+    remote = get(name)
+    args = ["queue", "list", "--json"]
+    if project:
+        args += ["--project", project]
+    proc = ssh_exec(remote, args, timeout=120.0)
+    out = proc.stdout if isinstance(proc.stdout, str) else proc.stdout.decode(errors="replace")
+    if proc.returncode != 0:
+        err = proc.stderr if isinstance(proc.stderr, str) else proc.stderr.decode(errors="replace")
+        raise RemoteError(f"remote queue list failed: {(err or out).strip()[-400:]}")
+    try:
+        data = json.loads(out or "[]")
+    except ValueError as err:
+        raise RemoteError(f"remote queue list returned invalid JSON: {err}") from err
+    return data if isinstance(data, list) else []
+
+
 def finalize_monitor(name: str, job_id: str, *, reason: str = "stale meta") -> str:
     """Mark a stale monitor meta stopped through wakey's own finalize path."""
     remote = get(name)

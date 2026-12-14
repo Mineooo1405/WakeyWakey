@@ -267,6 +267,54 @@ def cmd_hook(argv: list[str]) -> int:
                                 args.format)
 
 
+def cmd_event(argv: list[str]) -> int:
+    """Append one stream event by hand: a late report the engine could not send.
+
+    Used when an exit happened while no daemon was running and the automatic
+    reconcile window has already passed (``pn_k4_s1``, 2026-12-14). The event has
+    the same shape a rule emits, so the plugin routes it to its target exactly
+    like a live one; ``late`` marks that it is a backfill.
+    """
+    if not argv or argv[0] != "add":
+        print("usage: wakey event add --job J --rule R [--label L] [--target T] "
+              "[--session S] [--project P] [--detail TEXT] [--digest TEXT]",
+              file=sys.stderr)
+        return 2
+    if "--job" not in argv or "--rule" not in argv:
+        print("event: --job and --rule are required", file=sys.stderr)
+        return 2
+    parser = argparse.ArgumentParser(prog="wakey event add")
+    parser.add_argument("--job", required=True, help="job id, e.g. pn_k4_s1")
+    parser.add_argument("--rule", required=True,
+                        help="rule name, e.g. container_exited")
+    parser.add_argument("--label", default="", help="failure label or 'completed'")
+    parser.add_argument("--target", default="", help="session:<id> or workspace:<path>")
+    parser.add_argument("--session", default="", help="dsh session id, when known")
+    parser.add_argument("--project", default="")
+    parser.add_argument("--detail", default="", help="one short line of context")
+    parser.add_argument("--digest", default="", help="the [wakey] first line")
+    args = parser.parse_args(argv[1:])
+
+    from wakey import events, guard
+
+    fields: dict[str, Any] = {"rule": args.rule, "label": args.label or args.rule,
+                              "late": True}
+    for key in ("target", "session", "project", "detail", "digest"):
+        value = str(getattr(args, key) or "")
+        if value:
+            fields[key] = value
+    event = events.append_stream(args.job, "monitor", **fields)
+    try:
+        guard.audit("event-add", f"job={args.job} rule={args.rule} "
+                                 f"target={args.target} seq={event['seq']}")
+    except OSError:
+        pass
+    print(f"event: seq {event['seq']} job {args.job} rule {args.rule}")
+    if args.target:
+        print(f"target: {args.target}")
+    return 0
+
+
 def cmd_playbook(argv: list[str]) -> int:
     if not argv or argv[0] not in ("validate", "dry-run"):
         print("usage: wakey playbook validate <file>\n"
@@ -1494,6 +1542,7 @@ HELP = """usage: wakey <command> [options]
   jobs                                                    list jobs
   journal JOB [--tail N]                                  one job's journal
   journal --index [--tail N]                              one line per wake
+  event add --job J --rule R [--target T] [--digest TEXT]   append a late stream event
   kill JOB_ID                                             stop a running job's worker
   reap                                                    recover lost/missed jobs
   stream --after N [--once] [--keepalive S]               follow the event stream
@@ -1586,6 +1635,7 @@ def main(argv: list[str] | None = None) -> int:
         "cancel": cmd_cancel,
         "queue": cmd_queue,
         "hook": cmd_hook,
+        "event": cmd_event,
         "playbook": cmd_playbook,
         "_supervise": cmd_supervise,
         "digest": cmd_digest,

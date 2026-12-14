@@ -362,3 +362,30 @@ def test_a_run_near_its_expectation_or_a_failure_gets_no_pace_note() -> None:
         evidence={"container": "da_x", "exit_code": 0, "status": "removed",
                   "duration_s": "138", "expect_min": 660.0})
     assert "finished in" not in render_monitor_event(removed)
+
+
+def _checkpoint_event(source: str, expect_min: float) -> dict:
+    return {
+        "rule": "checkpoint", "label": "checkpoint", "job_name": "es750c_s0",
+        "target": "workspace:D:\\workspace\\CD-QueryPredict",
+        "evidence": {"job": "es750c_s0", "percent": 10.0, "step": 75,
+                     "total_steps": 750, "loss": 2.31, "loss_trend": "falling",
+                     "eta_s": 8600.0, "percent_source": source,
+                     "expect_min": expect_min},
+    }
+
+
+def test_a_checkpoint_from_steps_says_train_eta_and_the_job_estimate():
+    line = render_monitor_event(_checkpoint_event("steps", 720.0)).splitlines()[0]
+    assert line.startswith("[wakey] checkpoint es750c_s0: 10% (75/750 steps)")
+    assert "train ETA 143.3 min" in line
+    assert "job estimate ~720 min" in line
+    assert ", ETA " not in line
+
+
+def test_a_clock_checkpoint_keeps_the_plain_eta():
+    line = render_monitor_event(_checkpoint_event("clock", 1633.0)).splitlines()[0]
+    assert "ETA 143.3 min" in line
+    assert "train ETA" not in line
+    assert "job estimate ~1633 min" in line
+    assert "[from expect_min]" in line

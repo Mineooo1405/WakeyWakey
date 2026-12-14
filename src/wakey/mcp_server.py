@@ -174,6 +174,30 @@ def _proc_tuple(proc: Any) -> tuple[int, str, str]:
     return int(getattr(proc, "returncode", 1)), str(out), str(err)
 
 
+def _remote_known(job: str) -> list[str]:
+    """Vouch for a job whose only trace is a row on the remote's queue.
+
+    The laptop keeps no job dir for a watcher-launched container, so a note for
+    such a job (``pn_k4_s1``) would be rejected although it is a real job of this
+    project.  One read-only ``queue list --json`` settles it.
+    """
+    feed = _REMOTE_FEED
+    if feed is None or not job:
+        return []
+    try:
+            rows = remote_mod.queue_rows(getattr(feed, "remote_name", "") or "")
+    except (remote_mod.RemoteError, OSError):
+        return []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        for key in ("name", "job_id", "container"):
+            value = str(row.get(key) or "").strip()
+            if value and (value == job or value.endswith("_" + job)):
+                return [job]
+    return []
+
+
 class RemoteFeed:
     """``wait_for_event`` over ssh against a remote's stream, per-consumer cursor.
 
@@ -467,7 +491,13 @@ def _tool_note(arguments: dict[str, Any]) -> str:
     try:
         row = journal.note(job, text, session=session, seq=seq)
     except journal.JournalError as err:
-        return f"error: {err}"
+        known = _remote_known(job)
+        if not known:
+            return f"error: {err}"
+        try:
+            row = journal.note(job, text, session=session, seq=seq, extra_known=known)
+        except journal.JournalError as again:
+            return f"error: {again}"
     pending = journal.pending_jobs(session)
     extra = ""
     if session and job not in pending:

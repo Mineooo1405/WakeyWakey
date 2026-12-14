@@ -192,6 +192,13 @@ class Daemon:
                                        emit=self.emit, clock=self.clock, sleep=self.sleep)
         self.reconciled = False
         self.since: float | None = None
+        # The docker-events cursor, the last-seen containers and the exits
+        # already reported live in the project's episodes file, not in this
+        # daemon: a restart must neither lose nor repeat an exit that happened
+        # while no engine was running.
+        self.previous_tick = self._cursor_value("last_tick")
+        self.die_window: list[dict[str, Any]] = []
+        self.delivered: dict[str, float] = dict(self._cursor_value("delivered") or {})
 
     # -- persistence -------------------------------------------------------
 
@@ -204,6 +211,41 @@ class Daemon:
     def _save(self) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
         write_json(self._state_path(), self.state.as_dict())
+
+    # -- project cursor ----------------------------------------------------
+
+    def _episodes_group(self) -> dict[str, Any]:
+        return self.monitor.episodes.data.setdefault("containers", {})
+
+    def _cursor_value(self, key: str) -> Any:
+        return self._episodes_group().get(key)
+
+    def _save_cursor(self, now: float, seen: dict[str, str] | None = None) -> None:
+        """Store the cursor and the reported exits for the next engine."""
+        cutoff = float(now) - 7 * 86400.0
+        self.delivered = {key: float(value) for key, value in self.delivered.items()
+                          if float(value) >= cutoff}
+        group = self._episodes_group()
+        group["since"] = float(now)
+        group["last_tick"] = float(now)
+        group["delivered"] = dict(self.delivered)
+        if seen is not None:
+            group["seen"] = dict(seen)
+        try:
+            self.monitor.episodes.touch()
+            self.monitor.episodes.save()
+        except OSError:
+            pass
+
+    def _mark_delivered(self, job: str, name: str, container_id: str = "",
+                        when: float | None = None) -> None:
+        """Record one reported exit so no later start can send it again."""
+        stamp = float(when if when is not None else self.clock())
+        if not job:
+            return
+        self.delivered[f"{job}|{name}"] = stamp
+        if container_id:
+            self.delivered[f"{job}|{container_id[:12]}"] = stamp
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -266,6 +308,11 @@ class Daemon:
             emitted.extend(self._reconcile(now))
         # 3. docker ps already happened inside the monitor tick; adopt what it saw
         self._adopt(now, list(self.monitor.state.containers))
+        # 3p. the last-seen set belongs to the project, so the next start knows
+        #     which containers were running when this one stopped
+        seen = {name: str((self.state.die.get(name) or {}).get("id") or "")
+                for name in self.monitor.state.containers}
+        self._save_cursor(now, seen=seen)
         # 3a. a smoke container that has exited is closed and removed before the
         #     next decision, so its family slot comes back in the same tick
         self._close_launched(now)
@@ -853,6 +900,7 @@ class Daemon:
             container = str(evidence.get("container") or "")
             if container:
                 exited[container] = evidence
+                self._mark_delivered(str(evidence.get("job") or ""), container)
         finished = [name for name in previous if name not in current or name in exited]
         rows = queue.all_rows(self.project)
         by_container = {str(row.get("container") or ""): row for row in rows}
@@ -869,6 +917,7 @@ class Daemon:
             self._close_row(row, now, exit_code, state_text, source, name,
                             duration=duration)
             closed.add(str(row.get("job_id") or ""))
+            self._mark_delivered(str(row.get("name") or job or ""), name)
 
         for row in rows:
             if str(row.get("status")) not in ACTIVE or not row.get("adopted"):
@@ -882,6 +931,7 @@ class Daemon:
                 name, str(row.get("name") or ""), table, exited.get(name) or {})
             self._close_row(row, now, exit_code, state_text, source, name,
                             duration=duration)
+            self._mark_delivered(str(row.get("name") or ""), name)
 
     def _exit_info(self, name: str, job: str, table: dict[str, dict[str, str]],
                    evidence: dict[str, Any]) -> tuple[int | None, str, str, float | None]:
@@ -946,12 +996,13 @@ class Daemon:
         prefix = project.name_prefix(self.config)
         if not prefix:
             return
-        since = self.state.events_since or (now - 3600.0)
+        since = float(self._cursor_value("since") or 0.0) or (now - 3600.0)
         argv = ["docker", "events",
                 "--since", str(int(since)), "--until", str(int(now) + 1),
                 "--filter", "type=container", "--filter", "event=die",
                 "--format",
-                "{{.Time}}|{{.Actor.Attributes.name}}|{{.Actor.Attributes.exitCode}}"]
+                "{{.Time}}|{{.Actor.Attributes.name}}|{{.Actor.Attributes.exitCode}}"
+                "|{{.Actor.ID}}"]
         proc = self.runner.run(argv)
         self.state.events_since = now
         text = (proc.stdout or "") if proc.returncode == 0 else ""
@@ -965,11 +1016,20 @@ class Daemon:
                 code = int(parts[2])
             except (TypeError, ValueError):
                 continue
-            self.state.die[parts[1]] = {"exit": code, "at": now}
+            container_id = parts[3] if len(parts) > 3 else ""
+            self.state.die[parts[1]] = {"exit": code, "at": now, "id": container_id}
+            try:
+                when = float(parts[0])
+            except (TypeError, ValueError):
+                when = float(now)
+            self.die_window.append({"container": parts[1], "exit": code,
+                                    "id": container_id, "time": when})
         if len(self.state.die) > 200:
             keep = sorted(self.state.die.items(),
                           key=lambda item: float(item[1].get("at") or 0.0))[-200:]
             self.state.die = dict(keep)
+        self.die_window = self.die_window[-200:]
+        self._save_cursor(now)
 
     def _status_by_job(self) -> dict[str, dict[str, str]]:
         """The project's status tables merged, keyed by job name (one read each).
@@ -1155,33 +1215,57 @@ class Daemon:
         return best
 
     def _reconcile(self, now: float) -> list[dict[str, Any]]:
-        """Report jobs that ended while no monitor or daemon was watching.
+        """Report jobs that ended while no engine of this project was watching.
 
-        Every status row that ended after the previous heartbeat is one
-        ``container_exited`` event, sourced from the status file; rows that
-        ended before it are ignored, so a restart cannot re-report them.
+        The cursor is the project's, not this process's: ``since`` is the last
+        tick of the previous daemon, so an exit in the restart gap is still
+        inside the window.  Die events come first (they carry the exit code of a
+        ``--rm`` container), the status tables second.  Dedupe is by job plus
+        container id, or the row's end time when the container is already gone,
+        so a second start cannot send the same exit twice.
         """
         self.reconciled = True
-        self.since = self._previous_heartbeat()
+        self.since = self.previous_tick if self.previous_tick is not None \
+            else self._previous_heartbeat()
         rule = (self.rules_config.get("rules") or {}).get("container_exited") or {}
         if not rule.get("enabled"):
-            return []
-        status_file = str((self.config.get("migration") or {}).get("status_file") or "")
-        if not status_file:
-            return []
-        rows = monitor.parse_status_rows(self.read_text(status_file) or "")
-        if not rows:
             return []
         pattern = str(self.rules_config.get("name_regex") or "")
         exclude = list(self.rules_config.get("exclude") or [])
         emitted: list[dict[str, Any]] = []
-        seen: set[str] = set()
+        jobs: set[str] = set()
+
+        for item in self.die_window:
+            name = str(item.get("container") or "")
+            job = project.job_from_container(self.config, name)
+            if not job or not monitor.select_containers([name], pattern, exclude):
+                continue
+            keys = {f"{job}|{name}"}
+            if item.get("id"):
+                keys.add(f"{job}|{str(item.get('id'))[:12]}")
+            if keys & set(self.delivered):
+                continue
+            status = {"exit_code": item.get("exit"), "state": "exited",
+                      "time_utc": monitor.iso_utc(item.get("time") or now)}
+            event = self.monitor.emit_status_exit(
+                now, name, job, status=status, source="docker events",
+                note="ended while no daemon was running; from the docker events log")
+            for key in keys:
+                self.delivered[key] = float(now)
+            if event:
+                emitted.append(event)
+                jobs.add(job)
+
+        status_file = str((self.config.get("migration") or {}).get("status_file") or "")
+        rows = monitor.parse_status_rows(self.read_text(status_file) or "") if status_file else []
         for row in rows:
             job = _column(row, "job", "name", "container", "run")
             if not job or _column(row, "state", "status", "result") not in TERMINAL:
                 continue
+            if job in jobs:
+                continue
             stamp = monitor.parse_log_ts(_column(row, "time_utc", "time", "ended_utc"))
-            if stamp is None or (self.since is not None and stamp <= self.since):
+            if self.since is not None and stamp is not None and stamp <= self.since:
                 continue
             try:
                 container = project.container_name(self.config, job)
@@ -1189,9 +1273,11 @@ class Daemon:
                 continue
             if not monitor.select_containers([container], pattern, exclude):
                 continue
-            if container in seen:
+            keys = {f"{job}|{container}"}
+            if stamp is not None:
+                keys.add(f"{job}|tsv:{int(stamp)}")
+            if keys & set(self.delivered):
                 continue
-            seen.add(container)
             raw_exit = _column(row, "exit", "exit_code", "code")
             try:
                 exit_code: int | None = int(float(raw_exit)) if raw_exit else None
@@ -1201,8 +1287,13 @@ class Daemon:
                       "state": _column(row, "state", "status", "result"),
                       "time_utc": _column(row, "time_utc", "time", "ended_utc")}
             event = self.monitor.emit_status_exit(now, container, job, status=status)
+            for key in keys:
+                self.delivered[key] = float(now)
             if event:
                 emitted.append(event)
+                jobs.add(job)
+
+        self._save_cursor(now)
         if emitted:
             queue.append_log(self.project, "reconcile",
                              detail=f"since={self.since} events={len(emitted)}",
