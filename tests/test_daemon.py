@@ -1,4 +1,4 @@
-"""Phase 3a shadow daemon: decisions, adoption, mirroring, heartbeat."""
+﻿"""Phase 3a shadow daemon: decisions, adoption, mirroring, heartbeat."""
 from __future__ import annotations
 
 import io
@@ -132,6 +132,16 @@ class SmokeShell(FakeShell):
             if "wakey.owner" in template:
                 return 0, "%s\n" % self.owner.get(name, ""), ""
             return 0, "true", ""
+        if parts[:2] == ["docker", "logs"]:
+            name = parts[-1]
+            if name not in self.containers:
+                return 1, "", f"Error: No such container: {name}"
+            return 0, "smoke line one\nsmoke line two\n", ""
+        if parts[:2] == ["docker", "logs"]:
+            name = parts[-1]
+            if name not in self.containers:
+                return 1, "", f"Error: No such container: {name}"
+            return 0, "smoke line one\nsmoke line two\n", ""
         if parts[:2] == ["docker", "rm"]:
             name = parts[2]
             self.removed.append(name)
@@ -1236,3 +1246,26 @@ def test_smoke_only_leaves_every_gpu_row_as_a_decision():
     assert decisions[0]["reason"] == "smoke-only"
     assert not [call for call in shell.calls if call.startswith("docker run")]
     assert queue.all_rows("dense")[0]["status"] == "ready"
+
+def test_a_launched_smoke_exit_publishes_one_container_exited(tmp_path):
+    """Closing a row the daemon launched must wake: the monitor does not run in 3b."""
+    cfg = config()
+    events: list[dict] = []
+    shell = SmokeShell()
+    inst = daemon.Daemon("dense", cfg, {"rules": {}, "poll": 60}, job_id="d-test",
+                         runner=FakeDocker(), shell=shell, read_text=lambda path: None,
+                         emit=events.append, clock=daemon._wall_clock,
+                         sleep=lambda seconds: None, mode="smoke-only")
+    item = queue_row("smoke_c", submitted_at="2026-12-14T04:36:02Z")
+    inst._launch(item, 1_790_000_000.0)
+    shell.containers["da_smoke_c"] = {"Running": False, "ExitCode": 0}
+    inst._close_launched(1_790_000_060.0)
+    assert [event["rule"] for event in events] == ["container_exited"]
+    event = events[0]
+    assert event["label"] == "completed"
+    assert event["job_name"] == "smoke_c"
+    assert event["digest"].startswith("[wakey] container_exited da_smoke_c exit=0")
+    assert event["evidence"]["source"] == "docker inspect"
+    assert ["docker", "logs"] in [call.split()[:2] for call in shell.calls]
+    assert shell.removed == ["da_smoke_c"]
+

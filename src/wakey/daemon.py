@@ -33,7 +33,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from wakey import checkpoint, events, guard, monitor, preflight, project, queue, state
+from wakey import (checkpoint, digest, events, guard, monitor, preflight, project, queue,
+                   state)
 from wakey.util import pid_alive, proc_start, read_json, write_json
 
 SHADOW_REASON = "shadow mode: decisions only"
@@ -712,7 +713,8 @@ class Daemon:
             name = str(row.get("container") or "")
             state_now = self._container_state(name)
             if state_now is None:
-                self._close_row(row, now, None, "removed", "container gone", name)
+                self._close_row(row, now, None, "removed", "container gone", name,
+                                emit=True)
                 continue
             if state_now.get("Running"):
                 continue
@@ -721,7 +723,8 @@ class Daemon:
                 exit_code = int(code) if code is not None else None
             except (TypeError, ValueError):
                 exit_code = None
-            self._close_row(row, now, exit_code, "exited", "docker inspect", name)
+            self._close_row(row, now, exit_code, "exited", "docker inspect", name,
+                            emit=True)
             self._remove_container(name)
 
     # -- adopt -------------------------------------------------------------
@@ -810,7 +813,8 @@ class Daemon:
         return by_job
 
     def _close_row(self, row: dict[str, Any], now: float, exit_code: int | None,
-                   state_text: str, source: str, container: str) -> None:
+                   state_text: str, source: str, container: str,
+                   emit: bool = False) -> None:
         ok = exit_code == 0 or state_text == "done"
         status = "done" if ok else "failed"
         row["status"] = status
@@ -823,6 +827,36 @@ class Daemon:
         queue.append_log(self.project, "close", job=str(row.get("job_id")),
                          container=container, status=status, source=source,
                          exit_code=exit_code)
+        if emit:
+            self._emit_exit(row, exit_code, state_text, source, container)
+
+    def _emit_exit(self, row: dict[str, Any], exit_code: int | None, state_text: str,
+                   source: str, container: str) -> None:
+        """Append the ``container_exited`` wake for a container this daemon launched.
+
+        Containers the queue launched itself are not seen by the monitor (no
+        monitor runs in smoke-only or in 3b), so closing the row must publish the
+        same event the monitor would; otherwise a finished job wakes nobody.  The
+        digest is the first line the wake carries, so it is built here.
+        """
+        job = str(row.get("name") or "")
+        glob = str((self.config.get("migration") or {}).get("job_log_glob") or "")
+        job_log = glob.format(job=job) if (glob and job) else ""
+        scan: list[str] = []
+        if container:
+            rc, out, _err = self.shell("docker logs --tail 200 " + shlex.quote(container))
+            if rc == 0 and out:
+                scan = out.splitlines()
+        evidence = {"container": container, "exit_code": exit_code,
+                    "status": state_text, "source": source}
+        event = {"rule": "container_exited", "label": digest.failure_label(exit_code, scan),
+                 "job": job, "job_name": job,
+                 "target": str(self.config.get("target") or ""),
+                 "project": self.project, "monitor_id": self.job_id,
+                 "source": source, "log": job_log, "evidence": evidence,
+                 "log_tail": scan[-20:], "log_scan": scan}
+        event["digest"] = digest.render_monitor_event(event)
+        self.emit(event)
 
     def _adopt(self, now: float, containers: list[str]) -> None:
         rows = queue.all_rows(self.project)
