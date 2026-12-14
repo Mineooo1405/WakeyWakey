@@ -29,6 +29,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from wakey import checkpoint
+
 FILE_NAME = "wakey.project.json"
 VERSION = 2
 PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -135,6 +137,20 @@ def _parse_family(name: str, raw: Any) -> dict[str, Any]:
     image = raw.get("image")
     if image is not None:
         family["image"] = _as_str(image, f"families.{name}.image")
+    # mid-job checkpoint inputs: the log line the job prints and its step total
+    progress = raw.get("progress_regex")
+    if progress is not None:
+        text = _as_str(progress, f"families.{name}.progress_regex")
+        if text:
+            try:
+                checkpoint.compile_progress(text)
+            except checkpoint.CheckpointError as exc:
+                raise ProjectError(f"families.{name}.progress_regex: {exc}") from exc
+            family["progress_regex"] = text
+    total = raw.get("total_steps")
+    if total is not None:
+        family["total_steps"] = _as_int(total, f"families.{name}.total_steps",
+                                        low=1, high=10_000_000)
     return family
 
 

@@ -1077,9 +1077,16 @@ export class WakeyBridge {
     } catch (err) {
       this._log(`journal: pending file not written: ${err.message}`)
     }
-    this.state.journalPending = (this.state.journalPending || [])
-      .filter((row) => row.session !== session)
-    this.state.journalPending.push({ session, at: this.now(), steered: Boolean(steered), jobs })
+    // Keep the previous batches of the same session: a second wake that arrives
+    // inside the 20 s grace window must not cancel the auto entry they still owe.
+    const kept = (this.state.journalPending || []).filter((row) => {
+      if (row.session !== session) return true
+      const seqs = Object.values(row.jobs || {}).map((entry) => Number(entry.seq)).sort()
+      const mine = Object.values(jobs).map((entry) => Number(entry.seq)).sort()
+      return seqs.join(',') !== mine.join(',')
+    })
+    kept.push({ session, at: this.now(), steered: Boolean(steered), jobs })
+    this.state.journalPending = kept
     this.state.journalPending = this.state.journalPending.slice(-JOURNAL_MAX_PENDING)
   }
 

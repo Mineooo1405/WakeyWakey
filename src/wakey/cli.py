@@ -828,6 +828,10 @@ def cmd_submit(argv: list[str]) -> int:
     parser.add_argument("--cpu-only", action="store_true")
     parser.add_argument("--family", default=None, help="job family from the project file")
     parser.add_argument("--timeout-min", type=int, default=0)
+    parser.add_argument("--expect", default="",
+                        help="what the job should produce (free text, one line)")
+    parser.add_argument("--expect-min", type=float, default=0.0,
+                        help="expected wall time in minutes (checkpoint fallback)")
     parser.add_argument("--input", action="append", default=[], dest="inputs")
     parser.add_argument("--output", action="append", default=[], dest="outputs")
     parser.add_argument("--dry-run", action="store_true",
@@ -950,6 +954,8 @@ def _submit_live(args: argparse.Namespace, config: dict, command: list[str],
         "chain": args.chain,
         "deps": list(args.after),
         "mode": args.mode or "",
+        "expect": args.expect,
+        "expect_min": args.expect_min or None,
         "inputs": args.inputs,
         "outputs": args.outputs,
         "submitted_by": f"{remote_mod.CLIENT_HOST}:"
@@ -1469,6 +1475,7 @@ HELP = """usage: wakey <command> [options]
   project show|validate [FILE]                             print / check a project file
   submit --cmd-file F [--chain C] [--after JOB_ID]        queue a job on the server
   submit --dry-run --cmd-file F                           preflight only, print the argv
+  submit --cmd-file F --expect "eval qf on 1e4" --expect-min 300   one checkpoint at 25%
   status [--project P] [JOB_ID] [--json]                  queue and job status
   cancel JOB_ID [--reason TEXT]                           cancel a job (CANCEL flag)
   queue list|pause|resume [--project P]                   queue state
@@ -1489,7 +1496,20 @@ HELP = """usage: wakey <command> [options]
 """
 
 
+def _utf8_stdio() -> None:
+    """Console-free UTF-8 output: log tails and journal notes are not cp1252."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            continue
+
+
 def main(argv: list[str] | None = None) -> int:
+    _utf8_stdio()
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(HELP.strip())

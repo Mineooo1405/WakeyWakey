@@ -308,11 +308,24 @@ def normalize_spec(config: dict[str, Any], spec: dict[str, Any], *,
     job_id = str(spec.get("job_id") or "").strip() or new_job_id(config["project"], now=now)
     if not job_id or "/" in job_id or job_id in (".", ".."):
         raise QueueError(f"bad job_id {job_id!r}")
+    # submit-time expectation: free text for the checkpoint digest and the wall
+    # time the job is expected to take (the clock fallback of the checkpoint)
+    expect = " ".join(str(spec.get("expect") or "").split())[:400]
+    expect_min = spec.get("expect_min")
+    if expect_min is not None:
+        try:
+            expect_min = float(expect_min)
+        except (TypeError, ValueError) as err:
+            raise QueueError(f"spec.expect_min must be a number, got {expect_min!r}") from err
+        if not (0 < expect_min <= 10080):
+            raise QueueError("spec.expect_min must be between 0 and 10080 minutes")
     return {
         "job_id": job_id,
         "project": config["project"],
         "name": name,
         "family": family,
+        "expect": expect,
+        "expect_min": expect_min,
         "chain": chain,
         "deps": deps,
         "image": project.image_for(config, family),

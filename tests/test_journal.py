@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -65,6 +68,16 @@ def test_note_without_pending_uses_the_last_seq(wakey_home: Path):
     assert row["seq"] == 5
 
 
+def test_note_without_a_session_finds_the_batch_that_carried_the_job(wakey_home: Path):
+    """The MCP server has no session id, so the note takes its seq from the batch file."""
+    journal.write_pending("session-other", {"e_both_s0": {"seq": 21, "rule": "container_exited",
+                                                          "label": "unknown_failure"}})
+    row = journal.note("e_both_s0", "found through the pending file")
+    assert row["seq"] == 21
+    entries = journal.entries("e_both_s0")
+    assert entries[0]["seq"] == "21" and entries[0]["rule"] == "container_exited"
+
+
 def test_note_text_is_redacted_and_capped(wakey_home: Path):
     row = journal.append("e_both_s0", seq=1, kind="note", text="token hf_abcdefghijklmnopqrstuvwx")
     assert "hf_<redacted>" in row["text"]
@@ -98,6 +111,19 @@ def test_render_and_index_commands(wakey_home: Path, capsys):
     assert cli.cmd_journal(["--index"]) == 0
     assert "seq=9" in capsys.readouterr().out
     assert cli.cmd_journal(["../bad"]) == 2
+
+
+def test_journal_prints_non_ascii_under_a_cp1252_console(wakey_home: Path):
+    """A Vietnamese note must not crash the CLI when the console is cp1252."""
+    journal.append("e_both_s0", seq=1, kind="note", text="kết quả ệ, giữ nguyên")
+    src = Path(__file__).resolve().parents[1] / "src"
+    env = dict(os.environ, WAKEY_HOME=str(wakey_home), PYTHONPATH=str(src),
+               PYTHONIOENCODING="cp1252")
+    done = subprocess.run([sys.executable, "-m", "wakey", "journal", "e_both_s0"],
+                          capture_output=True, text=True, encoding="utf-8", env=env,
+                          cwd=str(Path(__file__).resolve().parents[1]))
+    assert done.returncode == 0, done.stderr
+    assert "kết quả" in done.stdout
 
 
 def test_python_and_plugin_redaction_agree():

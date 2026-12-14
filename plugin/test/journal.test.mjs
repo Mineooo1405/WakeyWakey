@@ -200,6 +200,31 @@ test('a coalesced wake copies the one note it got to the other jobs', async () =
   assert.match(copied, /shared decision/)
 })
 
+test('a second wake inside the grace window does not cancel the first auto entry', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent('busy', ['handled the first', 'handled the second'])
+  const agents = new Map([['session-a', agent]])
+  const clock = makeClock()
+  const bridge = makeBridge(home, agents, { now: clock.now })
+  bridge.ingest(makeEvent('session-a', 'e_both_s0', { seq: 10 }))
+  bridge.pump()
+  await waitFor(() => agent.received.length === 1)
+  clock.advance(2_000)
+  agent.status = 'idle'
+  bridge.ingest(makeEvent('session-a', 'e_both_s1', { seq: 11 }))
+  agent.status = 'busy'
+  bridge.pump()
+  await waitFor(() => agent.received.length === 2)
+  assert.equal(bridge.state.journalPending.length, 2)
+  agent.status = 'idle'
+  clock.advance(30_000)
+  bridge.lastJournalSweep = 0
+  bridge.pump()
+  assert.match(fs.readFileSync(jobPath(home, 'e_both_s0'), 'utf8'), /kind=auto/)
+  assert.match(fs.readFileSync(jobPath(home, 'e_both_s1'), 'utf8'), /kind=auto/)
+  assert.equal(bridge.state.journalPending.length, 0)
+})
+
 test('writePending and copyNote keep the shared format', () => {
   const home = tmpHome()
   writePending({ home, session: 'session-a', jobs: { e_both_s0: { seq: 9, rule: 'r', label: 'l' } }, steered: true, now: 1797000000000 })

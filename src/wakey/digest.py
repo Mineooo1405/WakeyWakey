@@ -347,6 +347,30 @@ def _monitor_headline(event: dict[str, Any]) -> str:
     if rule == "results_ready":
         globs = ", ".join(_one_line(g, 80) for g in (evidence.get("globs") or []))
         return f"[wakey] results_ready: {evidence.get('count')} new file(s) under {globs}"
+    if rule == "checkpoint":
+        data = evidence or {}
+        job = _one_line(data.get("job") or event.get("job_name") or "", 60)
+        if str(event.get("label") or "") == "nan_loss":
+            return (f"[wakey] nan_loss {job or '?'} at step {data.get('step')}: "
+                    f"loss is {data.get('loss')}")
+        percent = data.get("percent")
+        share = (f"{percent:.0f}%" if isinstance(percent, (int, float))
+                 else "progress unknown")
+        steps = ""
+        if data.get("total_steps"):
+            steps = f" ({int(data.get('step') or 0)}/{int(data.get('total_steps'))} steps)"
+        loss = ""
+        if data.get("loss") is not None:
+            loss = f", loss {data.get('loss')}"
+            if data.get("loss_trend") and data.get("loss_trend") != "unknown":
+                loss += f" ({data.get('loss_trend')})"
+        eta = ""
+        if isinstance(data.get("eta_s"), (int, float)):
+            eta = f", ETA {_minutes(float(data['eta_s']) / 60.0)} min"
+        source = ""
+        if data.get("percent_source") == "clock":
+            source = " [from expect_min]"
+        return f"[wakey] checkpoint {job or '?'}: {share}{steps}{loss}{eta}{source}"
     return f"[wakey] {rule}: {_one_line(event.get('label') or '')}".rstrip()
 
 

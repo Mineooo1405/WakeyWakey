@@ -31,7 +31,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from wakey import events, guard, monitor, preflight, project, queue, state
+from wakey import checkpoint, events, guard, monitor, preflight, project, queue, state
 from wakey.util import pid_alive, proc_start, read_json, write_json
 
 SHADOW_REASON = "shadow mode: decisions only"
@@ -50,6 +50,11 @@ class DaemonStopped(RuntimeError):
 
 def _wall_clock() -> float:
     return time.time()
+
+
+def checkpoint_one_line(value: Any, limit: int = 200) -> str:
+    """The submit-time expectation, on one line, for the checkpoint digest."""
+    return " ".join(str(value or "").split())[:limit]
 
 
 def _sleep(seconds: float) -> None:
@@ -74,14 +79,17 @@ def _shell(script: str) -> "tuple[int, str, str]":
 class DaemonState:
     """Small, persisted tick memory: card polls, reserved sets, warned keys."""
 
-    FIELDS = ("polls", "cards", "ticks", "skipped", "decisions", "last_summary_at")
+    FIELDS = ("polls", "cards", "free_cards", "ticks", "skipped", "decisions",
+              "checkpointed", "last_summary_at")
 
     def __init__(self) -> None:
         self.polls: dict[str, int] = {}
         self.cards: list[dict[str, Any]] = []
+        self.free_cards: list[int] = []
         self.ticks = 0
         self.skipped: dict[str, str] = {}
         self.decisions: dict[str, str] = {}
+        self.checkpointed: dict[str, str] = {}
         self.last_summary_at = 0.0
 
     def load(self, data: dict[str, Any]) -> None:
@@ -90,9 +98,13 @@ class DaemonState:
         self.polls = {str(key): int(value) for key, value in (data.get("polls") or {}).items()
                       if isinstance(value, int)}
         self.cards = list(data.get("cards") or [])
+        self.free_cards = [int(item) for item in (data.get("free_cards") or [])
+                           if isinstance(item, (int, str)) and str(item).isdigit()]
         self.ticks = int(data.get("ticks") or 0)
         self.skipped = {str(k): str(v) for k, v in (data.get("skipped") or {}).items()}
         self.decisions = {str(k): str(v) for k, v in (data.get("decisions") or {}).items()}
+        self.checkpointed = {str(k): str(v)
+                             for k, v in (data.get("checkpointed") or {}).items()}
         try:
             self.last_summary_at = float(data.get("last_summary_at") or 0.0)
         except (TypeError, ValueError):
@@ -100,7 +112,9 @@ class DaemonState:
 
     def as_dict(self) -> dict[str, Any]:
         return {"polls": self.polls, "cards": self.cards, "ticks": self.ticks,
+                "free_cards": self.free_cards,
                 "skipped": self.skipped, "decisions": self.decisions,
+                "checkpointed": self.checkpointed,
                 "last_summary_at": self.last_summary_at}
 
 
@@ -115,6 +129,7 @@ class Daemon:
                  runner: monitor.Runner | None = None,
                  shell: Callable[[str], "tuple[int, str, str]"] | None = None,
                  read_text: Callable[[str], "str | None"] | None = None,
+                 log_tail: Callable[[str], str] | None = None,
                  emit: Callable[[dict[str, Any]], None] | None = None,
                  clock: Callable[[], float] | None = None,
                  sleep: Callable[[float], None] | None = None):
@@ -127,6 +142,7 @@ class Daemon:
         self.runner = runner or monitor.Runner()
         self.shell = shell or _shell
         self.read_text = read_text or _read_text
+        self.log_tail = log_tail or checkpoint.read_tail
         self.emit = emit or self._default_emit
         self.clock = clock or _wall_clock
         self.sleep = sleep or _sleep
@@ -214,6 +230,8 @@ class Daemon:
             emitted.extend(self._reconcile(now))
         # 3. docker ps already happened inside the monitor tick; adopt what it saw
         self._adopt(now, list(self.monitor.state.containers))
+        # 3b. one mid-job checkpoint per job: the log says how far it got
+        self._checkpoint(now)
         # 4. read-only GPU snapshot, then the dispatch decision
         cards = preflight.gpu_state(self.shell)
         self._update_polls(cards)
@@ -288,7 +306,19 @@ class Daemon:
             gpus = [int(item) for item in (row.get("gpus") or [])]
             base = {"job": job, "gpus": gpus}
             if row.get("shadow"):
-                out.append({**base, "action": "wait", "reason": "shadow"})
+                # A shadow row is never dispatched, but its first eligible scan is
+                # recorded as a would_launch: that is the line the watcher's real
+                # launch is paired with when the shadow window is evaluated.  The
+                # watcher gives every job a card, so the row is eligible only when
+                # at least one card is free, and the decision carries that free set.
+                reason = "shadow"
+                if self._deps_block(row, status_by_id) or active >= limit or not free:
+                    out.append({**base, "action": "wait", "reason": reason,
+                                "shadow": True})
+                    continue
+                active += 1
+                out.append({**base, "action": "launch", "reason": reason,
+                            "shadow": True})
                 continue
             blocked = self._deps_block(row, status_by_id)
             if blocked:
@@ -330,13 +360,24 @@ class Daemon:
     def _log_decisions(self, now: float, decisions: list[dict[str, Any]],
                        rows: list[dict[str, Any]], cards: list[dict[str, Any]]) -> None:
         """Log a decision only when it changes for that job, plus one summary per hour."""
+        free = sorted(self._free_cards(cards))
+        scan = self.state.ticks + 1
+        if free != sorted(int(item) for item in self.state.free_cards):
+            self.state.free_cards = list(free)
+            queue.append_log(self.project, "cards", free=free,
+                             used=sum(1 for card in cards if card.get("procs")),
+                             scan=scan, shadow=self.shadow, daemon=self.job_id)
         seen: set[str] = set()
         changed = 0
         for decision in decisions:
             job = str(decision["job"])
             seen.add(job)
-            key = "%s|%s|%s" % (decision["action"], decision["reason"],
-                                ",".join(str(item) for item in decision["gpus"]))
+            if decision.get("shadow"):
+                # one would_launch per shadow row, whatever the free set was
+                key = "shadow|%s" % decision["action"]
+            else:
+                key = "%s|%s|%s" % (decision["action"], decision["reason"],
+                                    ",".join(str(item) for item in decision["gpus"]))
             if self.state.decisions.get(job) == key:
                 continue
             self.state.decisions[job] = key
@@ -344,6 +385,8 @@ class Daemon:
             queue.append_log(self.project,
                              "would_launch" if decision["action"] == "launch" else "would_wait",
                              job=job, gpus=decision["gpus"], reason=decision["reason"],
+                             cards=free if decision.get("shadow") else None,
+                             scan=scan,
                              shadow=self.shadow, daemon=self.job_id)
         for job in list(self.state.decisions):
             if job not in seen:
@@ -355,7 +398,90 @@ class Daemon:
         queue.append_log(self.project, "summary", daemon=self.job_id, shadow=self.shadow,
                          detail=f"rows={len(rows)} shadow_rows={shadow_rows} "
                                 f"active={self._active(rows)} "
-                                f"free={sorted(self._free_cards(cards))} changed={changed}")
+                                f"free={free} changed={changed}")
+
+    # -- checkpoint --------------------------------------------------------
+
+    def _checkpoint(self, now: float) -> list[dict[str, Any]]:
+        """One wake per running job at a quarter of its expected wall time.
+
+        Progress comes from the family's ``progress_regex`` over the job log; a
+        family without one falls back to the clock against ``expect_min``.  A
+        nan/inf loss wakes at once.  Shadow mode only records ``would_checkpoint``.
+        """
+        migration = self.config.get("migration") or {}
+        glob = str(migration.get("job_log_glob") or "")
+        if not glob:
+            return []
+        target = str((self.config.get("monitor") or {}).get("target") or "")
+        fired: list[dict[str, Any]] = []
+        for row in queue.all_rows(self.project):
+            job = str(row.get("job_id") or "")
+            name = str(row.get("name") or "")
+            if str(row.get("status")) not in ACTIVE or row.get("shadow") or not job:
+                continue
+            if job in self.state.checkpointed or name.startswith("smoke_"):
+                continue
+            try:
+                expect_min = float(row.get("expect_min") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if expect_min <= checkpoint.MIN_EXPECT_MIN:
+                continue
+            family = project.family_for(self.config, row.get("family"))
+            entry = (self.config.get("families") or {}).get(family) or {}
+            try:
+                pattern = checkpoint.compile_progress(str(entry.get("progress_regex") or ""))
+            except checkpoint.CheckpointError as exc:
+                self._log_skip(job, str(exc))
+                continue
+            text = self.log_tail(glob.format(job=name))
+            points = checkpoint.parse_points(text.splitlines(), pattern)
+            started = row.get("started_at")
+            try:
+                elapsed = max(0.0, now - float(started))
+            except (TypeError, ValueError):
+                elapsed = 0.0
+            summary = checkpoint.summarise(points, total_steps=entry.get("total_steps"),
+                                           expect_min=expect_min, elapsed_s=elapsed)
+            kind = checkpoint.should_fire(
+                summary, bad_loss=checkpoint.is_bad_loss(summary.get("loss")))
+            if not kind:
+                continue
+            self.state.checkpointed[job] = kind
+            event = {
+                "rule": "checkpoint",
+                "label": "nan_loss" if kind == "nan" else "checkpoint",
+                "target": target,
+                "project": self.project,
+                "monitor_id": self.job_id,
+                "job_name": name,
+                "expect": checkpoint_one_line(row.get("expect")),
+                "evidence": {**summary, "job": name, "expect": checkpoint_one_line(
+                    row.get("expect"))},
+            }
+            if self.shadow:
+                queue.append_log(self.project, "would_checkpoint", job=job,
+                                 reason=kind, percent=summary.get("percent"),
+                                 percent_source=summary.get("percent_source"),
+                                 eta_min=(summary.get("eta_s") or 0) / 60.0 or None,
+                                 expect_min=expect_min, scan=self.state.ticks + 1,
+                                 shadow=True, daemon=self.job_id)
+                self._log_skip(job, f"shadow: would_checkpoint reason={kind}")
+                continue
+            self.emit(event)
+            guard.audit("checkpoint", f"job={job} reason={kind}")
+            queue.append_log(self.project, "checkpoint", job=job, reason=kind,
+                             percent=summary.get("percent"), daemon=self.job_id)
+            fired.append(event)
+        return fired
+
+    def _log_skip(self, job: str, reason: str) -> None:
+        try:
+            queue.append_log(self.project, "checkpoint-skip", job=job, reason=reason,
+                             daemon=self.job_id)
+        except OSError:  # pragma: no cover - defensive
+            pass
 
     # -- adopt -------------------------------------------------------------
 

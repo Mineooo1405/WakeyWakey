@@ -210,6 +210,31 @@ def pending_jobs(session_id: str) -> dict[str, dict[str, Any]]:
     return jobs if isinstance(jobs, dict) else {}
 
 
+def find_pending(job: str) -> dict[str, Any]:
+    """The newest pending batch that covers ``job``, whatever session wrote it.
+
+    The MCP server is one Host-level process, so it has no session id of its own;
+    the plugin records the batch per session, and this lookup finds the wake that
+    carried the job.
+    """
+    best: dict[str, Any] = {}
+    try:
+        files = sorted(pending_path("_").parent.glob("*.json"),
+                       key=lambda path: path.stat().st_mtime, reverse=True)
+    except OSError:
+        return {}
+    for path in files:
+        raw = read_json(path, {}) or {}
+        jobs = raw.get("jobs") if isinstance(raw, dict) else None
+        if not isinstance(jobs, dict) or job not in jobs:
+            continue
+        entry = dict(jobs[job]) if isinstance(jobs[job], dict) else {}
+        entry.setdefault("session", raw.get("session") or path.stem)
+        entry.setdefault("steered", bool(raw.get("steered")))
+        return entry
+    return best
+
+
 def write_pending(session_id: str, jobs: dict[str, Any], *, steered: bool = False,
                   when: float | None = None) -> Path:
     path = pending_path(session_id)
@@ -239,6 +264,11 @@ def note(job: str, text: str, *, session: str = "", seq: int | None = None,
     if not str(text or "").strip():
         raise JournalError("text is required: result, decision, next step")
     pending = pending_jobs(session)
+    if job not in pending:
+        found = find_pending(job)
+        if found:
+            pending = dict(pending)
+            pending[job] = found
     known = known_jobs()
     if job not in pending and job not in known:
         valid = sorted(set(pending) | set(known))[:20]

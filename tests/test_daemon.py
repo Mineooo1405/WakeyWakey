@@ -233,11 +233,65 @@ def test_a_gpu_job_without_an_approved_plan_waits_with_reason_plan():
     assert "would_launch" not in log_actions()
 
 
-def test_a_shadow_row_is_never_dispatchable():
+def test_a_shadow_row_is_never_dispatchable_but_its_would_launch_is_logged():
     row("dense-shadow-smoke", name="smoke", status="pending", shadow=True)
     inst = make(config())
+    inst.tick()  # first scan: the 2-poll free-card rule has not confirmed a card yet
     decisions = inst.tick()
-    assert [(item["action"], item["reason"]) for item in decisions] == [("wait", "shadow")]
+    assert [(item["action"], item["reason"]) for item in decisions] == [("launch", "shadow")]
+    would = [line for line in log_rows() if line["action"] == "would_launch"]
+    assert [(line["job"], line["reason"], line["cards"]) for line in would] == [
+        ("dense-shadow-smoke", "shadow", [0, 1, 2, 3])]
+    # the tick after it must not log the same shadow launch again
+    inst.tick()
+    assert len([line for line in log_rows() if line["action"] == "would_launch"]) == 1
+
+
+def _pair_shadow_launches(rows: list[dict], launches: list[dict]) -> list[dict]:
+    """Pair each shadow row's first would_launch with the watcher's launch of that job."""
+    first: dict[str, dict] = {}
+    for line in rows:
+        if line.get("action") == "would_launch" and line.get("job") not in first:
+            first[line["job"]] = line
+    pairs = []
+    for launch in launches:
+        picked = first.get(f"dense-shadow-{launch['name']}")
+        pairs.append({
+            "name": launch["name"],
+            "found": picked is not None,
+            "gap_scans": (launch["scan"] - picked["scan"]) if picked else None,
+            "same_card": bool(picked) and launch["card"] in picked["cards"],
+            "cards": picked["cards"] if picked else [],
+        })
+    return pairs
+
+
+def test_a_watcher_launch_pairs_with_its_shadow_would_launch():
+    texts = {"/runlogs/watcher.plan": "smoke\nencode\n"}
+    inst = make(config(), texts=texts)
+    for _ in range(3):  # mirror on the first tick, then the 2-poll free-card rule
+        inst.tick()
+    assert {line["action"] for line in log_rows()} >= {"shadow-add", "would_launch"}
+    first_scan = min(line["scan"] for line in log_rows() if line["action"] == "would_launch")
+    inst.tick()
+    rows = log_rows()
+    launches = [{"name": "smoke", "scan": first_scan + 2, "card": 3}]
+    pairs = _pair_shadow_launches(rows, launches)
+    assert pairs == [{"name": "smoke", "found": True, "gap_scans": 2, "same_card": True,
+                      "cards": [0, 1, 2, 3]}]
+    # a launch on a card the decision did not see as free is a mismatch, not a pass
+    odd = _pair_shadow_launches(rows, [{"name": "smoke", "scan": first_scan + 2, "card": 9}])
+    assert odd[0]["same_card"] is False
+
+
+def test_the_cards_line_is_logged_only_when_the_free_set_changes():
+    inst = make(config())
+    inst.tick()
+    inst.tick()
+    cards = [line for line in log_rows() if line["action"] == "cards"]
+    assert [line["free"] for line in cards] == [[0, 1, 2, 3]]
+    inst.tick()
+    assert len([line for line in log_rows() if line["action"] == "cards"]) == 1
 
 
 def test_dependencies_and_blocked_rows_wait_with_their_own_reason():
@@ -704,3 +758,97 @@ def test_derived_rules_read_a_removed_container_from_the_status_file(tmp_path):
     assert event["evidence"]["status"] == "failed"
     assert event["job"] == "grid_x"
     assert "status_file" in event["source"]
+
+# -- mid-job checkpoint ------------------------------------------------------
+
+STEP_RE = (r"^step (?P<step>\d+) loss (?P<loss>[-\w.+eE]+) .*step_s (?P<step_s>[\d.]+) "
+           r".*peak (?P<peak>[\d.]+) GB .*t=(?P<elapsed>\d+)s")
+
+
+def checkpoint_config(tmp_path, *, total=1500, regex=STEP_RE):
+    families = {"default": {"timeout_min": 60, "output_gb": 5,
+                            "progress_regex": regex, "total_steps": total},
+                "smoke": {"timeout_min": 20, "output_gb": 2}}
+    migration = {"plan_file": "/runlogs/watcher.plan",
+                 "status_file": "/runlogs/queue_status.tsv",
+                 "job_log_glob": "/runlogs/jobs/{job}.log"}
+    return config(families=families, migration=migration)
+
+
+def make_checkpoint(cfg, tmp_path, *, shadow=True, emitted=None):
+    """The daemon reads its job log through the injected tail, not the real path."""
+    return daemon.Daemon("dense", cfg, {"rules": {}, "poll": 60}, job_id="d-test",
+                         shadow=shadow, runner=FakeDocker(), shell=free_cards(),
+                         read_text=lambda path: None,
+                         emit=(emitted.append if emitted is not None else (lambda event: None)),
+                         clock=daemon._wall_clock, sleep=lambda seconds: None,
+                         log_tail=lambda path: (tmp_path / path.rsplit("/", 1)[-1]).read_text(
+                             encoding="utf-8") if (tmp_path / path.rsplit("/", 1)[-1]).is_file()
+                         else "")
+
+
+def running_row(name="e_both_s0", *, expect_min=300.0, status="running"):
+    data = row(f"dense-{name}", name=name, status=status, family="default")
+    data = {**data, "started_at": 0.0, "expect_min": expect_min,
+            "expect": "eval qf on 1e4"}
+    queue.write_row(data)
+    return data
+
+
+def step_line(step, loss="2.1"):
+    return f"step {step} loss {loss} gold_in_band 98 masked 1 step_s 55.79 peak 22.8 GB t=1s"
+
+
+def test_checkpoint_records_a_would_checkpoint_at_a_quarter_in_shadow_mode(tmp_path):
+    cfg = checkpoint_config(tmp_path)
+    running_row()
+    (tmp_path / "e_both_s0.log").write_text(
+        "\n".join(step_line(step) for step in (10, 200, 400)) + "\n", encoding="utf-8")
+    inst = make_checkpoint(cfg, tmp_path)
+    inst.tick()
+    logged = [line for line in log_rows() if line["action"] == "would_checkpoint"]
+    assert len(logged) == 1
+    assert logged[0]["job"] == "dense-e_both_s0" and logged[0]["reason"] == "pace"
+    assert logged[0]["percent"] == pytest.approx(26.666, rel=1e-3)
+    assert logged[0]["percent_source"] == "steps"
+    inst.tick()
+    assert len([line for line in log_rows() if line["action"] == "would_checkpoint"]) == 1
+
+
+def test_checkpoint_wakes_at_once_when_the_loss_is_nan(tmp_path):
+    cfg = checkpoint_config(tmp_path)
+    running_row()
+    (tmp_path / "e_both_s0.log").write_text(step_line(5, "nan") + "\n", encoding="utf-8")
+    emitted: list[dict] = []
+    inst = make_checkpoint(cfg, tmp_path, shadow=False, emitted=emitted)
+    inst.tick()
+    events = [event for event in emitted if event.get("rule") == "checkpoint"]
+    assert len(events) == 1
+    assert events[0]["label"] == "nan_loss"
+    assert events[0]["job_name"] == "e_both_s0"
+    assert events[0]["evidence"]["expect"] == "eval qf on 1e4"
+    from wakey import digest
+    head = digest.render_monitor_event({**events[0], "project": "dense"}).splitlines()[0]
+    assert head == "[wakey] nan_loss e_both_s0 at step 5.0: loss is nan"
+
+
+def test_checkpoint_skips_smoke_jobs_and_short_expectations(tmp_path):
+    cfg = checkpoint_config(tmp_path)
+    running_row("smoke_x", expect_min=300.0)
+    running_row("e_both_s1", expect_min=30.0)
+    for name in ("smoke_x", "e_both_s1"):
+        (tmp_path / f"{name}.log").write_text(step_line(1400) + "\n", encoding="utf-8")
+    make_checkpoint(cfg, tmp_path).tick()
+    assert [line for line in log_rows() if line["action"] == "would_checkpoint"] == []
+
+
+def test_checkpoint_falls_back_to_the_clock_without_a_progress_regex(tmp_path):
+    cfg = checkpoint_config(tmp_path, regex="")
+    data = running_row(expect_min=60.0)
+    data = {**data, "started_at": daemon._wall_clock() - 1000.0}
+    queue.write_row(data)
+    make_checkpoint(cfg, tmp_path).tick()
+    logged = [line for line in log_rows() if line["action"] == "would_checkpoint"]
+    assert len(logged) == 1
+    assert logged[0]["percent_source"] == "clock"
+    assert logged[0]["reason"] == "pace"

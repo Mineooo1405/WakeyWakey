@@ -263,6 +263,18 @@ and the lease. Every stream line carries `daemon_heartbeat_age_s`; the laptop
 plugin raises `daemon_dead` after three polls above three intervals, because a
 dead process cannot report its own death.
 
+### 3a. Shadow logging (phase 3a)
+
+In shadow mode the daemon never launches, so the log must still be pair-able with
+what the watcher does later. For every mirrored row it writes **one**
+`would_launch` at the row's first eligible scan — the scan where a real row with
+that position would have been dispatched — carrying `cards` (the free set at that
+scan), `scan` (the tick number) and `reason=shadow`. A separate `cards` line is
+written only when the free-card set changes, so the scan-by-scan card state can be
+reconstructed without an hourly summary. This is what makes the 3b criteria
+checkable: a watcher launch pairs with the shadow row of the same job, on a card
+in `cards`, within a bounded number of scans.
+
 ## 4. GPU policy on a shared server
 
 For every `ready` GPU job, in order:
@@ -393,7 +405,27 @@ Superseded and never allowed: `colbert-quest:v1`–`v5`.
 | `preflight_failed` | one wake, report-only, no playbook | same |
 | chain finished | — | one wake with the member table |
 | `queue_empty`, `stall`, `disk_low`, `oom_killed`, `restarting`, `daemon_dead` | unchanged rules | unchanged rules |
+| `checkpoint` (one per job) | one wake at 25 % of the expected wall time | same |
 | playbook `fix_and_rerun` | applies as today (import_error, missing_file, hf_offline_cache_miss; ≤ 2 attempts per job+label, ≤ 2 automatic reruns across labels) | same |
+
+### 7a. Mid-job checkpoint
+
+One wake per job, once, at about a quarter of the way in — early enough to stop a
+job that is going nowhere, late enough that the log says something real.
+
+- Progress comes from the family's `progress_regex` over the job log
+  (`runlogs/jobs/<job>.log`), with named groups `step` (required), `loss`,
+  `step_s`, `peak`, `elapsed`, `total`. `total_steps` in the family config, or a
+  `total` group in the log, gives the percentage; without either the elapsed time
+  against `expect_min` is used and the digest says `[from expect_min]`.
+- The digest carries percent, step/total, loss first/current/min and the trend over
+  the last ten points, step time, ETA and peak memory, plus the submit-time
+  `--expect` text.
+- A nan/inf loss fires immediately as `nan_loss`, whatever the percent.
+- Only jobs with `expect_min > 30`, never `smoke_*`; the shadow daemon only writes
+  `would_checkpoint` (job, reason, percent, percent source, ETA) to `queue.log`.
+- Fire state is one entry per job in the daemon state file, so a restart does not
+  repeat a checkpoint.
 
 - Coalescing stays: events within `coalesceSeconds` become one message, one block
   per event, digest first.
