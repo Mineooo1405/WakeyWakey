@@ -45,13 +45,15 @@ def ok(out: str = "") -> subprocess.CompletedProcess:
 
 
 def inspect_line(running: bool = True, *, status: str | None = None,
-                 exit_code: int = 0) -> str:
+                 exit_code: int = 0, devices: list[str] | None = None,
+                 started: str = STARTED) -> str:
     if status is None:
         status = "running" if running else "exited"
+    requests = json.dumps([{"DeviceIDs": list(devices)}]) if devices else "[]"
     return "|".join([
         "/var/log/x.log", "true" if running else "false", json.dumps(status),
-        "false", "false", STARTED, json.dumps(exit_code),
-        "0001-01-01T00:00:00Z", "[]", "[]", "cid-1",
+        "false", "false", started, json.dumps(exit_code),
+        "0001-01-01T00:00:00Z", requests, "[]", "cid-1",
     ])
 
 
@@ -1484,3 +1486,19 @@ def test_a_restart_does_not_repeat_a_checkpoint(tmp_path):
     build("d-second").tick()
     second = [line for line in log_rows() if line["action"] == "would_checkpoint"]
     assert len(second) == 1, "a restarted daemon repeated the same checkpoint"
+
+
+def test_an_adopted_row_records_the_card_and_the_container_start():
+    """The es750c report needs the card each container holds, not an empty list."""
+    cfg = es750c_config()
+    docker = FakeDocker()
+    docker.names = ["da_es750c_s2"]
+    docker.inspect = {"da_es750c_s2": inspect_line(
+        running=True, devices=["2"], started="2026-12-14T06:55:04.303136792Z")}
+    inst = make(cfg, docker=docker)
+    inst.tick()
+    row_after = queue.all_rows("dense")[0]
+    assert row_after["gpus"] == [2]
+    assert row_after["family"] == "es750c"
+    assert row_after["started_at"] == pytest.approx(
+        monitor.parse_started_at("2026-12-14T06:55:04.303136792Z"), rel=1e-9)

@@ -685,6 +685,7 @@ class Monitor:
         matching = select_containers(names, self.config.get("name_regex", ""),
                                      list(self.config.get("exclude") or []))
         self.state.containers = matching
+        self.last_infos: dict[str, dict[str, Any]] = {}
         emitted: list[dict[str, Any]] = []
         emitted.extend(self._check_container_exited(now, matching))
         infos: dict[str, dict[str, Any]] = {}
@@ -725,6 +726,9 @@ class Monitor:
         self.episodes.keep_only("stall", set(infos))
         self.episodes.keep_only("early_error", live_ids)
 
+        # The daemon adopts rows from the same tick's inspect output (v8): the card
+        # a container was launched on is what the report needs to show.
+        self.last_infos = infos
         self._save(now)
         self.episodes.save()
         meta = state.load_meta(self.directory)

@@ -1069,8 +1069,24 @@ class Daemon:
                 continue
             family, matched = project.family_for_name(self.config, job)
             self._note_family(job, family, matched)
+            # What the container says about itself: the cards it holds and when it
+            # really started (an adopted row otherwise records today's adoption).
+            info = (getattr(self.monitor, "last_infos", None) or {}).get(name) or {}
+            cards = monitor.mapped_gpus(info) if info else None
+            started = (monitor.parse_started_at(str(info.get("started_at") or ""))
+                       if info else None)
             row = by_container.get(name) or by_job.get(job)
             if row is not None:
+                changed = False
+                if cards is not None and list(row.get("gpus") or []) != list(cards):
+                    row["gpus"] = list(cards)
+                    changed = True
+                if started and row.get("started_at") and abs(
+                        float(row.get("started_at") or 0.0) - started) > 60:
+                    row["started_at"] = started
+                    changed = True
+                if changed and str(row.get("status")) in ACTIVE:
+                    queue.write_row(row)
                 if str(row.get("status")) not in ACTIVE:
                     row["status"] = "running"
                     row["adopted"] = True
@@ -1089,9 +1105,9 @@ class Daemon:
                 "job_id": f"{self.project}-adopted-{job}", "project": self.project,
                 "name": job, "family": family,
                 "expect_min": self._family_expect_min(family),
-                "command": [], "gpus": [], "env": {}, "status": "running",
+                "command": [], "gpus": list(cards or []), "env": {}, "status": "running",
                 "reason": "adopted running container", "container": name,
-                "shadow": False, "adopted": True, "started_at": now,
+                "shadow": False, "adopted": True, "started_at": started or now,
                 "submitted_at": queue.iso(now), "history": [{"at": queue.iso(now),
                                                              "status": "running",
                                                              "reason": "adopted"}],
