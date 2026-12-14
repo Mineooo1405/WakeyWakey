@@ -637,6 +637,51 @@ function daemon(extra = {}) {
     pid_alive: true, started_at: 1796950000, age_s: 10, target: 'session:s1', ...extra }
 }
 
+test('a planned stop is an info line, not a daemon_dead wake', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const lines = []
+  const bridge = makeBridge(home, new Map([['s1', agent]]),
+    { log: (line) => lines.push(line) })
+  bridge.start()
+  try {
+    bridge.observeKeepalive('lab', keepalive([
+      daemon({ id: 'd-old', started_at: 1796950000, status: 'stopped', age_s: 400,
+        pid_alive: false }),
+      daemon({ id: 'd-new', started_at: 1796950800, status: 'running', age_s: 20 }),
+    ]))
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.equal(agent.received.length, 0)
+    const log = lines.join('\n')
+    assert.match(log, /daemon dense d-old: planned stop \(status=stopped\)/)
+    assert.match(log, /replacement d-new/)
+    assert.match(log, /no wake/)
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('an incarnation superseded in the same heartbeat never wakes', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const lines = []
+  const bridge = makeBridge(home, new Map([['s1', agent]]),
+    { log: (line) => lines.push(line) })
+  bridge.start()
+  try {
+    bridge.observeKeepalive('lab', keepalive([
+      daemon({ id: 'd-old', started_at: 1796950000, age_s: 400 }),
+      daemon({ id: 'd-new', started_at: 1796950800, age_s: 20 }),
+    ]))
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.equal(agent.received.length, 0)
+    const log = lines.join('\n')
+    assert.match(log, /superseded in this heartbeat; replacement d-new/)
+  } finally {
+    bridge.stop()
+  }
+})
+
 test('a fresh daemon heartbeat sends nothing', async () => {
   const home = tmpHome()
   const agent = new FakeAgent()
@@ -714,4 +759,3 @@ test('a stale daemon for a workspace with no live session is held and delivered 
     bridge.stop()
   }
 })
-

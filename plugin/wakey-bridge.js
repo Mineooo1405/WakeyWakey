@@ -710,6 +710,21 @@ export class WakeyBridge {
   observeKeepalive(remote, event) {
     const daemons = Array.isArray(event && event.daemons) ? event.daemons : []
     if (daemons.length === 0) return
+    // The newest incarnation per project is the only one that can be dead. An
+    // older entry in the same payload is either a planned stop that already
+    // wrote status=stopped, or an incarnation a newer one has replaced; waking
+    // for it would report a restart the user asked for as a failure.
+    const newest = new Map()
+    for (const candidate of daemons) {
+      if (!candidate || typeof candidate !== 'object') continue
+      const name = typeof candidate.project === 'string' ? candidate.project : ''
+      if (!name) continue
+      const started = Number(candidate.started_at)
+      const seen = newest.get(name)
+      if (!seen || (Number.isFinite(started) && started >= Number(seen.started_at || 0))) {
+        newest.set(name, candidate)
+      }
+    }
     let lock = null
     try {
       // the same state file the pump uses: queue under the lock, or retry on the
@@ -725,6 +740,22 @@ export class WakeyBridge {
         const age = Number(daemon.age_s)
         if (!project || !Number.isFinite(poll) || poll <= 0 || !Number.isFinite(age)) continue
         const key = `${remote || 'local'}:${project}:${daemon.started_at ?? ''}`
+        const current = newest.get(project)
+        const stopped = String(daemon.status || '') === 'stopped'
+        const superseded = Boolean(current) && current !== daemon
+        if (stopped || superseded) {
+          if (!this.state.daemonAlerts[key]) {
+            this.state.daemonAlerts[key] = this.now()
+            const replacement = stopped || superseded ? current : null
+            const named = replacement && replacement !== daemon
+              ? `${replacement.id || `started ${replacement.started_at}`} (pid ${replacement.pid})`
+              : 'none yet'
+            const why = stopped ? 'planned stop (status=stopped)' : 'superseded in this heartbeat'
+            this._log(`daemon ${project} ${daemon.id || daemon.started_at}: ${why}; `
+              + `replacement ${named}; no wake`)
+          }
+          continue
+        }
         if (age <= 3 * poll) {
           delete this.state.daemonAlerts[key]
           continue

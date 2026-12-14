@@ -1,4 +1,4 @@
-"""Mid-job checkpoint: progress parsing, loss summary, and the fire rule."""
+﻿"""Mid-job checkpoint: progress parsing, loss summary, and the fire rule."""
 from __future__ import annotations
 
 import math
@@ -84,3 +84,23 @@ def test_nan_loss_point_is_kept_as_nan():
     lines = [LINE.replace("loss 2.16244", "loss nan")]
     points = checkpoint.parse_points(lines, checkpoint.compile_progress(REGEX))
     assert math.isnan(points[0]["loss"])
+
+HEADER = ("E_ARM_START e_both_s0 spec=qwen3-embedding-0.6b init=x steps=1500 "
+          "lr=1e-5 tau=0.05 arm=both seed=0")
+
+
+def test_header_total_reads_the_jobs_own_step_count():
+    assert checkpoint.header_total([HEADER]) == 1500
+    assert checkpoint.header_total(["optimiser AdamW; schedule steps 750 "
+                                    "warmup 75 over 750 run steps"]) == 750
+    assert checkpoint.header_total(["step 5 loss 2.0 step_s 1 peak 2 GB t=5s"]) is None
+
+
+def test_header_total_beats_the_configured_total():
+    lines = [HEADER] + [LINE.replace("step 730", "step 188")]
+    points = checkpoint.parse_points(lines, checkpoint.compile_progress(REGEX))
+    summary = checkpoint.summarise(points, total_steps=1500, header_steps=750)
+    assert summary["total_steps"] == 750
+    assert summary["percent"] == pytest.approx(100.0 * 188 / 750)
+    assert summary["percent_source"] == "steps"
+

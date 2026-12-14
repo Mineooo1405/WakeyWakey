@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import re
 import secrets
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,8 @@ from wakey.util import read_json, write_json
 
 ENV_HOME = "WAKEY_HOME"
 DEFAULT_HOME = ".wakey"
+# Overrides the install-home lookup below (tests, or a copy installed elsewhere).
+ENV_INSTALL_HOME = "WAKEY_INSTALL_HOME"
 
 ENV_MAX_WAIT = "WAKEY_MAX_WAIT"
 DEFAULT_MAX_WAIT = 50.0
@@ -21,8 +24,28 @@ DEFAULT_MAX_WAIT = 50.0
 ENV_SESSION = "DSH_SESSION_ID"
 
 
+def install_home() -> Path:
+    """The home recorded next to the installed executable.
+
+    ``WAKEY_HOME`` is set by the launcher on the server and by the dsh plugin on
+    the laptop; a bare ``wakey.exe ...`` run from any working directory has no
+    such variable.  Falling back to ``./.wakey`` then resolves against that
+    directory (a DenseAnalysis session ran ``wakey remote daemon lab`` from
+    ``D:\\workspace\\CD-QueryPredict`` and got ``unknown remote 'lab'``), so the
+    fallback is the checkout the executable lives in, never the cwd.
+    """
+    override = os.environ.get(ENV_INSTALL_HOME)
+    if override:
+        return Path(os.path.expanduser(override)).resolve()
+    exe = Path(sys.executable).resolve()
+    for parent in exe.parents:
+        if (parent / "pyproject.toml").is_file():
+            return (parent / DEFAULT_HOME).resolve()
+    return (Path.home() / DEFAULT_HOME).resolve()
+
+
 def home() -> Path:
-    raw = os.environ.get(ENV_HOME) or DEFAULT_HOME
+    raw = os.environ.get(ENV_HOME) or str(install_home())
     path = Path(os.path.expanduser(raw))
     if not path.is_absolute():
         path = Path.cwd() / path
@@ -113,6 +136,8 @@ def read_daemons(now: float | None = None) -> list[dict[str, Any]]:
         pid = data.get("pid")
         out.append({
             "project": str(data.get("project")),
+            "id": str(data.get("id") or ""),
+            "status": str(data.get("status") or ""),
             "mode": str(data.get("mode") or ""),
             "shadow": bool(data.get("shadow")),
             "poll_s": data.get("poll_s"),

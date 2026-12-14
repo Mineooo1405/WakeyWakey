@@ -24,6 +24,11 @@ FIRST_WAKE_PERCENT = 25.0
 MIN_EXPECT_MIN = 30.0
 PROGRESS_GROUPS = ("step", "loss", "step_s", "peak", "elapsed", "total")
 
+# "… steps=1500", "schedule steps 1500", "steps: 750". The job log prints the
+# real total in its header; a family's ``total_steps`` is only a fallback.
+HEADER_TOTAL_RE = re.compile(r"(?<![\w.])steps\s*[=:]?\s*(\d+)", re.IGNORECASE)
+HEADER_LINES = 60
+
 
 class CheckpointError(ValueError):
     """A progress regex or a config value cannot be used."""
@@ -42,6 +47,23 @@ def compile_progress(regex: str) -> "re.Pattern[str] | None":
         raise CheckpointError("progress_regex needs at least one named group of "
                               + ", ".join(PROGRESS_GROUPS))
     return pattern
+
+
+def header_total(lines: Iterable[str]) -> int | None:
+    """The total step count printed in a job log header, if any."""
+    for index, line in enumerate(lines):
+        if index >= HEADER_LINES:
+            break
+        found = HEADER_TOTAL_RE.search(line or "")
+        if not found:
+            continue
+        try:
+            value = int(found.group(1))
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return value
+    return None
 
 
 def _number(value: str | None) -> float | None:
@@ -105,9 +127,15 @@ def is_bad_loss(value: float | None) -> bool:
 
 
 def summarise(points: list[dict[str, Any]], *, total_steps: float | None = None,
-              expect_min: float = 0.0, elapsed_s: float = 0.0) -> dict[str, Any]:
-    """The checkpoint payload: percentage, loss summary, step time and ETA."""
-    total = total_steps
+              header_steps: float | None = None, expect_min: float = 0.0,
+              elapsed_s: float = 0.0) -> dict[str, Any]:
+    """The checkpoint payload: percentage, loss summary, step time and ETA.
+
+    ``header_steps`` (the total the job itself printed) wins over the family's
+    configured ``total_steps``: a job that runs fewer steps than its family
+    expects must still get its checkpoint at the real quarter point.
+    """
+    total = header_steps if header_steps else total_steps
     for point in reversed(points):
         if point.get("total"):
             total = float(point["total"])

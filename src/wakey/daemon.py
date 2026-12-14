@@ -537,13 +537,15 @@ class Daemon:
                 self._log_skip(job, str(exc))
                 continue
             text = self.log_tail(glob.format(job=name))
-            points = checkpoint.parse_points(text.splitlines(), pattern)
+            lines = text.splitlines()
+            points = checkpoint.parse_points(lines, pattern)
             started = row.get("started_at")
             try:
                 elapsed = max(0.0, now - float(started))
             except (TypeError, ValueError):
                 elapsed = 0.0
             summary = checkpoint.summarise(points, total_steps=entry.get("total_steps"),
+                                           header_steps=checkpoint.header_total(lines),
                                            expect_min=expect_min, elapsed_s=elapsed)
             kind = checkpoint.should_fire(
                 summary, bad_loss=checkpoint.is_bad_loss(summary.get("loss")),
