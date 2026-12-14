@@ -82,7 +82,8 @@ def test_note_text_is_redacted_and_capped(wakey_home: Path):
     row = journal.append("e_both_s0", seq=1, kind="note", text="token hf_abcdefghijklmnopqrstuvwx")
     assert "hf_<redacted>" in row["text"]
     long_row = journal.append("e_both_s0", seq=2, kind="note", text="x" * 9000)
-    assert len(long_row["text"]) == journal.MAX_NOTE
+    assert long_row["text"].endswith(" …")
+    assert len(long_row["text"]) == journal.MAX_NOTE + 2
 
 
 def test_file_rotates_and_keeps_three_generations(wakey_home: Path, monkeypatch):
@@ -130,3 +131,75 @@ def test_python_and_plugin_redaction_agree():
     samples = json.loads(FIXTURE.read_text(encoding="utf-8"))["samples"]
     for sample in samples:
         assert redact(sample["text"]) == sample["expected"], sample["text"]
+
+
+# -- a note for a job the batch file no longer holds ------------------------
+
+def _event(job: str, job_name: str = "", **fields) -> dict:
+    from wakey import events
+    return events.append_stream(job, "monitor", job_name=job_name, **fields)
+
+
+def test_note_accepts_a_remote_job_from_the_event_log(wakey_home: Path):
+    """A remote container has no laptop job dir: its event line is its fingerprint."""
+    _event("m20261214-113013-8426", "q256_romqa_1e4_005_s1", rule="container_exited",
+           label="completed", project="dense", containers=["da_q256_romqa_1e4_005_s1"])
+    row = journal.note("q256_romqa_1e4_005_s1", "dev 0.705331, test 0.705854; in the table",
+                       when=1797000000.0)
+    assert row["kind"] == "note" and row["path"].endswith("q256_romqa_1e4_005_s1.md")
+    text = Path(row["path"]).read_text(encoding="utf-8")
+    assert "rule=container_exited" in text and "label=completed" in text
+    assert "kind=note" in text
+
+
+def test_note_survives_a_newer_pending_batch(wakey_home: Path):
+    """#131 overwrites the pending file of #129: the event log still names the job."""
+    _event("m20261214-113013-8426", "q256_romqa_3e4_002_s1", rule="container_exited",
+           label="completed", project="dense")
+    _pending("session-a", {"d20261214-113013-8426": {"seq": 131, "rule": "queue_empty",
+                                                    "label": "queue_empty"}})
+    assert journal.pending_jobs("session-a") == {"d20261214-113013-8426": {
+        "seq": 131, "rule": "queue_empty", "label": "queue_empty"}}
+    row = journal.note("q256_romqa_3e4_002_s1", "exit 0, 335 s, in the table",
+                       session="session-a", when=1797000000.0)
+    assert row["kind"] == "note" and "seq=" in Path(row["path"]).read_text(encoding="utf-8")
+
+
+def test_note_for_a_jobless_event_writes_the_project_entry(wakey_home: Path):
+    _event("d20261214-113013-8426", rule="queue_empty", label="queue_empty",
+           project="dense", target="workspace:D:\\workspace\\CD-QueryPredict")
+    row = journal.note("d20261214-113013-8426", "queue empty, nothing queued", when=1797000000.0)
+    assert row["path"].endswith("_project-dense.md") and row["kind"] == "note"
+    text = Path(row["path"]).read_text(encoding="utf-8")
+    assert "rule=queue_empty" in text and "nothing queued" in text
+    index = journal.index_path().read_text(encoding="utf-8")
+    assert "_project-dense" in index and "kind=note" in index
+    assert "_project-dense" in journal.known_jobs()
+
+
+def test_note_still_refuses_an_unknown_job(wakey_home: Path):
+    _event("m20261214-113013-8426", "q256_romqa_1e4_005_s1", project="dense")
+    with pytest.raises(journal.JournalError) as err:
+        journal.note("q256_romqa_does_not_exist", "typo")
+    assert "not in the event log" in str(err.value)
+
+
+def test_auto_text_is_cut_at_a_word_boundary(wakey_home: Path):
+    long_text = " ".join(f"word{index}" for index in range(800))
+    row = journal.auto("e_both_s0", 7, long_text, when=1797000000.0)
+    body = row["text"]
+    assert len(body) <= journal.MAX_AUTO + 2
+    assert body.endswith(" …")
+    assert body[:-2].rstrip().rsplit(" ", 1)[-1].startswith("word")
+    assert "wor …" not in body
+
+
+def test_note_from_a_remote_wake_replaces_its_auto_entry(wakey_home: Path):
+    event = _event("m20261214-113013-8426", "q256_romqa_1e4_005_s2",
+                   rule="container_exited", label="completed", project="dense")
+    journal.auto("q256_romqa_1e4_005_s2", event["seq"], "auto body", when=1797000000.0,
+                 rule="container_exited", label="completed")
+    row = journal.note("q256_romqa_1e4_005_s2", "real note", when=1797000001.0)
+    assert row["replaced"] is True
+    text = Path(row["path"]).read_text(encoding="utf-8")
+    assert "real note" in text and "auto body" not in text

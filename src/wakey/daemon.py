@@ -235,11 +235,12 @@ class Daemon:
         # 4. read-only GPU snapshot, then the dispatch decision
         cards = preflight.gpu_state(self.shell)
         self._update_polls(cards)
-        rows = queue.all_rows(self.project)
-        decisions = self._decide(rows, cards)
-        # 5. shadow input: mirror the watcher's pending work (never dispatchable),
-        #    so the summary below counts the rows that remain after pruning
+        # 4b. shadow input first: the watcher's plan order is what the decision
+        #     uses, so mirror before deciding and prune rows that left the plan
         self._mirror(now)
+        rows = self._ordered_rows()
+        decisions = self._decide(rows, cards)
+        # 5. the summary below counts the rows that remain after pruning
         rows = queue.all_rows(self.project)
         self._log_decisions(now, decisions, rows, cards)
         # 6. persist + heartbeat
@@ -288,6 +289,35 @@ class Daemon:
     def _active(self, rows: list[dict[str, Any]]) -> int:
         return sum(1 for row in rows if str(row.get("status")) in ACTIVE)
 
+    def _ordered_rows(self) -> list[dict[str, Any]]:
+        """Decision order: owned rows FIFO, shadow rows in the watcher's plan order.
+
+        The row file is read in ``(submitted_at, job_id)`` order, and every shadow
+        row of one plan rewrite shares a submitted_at, so that tie-break used to be
+        alphabetical: the daemon would hand the four slots to the alphabetically
+        first jobs instead of the four the watcher was about to start.  The plan
+        index recorded by ``_mirror`` replaces it.
+        """
+        rows = queue.all_rows(self.project)
+        owned = [row for row in rows if not row.get("shadow")]
+        shadow = [row for row in rows if row.get("shadow")]
+        owned.sort(key=lambda row: (str(row.get("submitted_at") or ""),
+                                    str(row.get("job_id") or "")))
+        shadow.sort(key=lambda row: (self._plan_position(row),
+                                     str(row.get("name") or row.get("job_id") or "")))
+        return owned + shadow
+
+    @staticmethod
+    def _plan_position(row: dict[str, Any]) -> int:
+        """The row's position in the watcher plan; a row without one sorts last."""
+        value = row.get("plan_index")
+        if value is None:
+            return 10 ** 6
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 10 ** 6
+
     def _decide(self, rows: list[dict[str, Any]], cards: list[dict[str, Any]]
                 ) -> list[dict[str, Any]]:
         free = self._free_cards(cards)
@@ -298,19 +328,23 @@ class Daemon:
                                            self.config, [c["index"] for c in cards]))
         status_by_id = {str(row.get("job_id")): str(row.get("status")) for row in rows}
         out: list[dict[str, Any]] = []
+        rank = 0
         for row in rows:
             status = str(row.get("status"))
             if status in TERMINAL or status in ACTIVE:
                 continue
+            rank += 1
             job = str(row.get("job_id"))
             gpus = [int(item) for item in (row.get("gpus") or [])]
-            base = {"job": job, "gpus": gpus}
+            base = {"job": job, "gpus": gpus, "rank": rank}
             if row.get("shadow"):
                 # A shadow row is never dispatched, but its first eligible scan is
                 # recorded as a would_launch: that is the line the watcher's real
                 # launch is paired with when the shadow window is evaluated.  The
                 # watcher gives every job a card, so the row is eligible only when
                 # at least one card is free, and the decision carries that free set.
+                # A shadow row takes a slot exactly like an owned row: the owner has
+                # the same max_concurrent, so the shadow must not enjoy more.
                 reason = "shadow"
                 if self._deps_block(row, status_by_id) or active >= limit or not free:
                     out.append({**base, "action": "wait", "reason": reason,
@@ -382,12 +416,13 @@ class Daemon:
                 continue
             self.state.decisions[job] = key
             changed += 1
+            extra = {"rank": decision["rank"]} if decision["action"] == "launch" else {}
             queue.append_log(self.project,
                              "would_launch" if decision["action"] == "launch" else "would_wait",
                              job=job, gpus=decision["gpus"], reason=decision["reason"],
                              cards=free if decision.get("shadow") else None,
                              scan=scan,
-                             shadow=self.shadow, daemon=self.job_id)
+                             shadow=self.shadow, daemon=self.job_id, **extra)
         for job in list(self.state.decisions):
             if job not in seen:
                 del self.state.decisions[job]
@@ -781,27 +816,38 @@ class Daemon:
                                  job=str(row.get("job_id")),
                                  reason="not in the current watcher plan")
                 existing.pop(name, None)
-        for name in plan:
-            if name in existing:
+        for index, name in enumerate(plan):
+            row = existing.get(name)
+            if row:
+                # the plan can be reordered in place: keep the recorded position current
+                if str(row.get("status")) in ("pending", "ready"):
+                    try:
+                        stale = int(row.get("plan_index")) != index
+                    except (TypeError, ValueError):
+                        stale = True
+                    if stale:
+                        row["plan_index"] = index
+                        queue.write_row(row)
                 continue
             job_id = f"{self.project}-shadow-{name}"
             reason = f"shadow: watcher plan {plan_file}"
             family, matched = project.family_for_name(self.config, name)
             self._note_family(name, family, matched)
+            row = {
+                "job_id": job_id, "project": self.project, "name": name,
+                "family": family,
+                "expect_min": self._family_expect_min(family), "command": [],
+                "gpus": [], "env": {}, "status": "pending", "reason": reason,
+                "shadow": True, "plan_index": index, "submitted_at": queue.iso(now),
+                "history": [{"at": queue.iso(now), "status": "pending",
+                             "reason": reason}],
+            }
             try:
-                queue.write_row({
-                    "job_id": job_id, "project": self.project, "name": name,
-                    "family": family,
-                    "expect_min": self._family_expect_min(family), "command": [],
-                    "gpus": [], "env": {}, "status": "pending", "reason": reason,
-                    "shadow": True, "submitted_at": queue.iso(now),
-                    "history": [{"at": queue.iso(now), "status": "pending",
-                                 "reason": reason}],
-                })
+                queue.write_row(row)
             except queue.QueueError:  # pragma: no cover - defensive
                 continue
             queue.append_log(self.project, "shadow-add", job=job_id, reason=reason)
-            existing[name] = {"name": name, "job_id": job_id}
+            existing[name] = row
 
     # -- loop --------------------------------------------------------------
 

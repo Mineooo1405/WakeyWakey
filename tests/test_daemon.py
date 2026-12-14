@@ -448,7 +448,9 @@ def test_only_the_current_watcher_plan_is_mirrored_as_shadow_rows():
                  "old_a\tdone\nold_b\tpending\n")}
     inst = make(config(), texts=texts)
     decisions = inst.tick()
-    assert decisions == []
+    # the plan is mirrored before the decision, so the first scan already sees it
+    assert {item["reason"] for item in decisions} == {"shadow"}
+    assert all(item["action"] == "wait" for item in decisions)
     rows = {item["name"]: item for item in queue.all_rows("dense")}
     assert set(rows) == {"smoke", "encode"}
     assert all(item["shadow"] is True and item["status"] == "pending"
@@ -926,3 +928,67 @@ def test_a_row_from_an_older_config_is_remapped_when_it_is_adopted_again():
     rows = queue.all_rows("dense")
     assert rows[0]["job_id"] == stale["job_id"]
     assert rows[0]["family"] == "both" and rows[0]["expect_min"] == 1633.0
+
+
+# -- the 2026-12-14 02:34 window: plan order, not the alphabet --------------
+
+PLAN_0234 = [
+    "q256_romqa_3e4_002_s1", "q256_romqa_3e4_002_s2",
+    "q256_romqa_3e4_005_s1", "q256_romqa_3e4_005_s2",
+    "q256_romqa_1e4_005_s1", "q256_romqa_1e4_005_s2",
+    "q256_e5ls_shared_s1", "q256_e5ls_shared_s2",
+    "q256_qw_shared_s1", "q256_qw_shared_s2",
+]
+PLAN_PATH = "/runlogs/watcher.plan"
+
+
+def _replay(plan: list[str], cards: FakeShell | None = None) -> daemon.Daemon:
+    text = "# plan\n" + "\n".join(plan) + "\n"
+    return make(config(), cards or free_cards(), texts={PLAN_PATH: text})
+
+
+def test_replay_scan_six_picks_the_first_four_plan_rows_not_the_alphabet():
+    """02:35:16Z: the watcher was about to start the four 3e-4 jobs on cards 0-3."""
+    inst = _replay(PLAN_0234)
+    inst.tick()  # scan 1: the free-card rule still needs a second poll
+    decisions = [item for item in inst.tick() if item["action"] == "launch"]
+
+    assert [item["job"] for item in decisions] == [
+        "dense-shadow-" + name for name in PLAN_0234[:4]]
+    assert [item["rank"] for item in decisions] == [1, 2, 3, 4]
+    logged = [entry for entry in log_rows() if entry["action"] == "would_launch"]
+    assert [entry["job"] for entry in logged] == [item["job"] for item in decisions]
+    assert [entry["rank"] for entry in logged] == [1, 2, 3, 4]
+    assert logged[0]["cards"] == [0, 1, 2, 3]
+    # the rows the watcher was not about to start wait, they never take a slot
+    assert len(logged) == 4
+    waited = {entry["job"] for entry in log_rows()
+              if entry["action"] == "would_wait" and entry["reason"] == "shadow"}
+    assert waited - {entry["job"] for entry in logged} == {
+        "dense-shadow-" + name for name in PLAN_0234[4:]}
+
+
+def test_reordering_the_plan_reorders_the_next_scan():
+    inst = _replay(PLAN_0234)
+    inst.tick()
+    inst.tick()
+    flipped = list(reversed(PLAN_0234))
+    again = _replay(flipped)
+    again.tick()
+    decisions = [item["job"] for item in again.tick() if item["action"] == "launch"]
+    assert decisions == ["dense-shadow-" + name for name in flipped[:4]]
+
+
+def test_a_row_that_left_the_plan_is_pruned_on_the_next_scan():
+    inst = _replay(["keep_a", "drop_b", "keep_c"])
+    inst.tick()
+    assert {row["name"] for row in queue.all_rows("dense")} == {"keep_a", "drop_b", "keep_c"}
+
+    later = _replay(["keep_a", "keep_c"])
+    later.tick()
+    assert {row["name"] for row in queue.all_rows("dense")} == {"keep_a", "keep_c"}
+    pruned = [entry for entry in log_rows() if entry["action"] == "shadow-prune"]
+    assert [entry["job"] for entry in pruned] == ["dense-shadow-drop_b"]
+    # the pruned row is archived, not deleted
+    archive = queue.queue_root("dense") / "archive"
+    assert any(archive.rglob("dense-shadow-drop_b.json"))

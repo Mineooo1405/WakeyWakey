@@ -6,12 +6,22 @@ the plugin writes an ``auto`` entry when a turn ends without a note, so a job
 never loses its wake record.  A real note for the same wake replaces the auto
 entry instead of duplicating it.
 
+A wake with no job of its own (``queue_empty`` carries the daemon id) writes into
+``_project-<project>.md`` instead: a queue-empty wake is a fact about the project,
+not about a container.
+
+``wakey_note`` accepts a job of the wake's batch, a job from the stream event log
+(``<WAKEY_HOME>/events.jsonl`` names remote jobs in ``job_name``), or a job wakey
+already knows by directory or journal file.  Anything else is refused, so a typo
+still fails loudly.
+
 Nothing here deletes: a file that grows past its cap moves aside
 (``<job>.2.md`` ... ``<job>.3.md``, three generations kept), and every text is
 redacted before it is written.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
@@ -35,6 +45,8 @@ HEADER_RE = re.compile(
 NOTE_KINDS = ("note", "note-steer", "note-copy")
 AUTO_KINDS = ("auto", "auto-steer")
 NONE_KIND = "none"
+PROJECT_PREFIX = "_project-"
+EVENT_TAIL = 4000
 
 
 class JournalError(Exception):
@@ -125,7 +137,19 @@ def _entry(iso: str, seq: Any, rule: str, label: str, kind: str, text: str) -> s
 
 def _clean(text: str, kind: str) -> str:
     limit = MAX_NOTE if kind.startswith("note") else MAX_AUTO
-    return redact(str(text or "").strip())[:limit]
+    return _cut_at_boundary(redact(str(text or "").strip()), limit)
+
+
+def _cut_at_boundary(text: str, limit: int) -> str:
+    """Cut at a paragraph, line, sentence or word boundary; never mid-word."""
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    for sep in ("\n\n", "\n", ". ", " "):
+        position = head.rfind(sep)
+        if position >= limit // 2:
+            return head[:position].rstrip() + " …"
+    return head.rstrip() + " …"
 
 
 def _is_kind(entry: dict[str, str] | None, kinds: Iterable[str]) -> bool:
@@ -235,6 +259,51 @@ def find_pending(job: str) -> dict[str, Any]:
     return best
 
 
+def _stream_rows(limit: int = EVENT_TAIL) -> list[dict[str, Any]]:
+    """The newest lines of the stream event log, newest last; a broken line is skipped."""
+    try:
+        text = state.stream_path().read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    rows: list[dict[str, Any]] = []
+    for line in text.splitlines()[-limit:]:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows
+
+
+def event_job(job: str) -> dict[str, Any]:
+    """The newest stream event that names ``job``, by job id or container job name.
+
+    Remote containers have no laptop job directory, so their only trace on this
+    machine is the event the stream delivered; that trace is enough to write a note.
+    ``jobless`` marks a project-level event (``queue_empty`` names only the daemon).
+    """
+    for row in reversed(_stream_rows()):
+        names = {str(row.get("job") or ""), str(row.get("job_name") or "")}
+        if job not in names:
+            continue
+        containers = row.get("containers")
+        job_name = str(row.get("job_name") or "")
+        return {
+            "seq": int(row.get("seq") or 0),
+            "rule": str(row.get("rule") or ""),
+            "label": str(row.get("label") or row.get("type") or ""),
+            "project": str(row.get("project") or ""),
+            "jobless": not job_name and not containers,
+        }
+    return {}
+
+
+def project_entry(project: str) -> str:
+    """The journal file name for a project-level event (``_project-<name>``)."""
+    return f"{PROJECT_PREFIX}{_safe_file_part(project)}"
+
+
 def write_pending(session_id: str, jobs: dict[str, Any], *, steered: bool = False,
                   when: float | None = None) -> Path:
     path = pending_path(session_id)
@@ -259,7 +328,7 @@ def known_jobs() -> list[str]:
 
 def note(job: str, text: str, *, session: str = "", seq: int | None = None,
          when: float | None = None) -> dict[str, Any]:
-    """A note from the woken turn: only jobs of this wake, or jobs wakey knows."""
+    """A note from the woken turn: this wake's job, a stream job, or a known job."""
     safe_job(job)
     if not str(text or "").strip():
         raise JournalError("text is required: result, decision, next step")
@@ -269,21 +338,28 @@ def note(job: str, text: str, *, session: str = "", seq: int | None = None,
         if found:
             pending = dict(pending)
             pending[job] = found
+    event = {} if job in pending else event_job(job)
     known = known_jobs()
-    if job not in pending and job not in known:
+    if job not in pending and not event and job not in known:
         valid = sorted(set(pending) | set(known))[:20]
         raise JournalError(
-            f"job {job!r} is not in this wake's batch and wakey does not know it; "
+            f"job {job!r} is not in this wake's batch, not in the event log, "
+            f"and wakey does not know it; "
             f"valid jobs: {', '.join(valid) or 'none'}")
-    chosen = seq
-    if chosen is None and job in pending:
-        chosen = pending[job].get("seq")
+    meta = dict(pending.get(job) or {})
+    if not meta and event:
+        meta = {"seq": event.get("seq"), "rule": event.get("rule"),
+                "label": event.get("label")}
+    target = job
+    if event.get("jobless") and event.get("project"):
+        target = project_entry(str(event["project"]))
+    chosen = seq if seq is not None else meta.get("seq")
     if chosen is None:
-        chosen = _last_seq(job)
-    rule = str((pending.get(job) or {}).get("rule") or "")
-    label = str((pending.get(job) or {}).get("label") or "")
-    steered = bool((pending.get(job) or {}).get("steered"))
-    return append(job, seq=int(chosen or 0), rule=rule, label=label,
+        chosen = _last_seq(target)
+    rule = str(meta.get("rule") or "")
+    label = str(meta.get("label") or "")
+    steered = bool(meta.get("steered"))
+    return append(target, seq=int(chosen or 0), rule=rule, label=label,
                   kind="note-steer" if steered else "note", text=text,
                   when=when, session=session)
 

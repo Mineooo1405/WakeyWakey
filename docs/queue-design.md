@@ -279,6 +279,16 @@ reconstructed without an hourly summary. This is what makes the 3b criteria
 checkable: a watcher launch pairs with the shadow row of the same job, on a card
 in `cards`, within a bounded number of scans.
 
+The decision order is the watcher's order, not the filesystem's: owned rows are
+walked in FIFO submit order, shadow rows by their position in
+`migration.plan_file` (stored as `plan_index`, refreshed when the plan is
+reordered in place), and every `would_launch` line carries `rank`, the row's
+1-based position in that order. A shadow row takes a `max_concurrent` slot exactly
+like an owned row, because the owner has the same limit. Ordering by the row
+file's `(submitted_at, job_id)` tie-break would give the slots to the
+alphabetically first jobs instead of the four the watcher is about to start, and
+the 3b pairing would then judge the wrong jobs.
+
 ## 4. GPU policy on a shared server
 
 For every `ready` GPU job, in order:

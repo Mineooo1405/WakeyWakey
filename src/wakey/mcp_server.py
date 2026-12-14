@@ -124,7 +124,9 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Record one journal entry for a job you were woken about: what the result was, "
             "what you decided, what happens next. Call it once per job after handling a wake. "
-            "A note replaces the automatic entry for the same wake instead of duplicating it."
+            "A note replaces the automatic entry for the same wake instead of duplicating it. "
+            "A remote container job (visible only in the event log) is accepted, and a "
+            "job-less event such as queue_empty writes a project-level entry."
         ),
         "inputSchema": {
             "type": "object",
