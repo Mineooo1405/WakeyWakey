@@ -852,3 +852,60 @@ def test_checkpoint_falls_back_to_the_clock_without_a_progress_regex(tmp_path):
     assert len(logged) == 1
     assert logged[0]["percent_source"] == "clock"
     assert logged[0]["reason"] == "pace"
+
+
+def test_checkpoint_fires_at_the_family_fraction(tmp_path):
+    """`both` checkpoints at 10%, so step 150 of 1500 is the wake, not 375."""
+    families = {"default": {"timeout_min": 3300, "output_gb": 40,
+                            "progress_regex": STEP_RE, "total_steps": 1500,
+                            "checkpoint_at": 0.10},
+                "smoke": {"timeout_min": 20, "output_gb": 2}}
+    cfg = config(families=families, migration={
+        "plan_file": "/runlogs/watcher.plan",
+        "status_file": "/runlogs/queue_status.tsv",
+        "job_log_glob": "/runlogs/jobs/{job}.log"})
+    running_row("e_both_s0", expect_min=1633.0)
+    (tmp_path / "e_both_s0.log").write_text(
+        "\n".join(step_line(step) for step in (10, 150, 151)) + "\n", encoding="utf-8")
+    emitted: list[dict] = []
+    make_checkpoint(cfg, tmp_path, shadow=False, emitted=emitted).tick()
+    events = [event for event in emitted if event.get("rule") == "checkpoint"]
+    assert len(events) == 1
+    assert events[0]["evidence"]["percent"] == pytest.approx(10.07, rel=1e-3)
+    assert events[0]["evidence"]["step"] == 151.0
+
+
+def test_an_adopted_job_takes_its_family_from_its_name():
+    families = {"qf": {"timeout_min": 120, "output_gb": 10},
+                "both": {"timeout_min": 3300, "output_gb": 40, "expect_min": 1600.0},
+                "smoke": {"timeout_min": 20, "output_gb": 2}}
+    cfg = config(families=families, default_family="qf",
+                 family_match=[{"pattern": "^e_both_", "family": "both"}])
+    docker = FakeDocker()
+    docker.names = ["da_e_both_s0"]
+    docker.inspect = {"da_e_both_s0": inspect_line(running=True)}
+    make(cfg, docker=docker).tick()
+    rows = queue.all_rows("dense")
+    assert len(rows) == 1
+    assert rows[0]["family"] == "both"
+    assert rows[0]["expect_min"] == 1600.0
+    assert [line for line in log_rows() if line["action"] == "family-default"] == []
+
+
+def test_an_adopted_job_without_a_name_match_falls_back_to_the_default_once():
+    families = {"qf": {"timeout_min": 120, "output_gb": 10},
+                "both": {"timeout_min": 3300, "output_gb": 40},
+                "smoke": {"timeout_min": 20, "output_gb": 2}}
+    cfg = config(families=families, default_family="qf",
+                 family_match=[{"pattern": "^e_both_", "family": "both"}])
+    docker = FakeDocker()
+    docker.names = ["da_unknown_job"]
+    docker.inspect = {"da_unknown_job": inspect_line(running=True)}
+    inst = make(cfg, docker=docker)
+    inst.tick()
+    inst.tick()
+    rows = queue.all_rows("dense")
+    assert rows[0]["family"] == "qf"
+    logged = [line for line in log_rows() if line["action"] == "family-default"]
+    assert len(logged) == 1
+    assert logged[0]["job"] == "unknown_job" and logged[0]["family"] == "qf"

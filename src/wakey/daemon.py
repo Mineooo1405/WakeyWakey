@@ -403,7 +403,7 @@ class Daemon:
     # -- checkpoint --------------------------------------------------------
 
     def _checkpoint(self, now: float) -> list[dict[str, Any]]:
-        """One wake per running job at a quarter of its expected wall time.
+        """One wake per running job at the family's ``checkpoint_at`` (default a quarter).
 
         Progress comes from the family's ``progress_regex`` over the job log; a
         family without one falls back to the clock against ``expect_min``.  A
@@ -422,14 +422,18 @@ class Daemon:
                 continue
             if job in self.state.checkpointed or name.startswith("smoke_"):
                 continue
+            family = project.family_for(self.config, row.get("family"))
+            entry = (self.config.get("families") or {}).get(family) or {}
             try:
-                expect_min = float(row.get("expect_min") or 0.0)
+                expect_min = float(row.get("expect_min") or entry.get("expect_min") or 0.0)
             except (TypeError, ValueError):
                 continue
             if expect_min <= checkpoint.MIN_EXPECT_MIN:
                 continue
-            family = project.family_for(self.config, row.get("family"))
-            entry = (self.config.get("families") or {}).get(family) or {}
+            try:
+                percent = 100.0 * float(entry.get("checkpoint_at") or 0.25)
+            except (TypeError, ValueError):
+                percent = checkpoint.FIRST_WAKE_PERCENT
             try:
                 pattern = checkpoint.compile_progress(str(entry.get("progress_regex") or ""))
             except checkpoint.CheckpointError as exc:
@@ -445,7 +449,8 @@ class Daemon:
             summary = checkpoint.summarise(points, total_steps=entry.get("total_steps"),
                                            expect_min=expect_min, elapsed_s=elapsed)
             kind = checkpoint.should_fire(
-                summary, bad_loss=checkpoint.is_bad_loss(summary.get("loss")))
+                summary, bad_loss=checkpoint.is_bad_loss(summary.get("loss")),
+                percent=percent)
             if not kind:
                 continue
             self.state.checkpointed[job] = kind
@@ -591,6 +596,8 @@ class Daemon:
             job = project.job_from_container(self.config, name)
             if job is None:
                 continue
+            family, matched = project.family_for_name(self.config, job)
+            self._note_family(job, family, matched)
             row = by_container.get(name) or by_job.get(job)
             if row is not None:
                 if str(row.get("status")) not in ACTIVE:
@@ -598,13 +605,17 @@ class Daemon:
                     row["adopted"] = True
                     row["container"] = name
                     row["started_at"] = row.get("started_at") or now
+                    row.setdefault("family", family)
+                    if not row.get("expect_min"):
+                        row["expect_min"] = self._family_expect_min(family)
                     queue.write_row(row)
                     queue.append_log(self.project, "adopt", job=str(row.get("job_id")),
                                      container=name, reason="running container")
                 continue
             adopted = {
                 "job_id": f"{self.project}-adopted-{job}", "project": self.project,
-                "name": job, "family": project.family_for(self.config, None),
+                "name": job, "family": family,
+                "expect_min": self._family_expect_min(family),
                 "command": [], "gpus": [], "env": {}, "status": "running",
                 "reason": "adopted running container", "container": name,
                 "shadow": False, "adopted": True, "started_at": now,
@@ -711,6 +722,26 @@ class Daemon:
 
     # -- shadow ------------------------------------------------------------
 
+    def _family_expect_min(self, family: str) -> float | None:
+        entry = (self.config.get("families") or {}).get(family) or {}
+        value = entry.get("expect_min")
+        try:
+            return float(value) if value not in (None, "") else None
+        except (TypeError, ValueError):
+            return None
+
+    def _note_family(self, job: str, family: str, matched: bool) -> None:
+        """Log once when a watcher-launched job had to fall back to the default family."""
+        if matched:
+            return
+        key = f"family:{job}"
+        if key in self.state.skipped:
+            return
+        self.state.skipped[key] = f"default family {family}"
+        queue.append_log(self.project, "family-default", job=job, family=family,
+                         reason="no family_match pattern named the job",
+                         daemon=self.job_id)
+
     def _mirror(self, now: float) -> None:
         """Mirror only the jobs the watcher still has pending in its current plan."""
         migration = self.config.get("migration") or {}
@@ -748,10 +779,13 @@ class Daemon:
                 continue
             job_id = f"{self.project}-shadow-{name}"
             reason = f"shadow: watcher plan {plan_file}"
+            family, matched = project.family_for_name(self.config, name)
+            self._note_family(name, family, matched)
             try:
                 queue.write_row({
                     "job_id": job_id, "project": self.project, "name": name,
-                    "family": project.family_for(self.config, None), "command": [],
+                    "family": family,
+                    "expect_min": self._family_expect_min(family), "command": [],
                     "gpus": [], "env": {}, "status": "pending", "reason": reason,
                     "shadow": True, "submitted_at": queue.iso(now),
                     "history": [{"at": queue.iso(now), "status": "pending",

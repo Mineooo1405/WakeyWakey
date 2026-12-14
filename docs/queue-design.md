@@ -158,7 +158,11 @@ Rules the loader enforces (each has a refusal test):
   visible through a mount; `rw_by_family` targets must appear in `ro` and may only
   widen a read-only mount for that family.
 - `families`: timeout 1..10,080 minutes, output ≥ 0 GB, optional `image` must be in
-  `images.allow`; `default_family` must name a family.
+  `images.allow`; `checkpoint_at` in (0, 1] (default 0.25); optional `expect_min`
+  (0..10,080), `progress_regex` (needs a named `step` group) and `total_steps`;
+  `default_family` must name a family.
+- `family_match`: a list of `{pattern, family}`; `pattern` must compile and `family`
+  must exist. First match wins; no match means `default_family`.
 - `gpus.allowed` must be indices the server actually has; `min_free_mib` > 0;
   `free_polls` 1..10; `max_concurrent` 0..64 (0 = one per allowed card).
 - `env` keys match the env-name grammar and must all be in `env_whitelist`.
@@ -373,6 +377,20 @@ A failure moves the job to `blocked` with one report-only event.
 Paths are relative to `/data/DenseAnalysis` unless marked. Every exact path and
 glob is `[verify]`; the structure is a fact.
 
+Operationally the project now runs two families plus smoke, because the timeout and
+the checkpoint fraction follow the arm, not the script:
+
+| family | covers | `timeout_min` | `checkpoint_at` | `expect_min` |
+|---|---|---|---|---|
+| `qf` | every job except `e_both_*` (qf arms, smoke sub-jobs, encoders) | 120 | 0.25 (no wake in practice: jobs finish under 30 min) | 6 (measured 4–6 min) |
+| `both` | `e_both_*` (1,500 steps, full corpus) | 3300 | 0.10 | 1633 (measured 97,982 s) |
+| `smoke` | `smoke_*` | 10 | 0.25 | — |
+
+`family_match` maps a name the watcher launched to a family
+(`[{"pattern": "^e_both_", "family": "both"}]`); everything else falls back to
+`default_family` (`qf`). The table below is the map of what each script needs, which
+does not change.
+
 | family | script | inputs (must exist before launch) | outputs | timeout |
 |---|---|---|---|---|
 | train_e5_base | p179 | QUEST train rows; corpus text; `band_frozen_e5init.npy`; e5-base-v2 snapshot rev `f52bf8ec` in the HF cache; qf also the 768-d frozen corpus matrix | `outputs/phase7/quest_both/<tag>/` + `<tag>.json` | 960 min (measured 7.7 h) |
@@ -410,14 +428,22 @@ Superseded and never allowed: `colbert-quest:v1`–`v5`.
 
 ### 7a. Mid-job checkpoint
 
-One wake per job, once, at about a quarter of the way in — early enough to stop a
-job that is going nowhere, late enough that the log says something real.
+One wake per job, once, at `families.<family>.checkpoint_at` of the way in (default
+0.25, `both` 0.10) — early enough to stop a job that is going nowhere, late enough
+that the log says something real.
 
 - Progress comes from the family's `progress_regex` over the job log
   (`runlogs/jobs/<job>.log`), with named groups `step` (required), `loss`,
   `step_s`, `peak`, `elapsed`, `total`. `total_steps` in the family config, or a
   `total` group in the log, gives the percentage; without either the elapsed time
   against `expect_min` is used and the digest says `[from expect_min]`.
+- `expect_min` comes from the submit (`--expect-min`) or, for a job the watcher
+  launched, from the family's `expect_min`. A job with no expectation at all gets no
+  checkpoint, because "a quarter of the way in" has no denominator.
+- A job discovered on the server (adopted row) has no submit record, so its family
+  comes from `family_match` in the project config, first matching pattern wins; a
+  name that matches nothing falls back to `default_family` and is logged once as
+  `family-default`.
 - The digest carries percent, step/total, loss first/current/min and the trend over
   the last ten points, step time, ETA and peak memory, plus the submit-time
   `--expect` text.

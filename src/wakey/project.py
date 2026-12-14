@@ -133,7 +133,16 @@ def _parse_family(name: str, raw: Any) -> dict[str, Any]:
                                f"families.{name}.timeout_min", low=1, high=10080),
         "output_gb": _as_number(raw.get("output_gb", DEFAULT_FAMILY["output_gb"]),
                                 f"families.{name}.output_gb", low=0.0, high=100000.0),
+        "checkpoint_at": _as_number(raw.get("checkpoint_at", 0.25),
+                                    f"families.{name}.checkpoint_at", low=0.0,
+                                    high=1.0),
     }
+    if not 0 < float(family["checkpoint_at"]) <= 1.0:
+        raise ProjectError(f"families.{name}.checkpoint_at must be in (0, 1]")
+    expect_min = raw.get("expect_min")
+    if expect_min is not None:
+        family["expect_min"] = _as_number(expect_min, f"families.{name}.expect_min",
+                                          low=0.0, high=10080.0)
     image = raw.get("image")
     if image is not None:
         family["image"] = _as_str(image, f"families.{name}.image")
@@ -307,6 +316,31 @@ def normalize(config: Any) -> dict[str, Any]:
             families[default_family] = _parse_family(default_family, None)
     out["families"] = families
     out["default_family"] = default_family
+
+    # Which family a job discovered on the server belongs to.  A watcher-launched
+    # job has no submit record, so the family comes from its name; the first
+    # matching pattern wins and anything unmatched falls back to the default.
+    match_raw = config.get("family_match", [])
+    if match_raw is None:
+        match_raw = []
+    if not isinstance(match_raw, list):
+        raise ProjectError("family_match must be a list of {pattern, family}")
+    family_match: list[dict[str, str]] = []
+    for index, item in enumerate(match_raw):
+        if not isinstance(item, dict):
+            raise ProjectError(f"family_match[{index}] must be an object")
+        pattern = _as_str(item.get("pattern"), f"family_match[{index}].pattern")
+        family = _as_str(item.get("family"), f"family_match[{index}].family")
+        if family not in families:
+            raise ProjectError(
+                f"family_match[{index}].family {family!r} names no family: "
+                + (", ".join(sorted(families)) or "no families configured"))
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise ProjectError(f"family_match[{index}].pattern: {exc}") from exc
+        family_match.append({"pattern": pattern, "family": family})
+    out["family_match"] = family_match
 
     images = config.get("images") or {}
     if not isinstance(images, dict):
@@ -594,6 +628,21 @@ def family_for(config: dict[str, Any], family: str | None = None) -> str:
         raise ProjectError(f"unknown job family {name!r}; configured: "
                            + ", ".join(sorted(config["families"])))
     return name
+
+
+def family_for_name(config: dict[str, Any], name: str) -> tuple[str, bool]:
+    """Family of a job that was launched by the watcher, not submitted here.
+
+    Returns ``(family, matched)``; ``matched`` is False when no pattern in
+    ``family_match`` named the job and the default family was assumed.
+    """
+    for entry in config.get("family_match") or []:
+        try:
+            if re.search(entry["pattern"], name):
+                return family_for(config, entry["family"]), True
+        except re.error:
+            continue
+    return family_for(config, None), False
 
 
 def timeout_for(config: dict[str, Any], family: str | None = None) -> int:

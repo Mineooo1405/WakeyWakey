@@ -46,8 +46,10 @@ def test_defaults_fill_the_whole_file():
     assert config["resources"] == {}
     assert config["images"]["pull"] == "never"
     assert config["disk"] == {"min_free_gb": 50.0, "headroom": 1.5}
-    assert config["families"] == {"default": {"timeout_min": 60, "output_gb": 5.0}}
+    assert config["families"] == {"default": {"timeout_min": 60, "output_gb": 5.0,
+                                              "checkpoint_at": 0.25}}
     assert config["default_family"] == "default"
+    assert config["family_match"] == []
     assert config["plans"] == {}
     assert config["migration"]["mode"] == "shadow"
     assert config["migration"]["cron_contains"] == "watcher_guard.sh"
@@ -194,6 +196,47 @@ def test_a_family_may_pin_its_own_image():
                                                       "image": "f4fd45efe541"}}})
     assert project.image_for(config, "qwen") == "f4fd45efe541"
     assert project.image_for(config) == "9fc6ed1139f3"
+
+
+def test_a_family_carries_its_own_checkpoint_fraction_and_expected_wall_time():
+    config = project.normalize({**DENSE, "families": {
+        "qf": {"timeout_min": 120, "output_gb": 10},
+        "both": {"timeout_min": 3300, "output_gb": 40, "checkpoint_at": 0.10,
+                 "expect_min": 1633},
+    }, "default_family": "qf"})
+    assert config["families"]["qf"]["checkpoint_at"] == 0.25   # the default fraction
+    assert config["families"]["both"]["checkpoint_at"] == 0.10
+    assert config["families"]["both"]["expect_min"] == 1633.0
+    with pytest.raises(project.ProjectError) as caught:
+        project.normalize({**DENSE, "families": {
+            "qf": {"timeout_min": 120, "output_gb": 10, "checkpoint_at": 0}}})
+    assert "checkpoint_at must be in (0, 1]" in str(caught.value)
+    with pytest.raises(project.ProjectError) as caught:
+        project.normalize({**DENSE, "families": {
+            "qf": {"timeout_min": 120, "output_gb": 10, "checkpoint_at": 1.5}}})
+    assert "checkpoint_at must be" in str(caught.value)
+
+
+def test_family_match_names_the_family_of_a_watcher_launched_job():
+    config = project.normalize({**DENSE,
+                                "families": {"qf": {"timeout_min": 120, "output_gb": 10},
+                                             "both": {"timeout_min": 3300, "output_gb": 40},
+                                             "smoke": {"timeout_min": 20, "output_gb": 2}},
+                                "default_family": "qf",
+                                "family_match": [{"pattern": "^e_both_", "family": "both"}]})
+    assert project.family_for_name(config, "e_both_s0") == ("both", True)
+    assert project.family_for_name(config, "e5b_qfT_s2") == ("qf", False)
+    assert project.family_for_name(config, "da_e_both_s0") == ("qf", False)
+    with pytest.raises(project.ProjectError) as caught:
+        project.normalize({**DENSE, "families": {"qf": {"timeout_min": 10, "output_gb": 1}},
+                           "default_family": "qf",
+                           "family_match": [{"pattern": "^e_both_", "family": "ghost"}]})
+    assert "names no family" in str(caught.value)
+    with pytest.raises(project.ProjectError) as caught:
+        project.normalize({**DENSE, "families": {"qf": {"timeout_min": 10, "output_gb": 1}},
+                           "default_family": "qf",
+                           "family_match": [{"pattern": "^(e_both_", "family": "qf"}]})
+    assert "family_match[0].pattern" in str(caught.value)
 
 
 # ---------------------------------------------------------------------------
