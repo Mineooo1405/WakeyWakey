@@ -65,7 +65,7 @@ def test_tools_list(wakey_home) -> None:
         _initialize(proc)
         _send(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tools = {tool["name"] for tool in _recv(proc)["result"]["tools"]}
-        assert tools == {"wait_for_event", "list_jobs", "job_digest",
+        assert tools == {"wait_for_event", "list_jobs", "job_digest", "wakey_note",
                          "wakey_submit", "wakey_status", "wakey_cancel"}
     finally:
         proc.kill()

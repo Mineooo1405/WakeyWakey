@@ -1,0 +1,45 @@
+{
+  "note": "Shared by tests/test_journal.py and plugin/test/journal.test.mjs: the two redaction implementations must agree on every sample.",
+  "samples": [
+    {
+      "text": "token hf_abcdefghijklmnopqrstuvwx in the log",
+      "expected": "token hf_<redacted> in the log"
+    },
+    {
+      "text": "key sk-abcdefghijklmnop1234 used",
+      "expected": "key sk-<redacted> used"
+    },
+    {
+      "text": "leaked gh p  ghp_012345678901234567890123456789012345",
+      "expected": "leaked gh p  gh_<redacted>"
+    },
+    {
+      "text": "DB_PASSWORD=s3cretvalue in env",
+      "expected": "DB_PASSWORD=<redacted> in env"
+    },
+    {
+      "text": "Authorization: Bearer abcdefgh12345678",
+      "expected": "Authorization: Bearer <redacted>"
+    },
+    {
+      "text": "postgres://user:pw@host:5432/db",
+      "expected": "postgres://<redacted>@host:5432/db"
+    },
+    {
+      "text": "AKIAABCDEFGHIJKLMNOP rotated",
+      "expected": "AKIA<redacted> rotated"
+    },
+    {
+      "text": "xoxb-1234567890-abcdefghijkl",
+      "expected": "xox<redacted>"
+    },
+    {
+      "text": "nothing secret here",
+      "expected": "nothing secret here"
+    },
+    {
+      "text": "-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----",
+      "expected": "<redacted>-private-key"
+    }
+  ]
+}

@@ -1,0 +1,318 @@
+"""Per-job journal: what happened, what the woken turn decided, what comes next.
+
+One markdown file per job under ``<WAKEY_HOME>/journal/`` and one line per wake in
+``INDEX.md``.  The woken turn writes entries through the MCP tool ``wakey_note``;
+the plugin writes an ``auto`` entry when a turn ends without a note, so a job
+never loses its wake record.  A real note for the same wake replaces the auto
+entry instead of duplicating it.
+
+Nothing here deletes: a file that grows past its cap moves aside
+(``<job>.2.md`` ... ``<job>.3.md``, three generations kept), and every text is
+redacted before it is written.
+"""
+from __future__ import annotations
+
+import os
+import re
+import time
+from pathlib import Path
+from typing import Any, Iterable
+
+from wakey import state
+from wakey.redact import redact
+from wakey.util import read_json, write_json
+
+SAFE_JOB_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+UNSAFE_CHARS_RE = re.compile(r"[^A-Za-z0-9._-]")
+MAX_NOTE = 4000
+MAX_AUTO = 2000
+JOB_CAP = 256 * 1024
+INDEX_CAP = 1024 * 1024
+KEEP = 3
+HEADER_RE = re.compile(
+    r"^## (?P<iso>\S+) seq=(?P<seq>[^ ]*) rule=(?P<rule>[^ ]*) label=(?P<label>[^ ]*)"
+    r" kind=(?P<kind>\S+)\s*$")
+NOTE_KINDS = ("note", "note-steer", "note-copy")
+AUTO_KINDS = ("auto", "auto-steer")
+NONE_KIND = "none"
+
+
+class JournalError(Exception):
+    """A journal entry that must not be written (bad job name, no text)."""
+
+
+def _iso(when: float | None = None) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when if when else time.time()))
+
+
+def safe_job(job: str) -> str:
+    """A job name usable as a file name: ``[A-Za-z0-9._-]``, no ``..``."""
+    text = str(job or "").strip()
+    if not text or ".." in text or not SAFE_JOB_RE.match(text):
+        raise JournalError(
+            f"invalid job name {job!r}: use [A-Za-z0-9._-] only, at most 128 characters, no '..'")
+    return text
+
+
+def _safe_file_part(value: str) -> str:
+    return UNSAFE_CHARS_RE.sub("_", str(value or ""))[:128] or "unknown"
+
+
+def directory() -> Path:
+    return state.home() / "journal"
+
+
+def job_path(job: str) -> Path:
+    return directory() / f"{safe_job(job)}.md"
+
+
+def index_path() -> Path:
+    return directory() / "INDEX.md"
+
+
+def pending_path(session_id: str) -> Path:
+    return directory() / "pending" / f"{_safe_file_part(session_id)}.json"
+
+
+# -- storage ---------------------------------------------------------------
+
+def _rotate(path: Path, cap: int) -> None:
+    """Move ``path`` aside when it is at least ``cap`` bytes; keep KEEP generations."""
+    try:
+        if not path.is_file() or path.stat().st_size < cap:
+            return
+    except OSError:
+        return
+    base = path.with_suffix("")
+    for number in range(KEEP - 1, 0, -1):
+        source = base.with_name(f"{base.name}.{number}.md")
+        if source.is_file():
+            os.replace(source, base.with_name(f"{base.name}.{number + 1}.md"))
+    os.replace(path, base.with_name(f"{base.name}.2.md"))
+
+
+def _read(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _append(path: Path, text: str, cap: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _rotate(path, cap)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(text)
+
+
+def _blocks(text: str) -> list[str]:
+    parts = re.split(r"(?m)^(?=## )", text)
+    return [part for part in parts if part.strip()]
+
+
+def _header(block: str) -> dict[str, str] | None:
+    first = block.splitlines()[0] if block else ""
+    match = HEADER_RE.match(first)
+    return match.groupdict() if match else None
+
+
+def _entry(iso: str, seq: Any, rule: str, label: str, kind: str, text: str) -> str:
+    header = (f"## {iso} seq={seq} rule={_safe_file_part(rule) or '-'} "
+              f"label={_safe_file_part(label) or '-'} kind={_safe_file_part(kind)}")
+    body = text.strip() or "-"
+    return f"{header}\n{body}\n\n"
+
+
+def _clean(text: str, kind: str) -> str:
+    limit = MAX_NOTE if kind.startswith("note") else MAX_AUTO
+    return redact(str(text or "").strip())[:limit]
+
+
+def _is_kind(entry: dict[str, str] | None, kinds: Iterable[str]) -> bool:
+    return bool(entry) and str(entry.get("kind") or "").split("-")[0] in kinds
+
+
+def has_note(job: str, seqs: Iterable[int]) -> bool:
+    wanted = {str(int(seq)) for seq in seqs}
+    for block in _blocks(_read(job_path(job))):
+        entry = _header(block)
+        if _is_kind(entry, ("note",)) and str(entry.get("seq")) in wanted:
+            return True
+    return False
+
+
+def notes_for(job: str, seqs: Iterable[int]) -> list[str]:
+    """Text of the real notes already written for these wake seqs."""
+    wanted = {str(int(seq)) for seq in seqs}
+    found = []
+    for block in _blocks(_read(job_path(job))):
+        entry = _header(block)
+        if str(entry.get("kind") or "").split("-")[0] != "note":
+            continue
+        if str(entry.get("seq")) not in wanted:
+            continue
+        body = "\n".join(block.splitlines()[1:]).strip()
+        if body and body != "-":
+            found.append(body)
+    return found
+
+
+def append(job: str, *, seq: int, rule: str = "", label: str = "", kind: str = "note",
+           text: str = "", when: float | None = None, session: str = "") -> dict[str, Any]:
+    """Write one entry; a note replaces an auto/none entry for the same seq."""
+    safe_job(job)
+    entry_kind = kind if kind in ("note", "note-steer", "note-copy", "auto", "auto-steer",
+                                  "none") else "note"
+    body = _clean(text, entry_kind)
+    path = job_path(job)
+    iso = _iso(when)
+    block = _entry(iso, int(seq), rule, label, entry_kind, body)
+    replaced = False
+    if entry_kind.startswith("note"):
+        kept = []
+        for candidate in _blocks(_read(path)):
+            header = _header(candidate)
+            same = header and str(header.get("seq")) == str(int(seq))
+            if same and (header.get("kind") or "") in ("auto", "auto-steer", "none"):
+                replaced = True
+                kept.append(block)  # the real note takes the auto entry's place
+                continue
+            kept.append(candidate)
+        if replaced:
+            _rotate(path, JOB_CAP)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("".join(part if part.endswith("\n\n") else part.rstrip("\n") + "\n\n"
+                                    for part in kept), encoding="utf-8")
+        else:
+            _append(path, block, JOB_CAP)
+    else:
+        _append(path, block, JOB_CAP)
+    if not replaced:
+        _append_index(iso, job, seq, rule, label, entry_kind, session)
+    return {"job": job, "seq": int(seq), "kind": entry_kind, "path": str(path),
+            "replaced": replaced, "text": body}
+
+
+def _append_index(iso: str, job: str, seq: Any, rule: str, label: str, kind: str,
+                  session: str) -> None:
+    line = (f"{iso} seq={seq} {job} rule={_safe_file_part(rule) or '-'} "
+            f"label={_safe_file_part(label) or '-'} kind={kind}")
+    if session:
+        line += f" session={_safe_file_part(session)}"
+    _append(index_path(), line + "\n", INDEX_CAP)
+
+
+# -- the woken turn --------------------------------------------------------
+
+def pending_jobs(session_id: str) -> dict[str, dict[str, Any]]:
+    raw = read_json(pending_path(session_id), {}) or {}
+    jobs = raw.get("jobs") if isinstance(raw, dict) else None
+    return jobs if isinstance(jobs, dict) else {}
+
+
+def write_pending(session_id: str, jobs: dict[str, Any], *, steered: bool = False,
+                  when: float | None = None) -> Path:
+    path = pending_path(session_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_json(path, {"session": session_id, "at": when if when else time.time(),
+                      "steered": bool(steered), "jobs": jobs})
+    return path
+
+
+def known_jobs() -> list[str]:
+    names = set()
+    try:
+        names.update(path.name for path in state.jobs_dir().iterdir() if path.is_dir())
+    except OSError:
+        pass
+    try:
+        names.update(path.stem for path in directory().glob("*.md") if path.stem != "INDEX")
+    except OSError:
+        pass
+    return sorted(names)
+
+
+def note(job: str, text: str, *, session: str = "", seq: int | None = None,
+         when: float | None = None) -> dict[str, Any]:
+    """A note from the woken turn: only jobs of this wake, or jobs wakey knows."""
+    safe_job(job)
+    if not str(text or "").strip():
+        raise JournalError("text is required: result, decision, next step")
+    pending = pending_jobs(session)
+    known = known_jobs()
+    if job not in pending and job not in known:
+        valid = sorted(set(pending) | set(known))[:20]
+        raise JournalError(
+            f"job {job!r} is not in this wake's batch and wakey does not know it; "
+            f"valid jobs: {', '.join(valid) or 'none'}")
+    chosen = seq
+    if chosen is None and job in pending:
+        chosen = pending[job].get("seq")
+    if chosen is None:
+        chosen = _last_seq(job)
+    rule = str((pending.get(job) or {}).get("rule") or "")
+    label = str((pending.get(job) or {}).get("label") or "")
+    steered = bool((pending.get(job) or {}).get("steered"))
+    return append(job, seq=int(chosen or 0), rule=rule, label=label,
+                  kind="note-steer" if steered else "note", text=text,
+                  when=when, session=session)
+
+
+def auto(job: str, seq: int, text: str, *, rule: str = "", label: str = "",
+         steered: bool = False, when: float | None = None, session: str = "") -> dict[str, Any]:
+    """The fallback entry written by the plugin when a turn ends without a note."""
+    kind = "auto-steer" if steered else "auto"
+    body = text if str(text or "").strip() else "no reply (turn interrupted or no assistant message)"
+    if not str(text or "").strip():
+        kind = NONE_KIND
+    return append(job, seq=seq, rule=rule, label=label, kind=kind, text=body,
+                  when=when, session=session)
+
+
+def _last_seq(job: str) -> int:
+    best = 0
+    for block in _blocks(_read(job_path(job))):
+        entry = _header(block)
+        try:
+            best = max(best, int(str(entry.get("seq") or 0)))
+        except (TypeError, ValueError):
+            continue
+    return best
+
+
+# -- reading ---------------------------------------------------------------
+
+def entries(job: str) -> list[dict[str, Any]]:
+    rows = []
+    for block in _blocks(_read(job_path(job))):
+        header = _header(block)
+        if not header:
+            continue
+        body = "\n".join(block.splitlines()[1:]).strip()
+        rows.append({**header, "text": body})
+    return rows
+
+
+def index_lines(tail: int = 20) -> list[str]:
+    lines = [line for line in _read(index_path()).splitlines() if line.strip()]
+    return lines[-tail:] if tail else lines
+
+
+def render(job: str, tail: int = 20) -> str:
+    rows = entries(job)
+    if not rows:
+        return f"journal: no entries for {job} ({job_path(job)})"
+    lines = [f"journal: {job}  {len(rows)} entr{'y' if len(rows) == 1 else 'ies'}  {job_path(job)}"]
+    for row in rows[-tail:] if tail else rows:
+        lines.append("")
+        lines.append(f"## {row['iso']} seq={row['seq']} rule={row['rule']} "
+                     f"label={row['label']} kind={row['kind']}")
+        lines.append(row["text"])
+    return "\n".join(lines)
+
+
+def render_index(tail: int = 20) -> str:
+    lines = index_lines(tail)
+    if not lines:
+        return f"journal: the index is empty ({index_path()})"
+    return f"journal index (last {len(lines)} of {len(index_lines(0))}):\n" + "\n".join(lines)

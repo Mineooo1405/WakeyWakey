@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 import time
@@ -115,6 +116,26 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {"job_id": {"type": "string"}, "reason": {"type": "string"},
                            "project": {"type": "string"}},
             "required": ["job_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "wakey_note",
+        "description": (
+            "Record one journal entry for a job you were woken about: what the result was, "
+            "what you decided, what happens next. Call it once per job after handling a wake. "
+            "A note replaces the automatic entry for the same wake instead of duplicating it."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job": {"type": "string", "description": "job id from the wake line, e.g. e_both_s0"},
+                "text": {"type": "string",
+                         "description": "result, decision and next step, in a few lines"},
+                "seq": {"type": "integer",
+                        "description": "wake seq from the wake line; defaults to this wake batch"},
+            },
+            "required": ["job", "text"],
             "additionalProperties": False,
         },
     },
@@ -425,8 +446,39 @@ def _tool_cancel(feed: RemoteFeed | None, arguments: dict[str, Any]) -> str:
                        "reason": row["reason"]}, indent=2, sort_keys=True)
 
 
+def _tool_note(arguments: dict[str, Any]) -> str:
+    """Write one journal entry from the woken turn."""
+    from wakey import journal
+
+    job = str(arguments.get("job") or "").strip()
+    text = str(arguments.get("text") or "").strip()
+    if not job:
+        return "error: job is required (the job id from the wake line)"
+    if not text:
+        return "error: text is required: result, decision, next step"
+    raw_seq = arguments.get("seq")
+    try:
+        seq = int(raw_seq) if raw_seq is not None else None
+    except (TypeError, ValueError):
+        return "error: seq must be an integer"
+    session = os.environ.get(state.ENV_SESSION, "")
+    try:
+        row = journal.note(job, text, session=session, seq=seq)
+    except journal.JournalError as err:
+        return f"error: {err}"
+    pending = journal.pending_jobs(session)
+    extra = ""
+    if session and job not in pending:
+        extra = "\nnote: this job was not in the last wake batch for this session"
+    return (f"journal: {row['path']}\njob: {job} seq={row['seq']} kind={row['kind']}"
+            f"{' (replaced the auto entry)' if row['replaced'] else ''}{extra}")
+
+
 def call_tool(name: str, arguments: dict[str, Any]) -> str:
     feed = _REMOTE_FEED
+    if name == "wakey_note":
+        # The journal is local by design: it records the laptop turn, not server state.
+        return _tool_note(arguments)
     if feed is not None:
         if name == "wakey_submit":
             return _tool_submit(feed, arguments)

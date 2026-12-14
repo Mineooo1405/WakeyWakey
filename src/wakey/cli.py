@@ -368,6 +368,26 @@ def cmd_jobs(argv: list[str]) -> int:
     return 0
 
 
+def cmd_journal(argv: list[str]) -> int:
+    """Print one job's journal, or the wake index."""
+    from wakey import journal
+
+    parser = argparse.ArgumentParser(prog="wakey journal")
+    parser.add_argument("job", nargs="?", default="")
+    parser.add_argument("--index", action="store_true", help="the one-line-per-wake index")
+    parser.add_argument("--tail", type=int, default=20, help="entries to print (default 20)")
+    args = parser.parse_args(argv)
+    if args.index or not args.job:
+        print(journal.render_index(max(1, args.tail)))
+        return 0
+    try:
+        print(journal.render(args.job, max(1, args.tail)))
+    except journal.JournalError as err:
+        print(f"journal: {err}", file=sys.stderr)
+        return 2
+    return 0
+
+
 def cmd_reap(argv: list[str]) -> int:
     if argv:
         print("wakey reap takes no arguments", file=sys.stderr)
@@ -1424,6 +1444,8 @@ HELP = """usage: wakey <command> [options]
   watch --container NAME [--name N] [--timeout S]         watch a docker container
   digest JOB_ID                                           print one digest
   jobs                                                    list jobs
+  journal JOB [--tail N]                                  one job's journal
+  journal --index [--tail N]                              one line per wake
   kill JOB_ID                                             stop a running job's worker
   reap                                                    recover lost/missed jobs
   stream --after N [--once] [--keepalive S]               follow the event stream
@@ -1495,6 +1517,7 @@ def main(argv: list[str] | None = None) -> int:
         "_supervise": cmd_supervise,
         "digest": cmd_digest,
         "jobs": cmd_jobs,
+        "journal": cmd_journal,
         "reap": cmd_reap,
         "kill": cmd_kill,
         "docker": cmd_docker,

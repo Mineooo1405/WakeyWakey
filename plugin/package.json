@@ -10,6 +10,7 @@
   "files": [
     "index.js",
     "wakey-bridge.js",
+    "journal.js",
     "remotes.js",
     "cordis.patch.yml",
     "README.md",

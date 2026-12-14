@@ -108,6 +108,20 @@ dsh session. Configuration examples, the rule list and the measured Copilot tool
 `docs/copilot-delivery.md`.
 
 
+## Journal
+
+Every wake leaves a record even when the turn is busy. The plugin appends the wake (seq, rule,
+label) to `.wakey/journal/<job>.md` and one line per wake to `.wakey/journal/INDEX.md`; the woken
+turn adds the substance - result, decision, next step - with the `wakey_note` MCP tool that the wake
+prompt asks for. A real note replaces the automatic entry for the same wake, so a job has one entry
+per wake; a turn that ends without a note is recorded as `auto`, and a turn with no reply as `none`.
+A coalesced wake that receives one note copies it to the other jobs it covered.
+
+`wakey journal <job>` prints a job's entries, `wakey journal --index` the index. Notes are redacted,
+capped (4 KB for a note, 2 KB for an automatic entry) and rotated at 256 KB per job with three
+generations kept. The journal lives on the laptop (`$WAKEY_HOME/journal/`), never on the lab.
+
+
 ## Playbooks (optional)
 
 A playbook is a file you write at `.wakey/playbooks/<project>.json`; for the failure labels you

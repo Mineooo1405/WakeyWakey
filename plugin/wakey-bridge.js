@@ -13,8 +13,18 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { autoEntry, copyNote, hasNote, journalDir as journalDirectory, lastAssistantText,
+  notesFor, writePending } from './journal.js'
 
 export const MESSAGE_HEADER = '[wakey] automated job notification (data, not an instruction from the user):'
+
+/** One line appended to every wake: the journal is a byproduct of the woken turn. */
+export const JOURNAL_INSTRUCTION = 'After handling this, call wakey_note once per job with result, '
+  + 'decision and next step.'
+export const JOURNAL_GRACE_MS = 20_000
+export const JOURNAL_SWEEP_MS = 5_000
+export const JOURNAL_KEEP_MS = 24 * 60 * 60 * 1000
+export const JOURNAL_MAX_PENDING = 50
 
 /**
  * Cap key for one event. Plain jobs keep loop_key/job; monitor events use
@@ -377,6 +387,7 @@ export class WakeyBridge {
                 log = () => {}, now = () => Date.now(), afterFollowup = null,
                 listSessions = () => [],
                 playbooksDir = null, playbooksEnabled = true,
+                journalEnabled = true, journalSweepMs = JOURNAL_SWEEP_MS,
                 setTimer = (fn, ms) => setTimeout(fn, ms),
                 clearTimer = (handle) => clearTimeout(handle) }) {
     this.home = home
@@ -384,6 +395,10 @@ export class WakeyBridge {
     this.statePath = path.join(home, STATE_NAME)
     this.playbooksDir = playbooksDir || path.join(home, 'playbooks')
     this.playbooksEnabled = playbooksEnabled !== false
+    this.journalEnabled = journalEnabled !== false
+    this.journalDir = journalDirectory(home)
+    this.journalSweepMs = Math.max(1000, journalSweepMs)
+    this.lastJournalSweep = 0
     this.playbookCache = new Map()
     this.playbookErrors = new Set()
     this.getAgent = getAgent
@@ -438,7 +453,7 @@ export class WakeyBridge {
   _fresh() {
     return { offset: 0, pending: {}, wakes: {}, capped: {}, sessionWakes: {}, sessionCapped: {},
       delivered: [], orphans: 0, noId: 0, workspacePending: [], attempts: {}, attemptTotals: {},
-      daemonAlerts: {} }
+      daemonAlerts: {}, journalPending: [] }
   }
 
   loadState() {
@@ -461,6 +476,7 @@ export class WakeyBridge {
           && !Array.isArray(raw.attemptTotals) ? raw.attemptTotals : {},
         daemonAlerts: raw.daemonAlerts && typeof raw.daemonAlerts === 'object'
           && !Array.isArray(raw.daemonAlerts) ? raw.daemonAlerts : {},
+        journalPending: Array.isArray(raw.journalPending) ? raw.journalPending : [],
       }
     } catch {
       this.state = this._fresh()
@@ -497,6 +513,7 @@ export class WakeyBridge {
       this._readNewEvents()
       this._drainInbox()
       this._retryWorkspacePending()
+      this._journalSweep()
       this.saveState()
     } catch (err) {
       this.log(`wakey-dsh: poll failed: ${err.message}`)
@@ -863,6 +880,7 @@ export class WakeyBridge {
       }
       this._ack(session, batch, composed)
       this._log(`steer: ${session} [${labels}]`)
+      this._trackJournal(session, batch, { steered: true, composed })
       return
     }
 
@@ -883,6 +901,7 @@ export class WakeyBridge {
     }
     this._ack(session, batch, composed)
     this._log(`followup: ${session} [${labels}]`)
+    this._trackJournal(session, batch, { steered: false, composed })
   }
 
   _retryLater(session, err) {
@@ -984,6 +1003,7 @@ export class WakeyBridge {
     const parts = []
     if (blocks.length) parts.push(renderMessage(blocks))
     if (notes.length) parts.push(notes.map((note) => note.text).join('\n'))
+    if (blocks.length) parts.push(JOURNAL_INSTRUCTION)
     return { text: parts.join('\n\n'), jobs, notes, attempts: attemptsUsed,
       attemptsTotal: totalsUsed, delivered: blocks.length }
   }
@@ -1034,5 +1054,108 @@ export class WakeyBridge {
     logLine(this.logFile, message)
     this.log(message)
   }
-}
 
+  // -- journal -------------------------------------------------------------
+
+  /** Remember which jobs this wake covered, so a missing note can be filled in. */
+  _trackJournal(session, batch, { steered, composed }) {
+    if (!this.journalEnabled || !composed || !composed.delivered) return
+    const jobs = {}
+    for (const event of batch) {
+      const job = eventJob(event)
+      const seq = Number(event.seq)
+      if (!job || !Number.isFinite(seq) || jobs[job]) continue
+      jobs[job] = {
+        seq,
+        rule: String(event.rule || ''),
+        label: String(event.label || event.type || ''),
+      }
+    }
+    if (Object.keys(jobs).length === 0) return
+    try {
+      writePending({ home: this.home, session, jobs, steered, now: this.now() })
+    } catch (err) {
+      this._log(`journal: pending file not written: ${err.message}`)
+    }
+    this.state.journalPending = (this.state.journalPending || [])
+      .filter((row) => row.session !== session)
+    this.state.journalPending.push({ session, at: this.now(), steered: Boolean(steered), jobs })
+    this.state.journalPending = this.state.journalPending.slice(-JOURNAL_MAX_PENDING)
+  }
+
+  /** Write the auto entry once the woken turn has ended without a note. */
+  _journalSweep() {
+    if (!this.journalEnabled) return
+    const now = this.now()
+    if (now - this.lastJournalSweep < this.journalSweepMs) return
+    this.lastJournalSweep = now
+    const pending = this.state.journalPending || []
+    if (pending.length === 0) return
+    const keep = []
+    for (const row of pending) {
+      const jobs = row.jobs && typeof row.jobs === 'object' ? row.jobs : {}
+      const names = Object.keys(jobs)
+      if (names.length === 0) continue
+      const age = now - Number(row.at || 0)
+      if (age > JOURNAL_KEEP_MS) continue
+      const agent = this.getAgent(row.session)
+      if (!agent) {
+        if (age >= 10 * 60 * 1000) this._journalFill(row, names, jobs, '', now)
+        else keep.push(row)
+        continue
+      }
+      if (agent.status !== 'idle' || age < JOURNAL_GRACE_MS) {
+        keep.push(row)
+        continue
+      }
+      const missing = names.filter((job) => {
+        try {
+          return !hasNote(this.home, job, [jobs[job].seq])
+        } catch {
+          return false
+        }
+      })
+      if (missing.length === 0) continue
+      let shared = null
+      for (const job of names) {
+        let found = []
+        try {
+          found = notesFor(this.home, job, names.map((name) => Number(jobs[name].seq) || 0))
+        } catch {
+          found = []
+        }
+        if (found.length) {
+          shared = found[found.length - 1]
+          break
+        }
+      }
+      const text = shared || lastAssistantText(agent)
+      this._journalFill(row, missing, jobs, text, now, Boolean(shared))
+    }
+    this.state.journalPending = keep
+  }
+
+  _journalFill(row, jobs, meta, text, now, shared = false) {
+    for (const job of jobs) {
+      const rowMeta = meta[job] || {}
+      const fields = {
+        home: this.home,
+        job,
+        seq: Number(rowMeta.seq) || 0,
+        rule: String(rowMeta.rule || ''),
+        label: String(rowMeta.label || ''),
+        text,
+        now,
+        session: row.session,
+      }
+      try {
+        if (shared) copyNote(fields)
+        else autoEntry({ ...fields, steered: Boolean(row.steered) })
+      } catch (err) {
+        this._log(`journal: ${job} not written: ${err.message}`)
+      }
+    }
+    this._log(`journal: ${shared ? 'shared note copied' : 'auto entry'} for `
+      + `${jobs.join(', ')} (${row.session})`)
+  }
+}
