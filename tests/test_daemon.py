@@ -909,3 +909,20 @@ def test_an_adopted_job_without_a_name_match_falls_back_to_the_default_once():
     logged = [line for line in log_rows() if line["action"] == "family-default"]
     assert len(logged) == 1
     assert logged[0]["job"] == "unknown_job" and logged[0]["family"] == "qf"
+
+
+def test_a_row_from_an_older_config_is_remapped_when_it_is_adopted_again():
+    """The live daemon wrote `family: default`; the new config has qf/both/smoke."""
+    families = {"qf": {"timeout_min": 120, "output_gb": 10},
+                "both": {"timeout_min": 3300, "output_gb": 40, "expect_min": 1633.0},
+                "smoke": {"timeout_min": 20, "output_gb": 2}}
+    cfg = config(families=families, default_family="qf",
+                 family_match=[{"pattern": "^e_both_", "family": "both"}])
+    stale = row("dense-e_both_s0", name="e_both_s0", status="failed", family="default")
+    docker = FakeDocker()
+    docker.names = ["da_e_both_s0"]
+    docker.inspect = {"da_e_both_s0": inspect_line(running=True)}
+    make(cfg, docker=docker).tick()
+    rows = queue.all_rows("dense")
+    assert rows[0]["job_id"] == stale["job_id"]
+    assert rows[0]["family"] == "both" and rows[0]["expect_min"] == 1633.0

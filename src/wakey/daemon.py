@@ -422,7 +422,12 @@ class Daemon:
                 continue
             if job in self.state.checkpointed or name.startswith("smoke_"):
                 continue
-            family = project.family_for(self.config, row.get("family"))
+            try:
+                family = project.family_for(self.config, row.get("family"))
+            except project.ProjectError as exc:
+                # a row written under an older config: no family, no checkpoint
+                self._log_skip(job, str(exc))
+                continue
             entry = (self.config.get("families") or {}).get(family) or {}
             try:
                 expect_min = float(row.get("expect_min") or entry.get("expect_min") or 0.0)
@@ -605,7 +610,9 @@ class Daemon:
                     row["adopted"] = True
                     row["container"] = name
                     row["started_at"] = row.get("started_at") or now
-                    row.setdefault("family", family)
+                    if row.get("family") not in (self.config.get("families") or {}):
+                        # a row written under an older config, or none at all
+                        row["family"] = family
                     if not row.get("expect_min"):
                         row["expect_min"] = self._family_expect_min(family)
                     queue.write_row(row)
