@@ -133,6 +133,11 @@ def _parse_family(name: str, raw: Any) -> dict[str, Any]:
                                f"families.{name}.timeout_min", low=1, high=10080),
         "output_gb": _as_number(raw.get("output_gb", DEFAULT_FAMILY["output_gb"]),
                                 f"families.{name}.output_gb", low=0.0, high=100000.0),
+        # One job per family at a time by default: a smoke family never runs its
+        # containers side by side, and CPU-only jobs are bounded here rather
+        # than by gpus.max_concurrent.
+        "max_concurrent": _as_int(raw.get("max_concurrent", 1),
+                                  f"families.{name}.max_concurrent", low=1, high=64),
         "checkpoint_at": _as_number(raw.get("checkpoint_at", 0.25),
                                     f"families.{name}.checkpoint_at", low=0.0,
                                     high=1.0),
@@ -247,13 +252,20 @@ def normalize(config: Any) -> dict[str, Any]:
                 f"mount host {spec['host']} is outside data_root {data_root}")
         if ".." in spec["target"].split("/"):
             raise ProjectError(f"mount target must not contain '..': {spec['target']!r}")
-    targets: dict[str, str] = {}
-    for spec in ro + rw + [item for items in rw_by_family.values() for item in items]:
-        if spec["target"] in targets and targets[spec["target"]] != spec["host"]:
-            raise ProjectError(
-                f"two mounts share the container path {spec['target']}: "
-                f"{targets[spec['target']]} and {spec['host']}")
-        targets[spec["target"]] = spec["host"]
+    # Two mounts on one container path make docker refuse the job ("Duplicate
+    # mount point"), so every *effective* set must be checked: the ro list plus
+    # the family's rw override, with the ro entry the override replaces removed.
+    for family_name in [None, *sorted(rw_by_family)]:
+        specs = _effective_mounts({"mounts": {"ro": ro, "rw": rw,
+                                              "rw_by_family": rw_by_family}}, family_name)
+        seen: dict[str, str] = {}
+        for spec in specs:
+            if spec["target"] in seen:
+                raise ProjectError(
+                    "two mounts share the container path "
+                    f"{spec['target']} ({seen[spec['target']]} and {spec['host']})"
+                    + (f" for family {family_name}" if family_name else ""))
+            seen[spec["target"]] = spec["host"]
     if not any(_under(out["workdir"], spec["target"]) for spec in ro + rw):
         raise ProjectError(
             f"workdir {out['workdir']} is not visible through any mount; "
@@ -750,6 +762,25 @@ def _under(path: str, root: str) -> bool:
     return path == root or path.startswith(root.rstrip("/") + "/")
 
 
+def _effective_mounts(config: dict[str, Any], family: str | None) -> list[dict[str, str]]:
+    """The mount list one family sees, with its rw override replacing the ro entry."""
+    mounts = config["mounts"]
+    rw_extra = (mounts.get("rw_by_family") or {}).get(family or "") or []
+    extra_targets = {item["target"] for item in rw_extra}
+    specs = [item for item in mounts["ro"] if item["target"] not in extra_targets]
+    return specs + list(mounts["rw"]) + list(rw_extra)
+
+
+def family_limit(config: dict[str, Any], family: str | None = None) -> int:
+    """How many jobs of this family may run at once (default 1)."""
+    entry = (config.get("families") or {}).get(family_for(config, family)) or {}
+    try:
+        value = int(entry.get("max_concurrent") or 1)
+    except (TypeError, ValueError):
+        return 1
+    return max(1, value)
+
+
 def mount_specs(config: dict[str, Any], wakey_dir: str, job: str,
                 family: str | None = None) -> list[dict[str, str]]:
     """Mounts for one job, ``{job}`` substituted, with the wakey dir kept out.
@@ -798,7 +829,9 @@ def host_path(config: dict[str, Any], path: str, family: str | None = None) -> s
 
 
 def docker_argv(config: dict[str, Any], command: list[str], job: str, gpus: list[int],
-                wakey_dir: str, family: str | None = None) -> list[str]:
+                wakey_dir: str, family: str | None = None, *,
+                limits: dict[str, str] | None = None,
+                workdir: str | None = None) -> list[str]:
     """Exact ``docker run`` argv for one real job (no shell involved).
 
     ``--gpus`` takes a CSV device request: ``device=2`` is one field, so the
@@ -819,7 +852,9 @@ def docker_argv(config: dict[str, Any], command: list[str], job: str, gpus: list
             "--label", f"wakey.job={job}"]
     if gpus:
         args += ["--gpus", '"device=' + ",".join(str(item) for item in sorted(gpus)) + '"']
-    resources = config.get("resources") or {}
+    resources = dict(config.get("resources") or {})
+    if limits:
+        resources.update(limits)
     if "cpus" in resources:
         args += ["--cpus", resources["cpus"]]
     if "memory" in resources:
@@ -829,7 +864,7 @@ def docker_argv(config: dict[str, Any], command: list[str], job: str, gpus: list
     args.append(f"--pull={config['images']['pull']}")
     for spec in mount_specs(config, wakey_dir, job, family):
         args += ["-v", f"{spec['host']}:{spec['target']}:{spec['mode']}"]
-    args += ["-w", config["workdir"]]
+    args += ["-w", workdir or config["workdir"]]
     for key, value in sorted(config.get("env", {}).items()):
         args += ["-e", f"{key}={value}"]
     args += [image_for(config, family), *command]

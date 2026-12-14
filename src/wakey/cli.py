@@ -156,7 +156,8 @@ def cmd_mcp(argv: list[str]) -> int:
 
 def cmd_daemon(argv: list[str]) -> int:
     if not argv:
-        print("usage: wakey daemon run --project P [--shadow] | wakey daemon status",
+        print("usage: wakey daemon run --project P [--shadow | --mode smoke-only] | "
+              "wakey daemon status",
               file=sys.stderr)
         return 2
     action, rest = argv[0], argv[1:]
@@ -167,18 +168,22 @@ def cmd_daemon(argv: list[str]) -> int:
         parser.add_argument("--project", required=True)
         parser.add_argument("--shadow", action="store_true",
                             help="decide and record only; never launch (phase 3a)")
+        parser.add_argument("--mode", default="", choices=list(daemon_mod.MODES),
+                            help="shadow (default) or smoke-only (phase 3b: launch family smoke)")
         parser.add_argument("--poll", type=float, default=None)
         parser.add_argument("--id", default="", help="daemon id (assigned by the launcher)")
         parser.add_argument("--rules", default="",
                             help="refused: the rules come from the project config")
         parser.add_argument("--once", action="store_true", help="run one tick and print it")
         args = parser.parse_args(rest)
-        if not args.shadow:
-            print("daemon: live dispatch is not implemented; only --shadow runs "
-                  "(phase 3a)", file=sys.stderr)
+        mode = args.mode or ("shadow" if args.shadow else "")
+        if not mode:
+            print("daemon: pass --shadow (phase 3a) or --mode smoke-only (phase 3b)",
+                  file=sys.stderr)
             return 3
         try:
-            return daemon_mod.run(args.project, shadow=True, poll=args.poll,
+            return daemon_mod.run(args.project, shadow=(mode == "shadow"), mode=mode,
+                                  poll=args.poll,
                                   rules_path=args.rules, once=args.once,
                                   daemon_id=args.id)
         except daemon_mod.DaemonError as err:
@@ -1345,6 +1350,8 @@ def cmd_remote(argv: list[str]) -> int:
                             help="project name; --status uses the only configured project")
         parser.add_argument("--shadow", action="store_true",
                             help="phase 3a: decisions only (required)")
+        parser.add_argument("--mode", default="", choices=["shadow", "smoke-only"],
+                            help="shadow (default) or smoke-only: launch family smoke only")
         parser.add_argument("--poll", type=float, default=None)
         parser.add_argument("--rules", default="",
                             help="refused: the rules come from the project config")
@@ -1371,9 +1378,11 @@ def cmd_remote(argv: list[str]) -> int:
                 return 1
             print(f"stop flag: {path}")
             return 0
+        mode = args.mode or ("shadow" if args.shadow else "")
         if args.dry_run:
             plan = remote_mod.daemon_dry_run(args.remote, project=args.project,
-                                             shadow=args.shadow, poll=args.poll)
+                                             shadow=(mode == "shadow"), poll=args.poll,
+                                             mode=mode)
             print("server argv:")
             print("  " + " ".join(shlex_mod.quote(str(part))
                                  for part in [plan["python"], plan["pyz"], *plan["args"]]))
@@ -1383,13 +1392,14 @@ def cmd_remote(argv: list[str]) -> int:
             print("ssh argv:")
             print(f"  {remote_mod.ssh_argv(remote_mod.get(args.remote)) + [plan['script']]!r}")
             return 0
-        if not args.shadow:
-            print("daemon: live dispatch is not implemented; pass --shadow (phase 3a)",
+        if not mode:
+            print("daemon: pass --shadow (phase 3a) or --mode smoke-only (phase 3b)",
                   file=sys.stderr)
             return 3
         try:
             info = remote_mod.start_daemon(args.remote, project=args.project,
-                                           shadow=True, poll=args.poll)
+                                           shadow=(mode == "shadow"), poll=args.poll,
+                                           mode=mode)
         except remote_mod.RemoteError as err:
             print(f"wakey: {err}", file=sys.stderr)
             return 1
@@ -1497,10 +1507,11 @@ HELP = """usage: wakey <command> [options]
   remote monitor <HOST> ... --dry-run                    print the exact launch argv
   remote list                                            configured remotes
   monitor --id ID --name-regex R --target T [--rules F]   project monitor (server side)
-  daemon run --project P [--shadow] [--poll S] [--rules F]  project daemon (server side)
+  daemon run --project P [--shadow | --mode smoke-only] [--poll S]  project daemon (server side)
   daemon run --project P --shadow --once                  one tick, print the decisions
   daemon status [--project P]                             daemon heartbeats and age
   remote daemon <HOST> --project P --shadow [--dry-run]    start a shadow daemon on the server
+  remote daemon <HOST> --project P --mode smoke-only       start a smoke-only daemon (3b)
   remote daemon <HOST> --status                            daemon heartbeats on the server (no --project)
   project init [--project N] [--remote HOST] [--images T] per-project wakey.project.json
   project show|validate [FILE]                             print / check a project file

@@ -4,11 +4,12 @@ from __future__ import annotations
 import io
 import json
 import os
+import shlex
 import subprocess
 
 import pytest
 
-from wakey import cli, daemon, events, monitor, preflight, project, queue, state, stream
+from wakey import cli, daemon, events, guard, monitor, preflight, project, queue, state, stream
 from wakey import remote as remote_mod
 
 DENSE = {
@@ -99,6 +100,57 @@ def free_cards(count: int = 4, *, used: int = 0) -> FakeShell:
     return FakeShell(cards, {})
 
 
+class SmokeShell(FakeShell):
+    """nvidia-smi answers plus the docker run/inspect/rm the dispatch path uses."""
+
+    def __init__(self, cards: list[tuple[int, int, int]] | None = None) -> None:
+        super().__init__(cards or [(index, 0, 24576) for index in range(4)], {})
+        self.containers: dict[str, dict] = {}
+        self.owner: dict[str, str] = {}
+        self.removed: list[str] = []
+
+    def __call__(self, script: str) -> tuple[int, str, str]:
+        if script.startswith("docker "):
+            self.calls.append(script)
+            return self._docker(script)
+        return super().__call__(script)
+
+    def _docker(self, script: str) -> tuple[int, str, str]:
+        parts = shlex.split(script)
+        if parts[:2] == ["docker", "run"]:
+            name = parts[parts.index("--name") + 1]
+            self.containers[name] = {"Running": True, "ExitCode": 0}
+            self.owner[name] = "michael"
+            return 0, "cid-1\n", ""
+        if parts[:2] == ["docker", "inspect"]:
+            template = parts[3] if len(parts) > 3 else ""
+            name = parts[-1]
+            if name not in self.containers:
+                return 1, "", f"Error: No such object: {name}"
+            if ".State" in template:
+                return 0, json.dumps(self.containers[name]), ""
+            if "wakey.owner" in template:
+                return 0, "%s\n" % self.owner.get(name, ""), ""
+            return 0, "true", ""
+        if parts[:2] == ["docker", "rm"]:
+            name = parts[2]
+            self.removed.append(name)
+            self.containers.pop(name, None)
+            return 0, name + "\n", ""
+        raise AssertionError(f"unexpected docker script: {script}")
+
+
+def queue_row(name: str, *, submitted_at: str, family: str = "smoke",
+              gpus: list[int] | None = None, command: list[str] | None = None,
+              status: str = "ready") -> dict:
+    data = {"job_id": f"dense-{name}", "project": "dense", "name": name,
+            "family": family, "command": list(command or ["python", "smoke.py"]),
+            "gpus": list(gpus or []), "env": {}, "status": status, "deps": [],
+            "shadow": False, "submitted_at": submitted_at}
+    queue.write_row(data)
+    return data
+
+
 def row(job_id: str = "dense-smoke", *, name: str = "smoke", status: str = "ready",
         gpus: list[int] | None = None, family: str = "smoke",
         command: list[str] | None = None, deps: list[str] | None = None,
@@ -122,7 +174,8 @@ def with_plan(cfg: dict, command: list[str], gpus: list[int],
 
 
 def make(cfg: dict, cards: FakeShell | None = None, *, docker: FakeDocker | None = None,
-         texts: dict[str, str] | None = None, clock=daemon._wall_clock) -> daemon.Daemon:
+         texts: dict[str, str] | None = None, clock=daemon._wall_clock,
+         mode: str = "shadow") -> daemon.Daemon:
     docker = docker or FakeDocker()
     cards = cards or free_cards()
     mapping = texts or {}
@@ -130,7 +183,7 @@ def make(cfg: dict, cards: FakeShell | None = None, *, docker: FakeDocker | None
                          job_id="d-test", runner=docker, shell=cards,
                          read_text=lambda path: mapping.get(path),
                          emit=lambda event: None, clock=clock,
-                         sleep=lambda seconds: None)
+                         sleep=lambda seconds: None, mode=mode)
 
 
 def log_actions() -> list[str]:
@@ -303,18 +356,31 @@ def test_dependencies_and_blocked_rows_wait_with_their_own_reason():
     assert reasons == {"dense-second": "deps", "dense-blocked": "preflight"}
 
 
-def test_max_concurrent_holds_the_rest_back():
-    for index in range(5):
-        row(f"dense-{index}", name=f"job{index}")
+def test_a_cpu_only_family_is_capped_by_its_own_max_concurrent():
+    """CPU-only rows never count against gpus.max_concurrent: the family is the cap."""
     cfg = config(gpus={"allowed": [0, 1, 2, 3], "min_free_mib": 23000,
-                       "max_concurrent": 4})
+                       "max_concurrent": 1},
+                 families={"smoke": {"timeout_min": 20, "output_gb": 2,
+                                     "max_concurrent": 2}})
+    for index in range(5):
+        row(f"dense-{index}", name=f"job{index}", family="smoke")
+    decisions = make(cfg).tick()
+    actions = [item["action"] for item in decisions]
+    assert actions.count("launch") == 2
+    assert [item["reason"] for item in decisions if item["action"] == "wait"] == [
+        "max_concurrent", "max_concurrent", "max_concurrent"]
+
+
+def test_a_cpu_only_row_does_not_take_a_gpu_slot():
+    cfg = config(gpus={"allowed": [0, 1], "min_free_mib": 23000, "max_concurrent": 1},
+                 families={"default": {"timeout_min": 60, "output_gb": 5},
+                           "smoke": {"timeout_min": 20, "output_gb": 2,
+                                     "max_concurrent": 4}})
+    for index in range(3):
+        row(f"dense-{index}", name=f"job{index}", family="smoke")
     inst = make(cfg)
     decisions = inst.tick()
-    actions = [item["action"] for item in decisions]
-    assert actions.count("launch") == 4
-    assert actions.count("wait") == 1
-    assert [item["reason"] for item in decisions if item["action"] == "wait"] == [
-        "max_concurrent"]
+    assert [item["action"] for item in decisions].count("launch") == 3
 
 
 # -- adoption and shadow input ----------------------------------------------
@@ -598,10 +664,19 @@ def test_the_heartbeat_is_written_every_tick_and_status_reads_it():
     assert "daemon dense mode=shadow shadow=True" in daemon.status("dense")
 
 
-def test_launching_raises_in_shadow_mode():
-    inst = make(config())
-    with pytest.raises(daemon.DaemonError, match="not implemented"):
-        inst._launch("dense-x")
+def test_shadow_mode_never_starts_a_container():
+    """A launch decision in shadow mode is a record, not a docker run."""
+    command = ["python", "train.py"]
+    cfg = with_plan(config(), command, [0], family="default")
+    queue_row("gpu_a", submitted_at="2026-12-14T03:00:00Z", family="default",
+              gpus=[0], command=command)
+    shell = SmokeShell()
+    inst = make(cfg, cards=shell, mode="shadow")
+    inst.tick()
+    decisions = inst.tick()
+    assert [item["action"] for item in decisions] == ["launch"]
+    assert not [call for call in shell.calls if call.startswith("docker run")]
+    assert queue.all_rows("dense")[0]["status"] == "ready"
 
 
 def test_the_stream_keepalive_carries_the_daemon_heartbeat(tmp_path):
@@ -780,7 +855,8 @@ def checkpoint_config(tmp_path, *, total=1500, regex=STEP_RE):
 def make_checkpoint(cfg, tmp_path, *, shadow=True, emitted=None):
     """The daemon reads its job log through the injected tail, not the real path."""
     return daemon.Daemon("dense", cfg, {"rules": {}, "poll": 60}, job_id="d-test",
-                         shadow=shadow, runner=FakeDocker(), shell=free_cards(),
+                         mode="shadow" if shadow else "smoke-only",
+                         runner=FakeDocker(), shell=free_cards(),
                          read_text=lambda path: None,
                          emit=(emitted.append if emitted is not None else (lambda event: None)),
                          clock=daemon._wall_clock, sleep=lambda seconds: None,
@@ -1007,3 +1083,156 @@ def test_remote_daemon_stop_does_not_need_a_project(monkeypatch, capsys):
     assert cli.cmd_remote(["daemon", "lab", "--stop", "d20261214-113013-8426"]) == 0
     assert seen == {"remote": "lab", "job": "d20261214-113013-8426"}
     assert "STOP" in capsys.readouterr().out
+
+
+# -- phase 3b: the smoke-only dispatch path ----------------------------------
+
+def launch_of(inst: daemon.Daemon, job_id: str) -> bool:
+    """Call _launch for one row as the dispatcher would, after the mirror."""
+    item = next(row for row in queue.all_rows("dense") if row["job_id"] == job_id)
+    return inst._launch(item, 1_790_000_000.0)
+
+
+def test_smoke_only_launches_a_smoke_row_with_the_forced_limits():
+    queue_row("smoke_c", submitted_at="2026-12-14T03:00:00Z")
+    shell = SmokeShell()
+    inst = make(config(), cards=shell, mode="smoke-only")
+    decisions = inst.tick()
+    assert [item["action"] for item in decisions] == ["launch"]
+    runs = [call for call in shell.calls if call.startswith("docker run")]
+    assert len(runs) == 1
+    parts = shlex.split(runs[0])
+    assert "--gpus" not in parts
+    assert parts[parts.index("--name") + 1] == "da_smoke_c"
+    assert parts[parts.index("--cpus") + 1] == "1"
+    assert parts[parts.index("--memory") + 1] == "512m"
+    assert parts[parts.index("-w") + 1] == "/tmp"
+    assert "--pull=never" in parts
+    assert "wakey.owner=michael" in parts
+    saved = queue.all_rows("dense")[0]
+    assert saved["status"] == "running"
+    assert saved["container"] == "da_smoke_c"
+    assert saved["launched"] is True
+    assert "launch" in log_actions()
+
+
+def test_smoke_only_refuses_a_row_outside_the_smoke_family():
+    queue_row("train_a", submitted_at="2026-12-14T03:00:00Z", family="default")
+    shell = SmokeShell()
+    assert launch_of(make(config(), cards=shell, mode="smoke-only"), "dense-train_a") is None
+    assert not [call for call in shell.calls if call.startswith("docker run")]
+    refused = [entry for entry in log_rows() if entry["action"] == "launch-refused"]
+    assert "is not 'smoke'" in refused[-1]["reason"]
+
+
+def test_smoke_only_refuses_a_row_that_asks_for_gpus():
+    queue_row("smoke_g", submitted_at="2026-12-14T03:00:00Z", gpus=[0])
+    shell = SmokeShell()
+    assert launch_of(make(config(), cards=shell, mode="smoke-only"), "dense-smoke_g") is None
+    assert [entry["reason"] for entry in log_rows()
+            if entry["action"] == "launch-refused"][-1].startswith("row reserves gpus")
+
+
+def test_smoke_only_refuses_a_name_without_the_smoke_prefix():
+    queue_row("train_x", submitted_at="2026-12-14T03:00:00Z")
+    shell = SmokeShell()
+    assert launch_of(make(config(), cards=shell, mode="smoke-only"), "dense-train_x") is None
+    assert "lacks the 'smoke_' prefix" in [entry["reason"] for entry in log_rows()
+                                           if entry["action"] == "launch-refused"][-1]
+
+
+def test_smoke_only_refuses_when_the_owner_label_is_missing(monkeypatch):
+    queue_row("smoke_l", submitted_at="2026-12-14T03:00:00Z")
+    monkeypatch.setattr(project, "docker_argv",
+                        lambda *args, **kwargs: ["run", "-d", "--name", "da_smoke_l"])
+    shell = SmokeShell()
+    assert launch_of(make(config(), cards=shell, mode="smoke-only"), "dense-smoke_l") is None
+    assert not [call for call in shell.calls if call.startswith("docker run")]
+    assert "lacks the wakey.owner" in [entry["reason"] for entry in log_rows()
+                                       if entry["action"] == "launch-refused"][-1]
+
+
+def test_smoke_only_refuses_when_a_global_stop_exists():
+    queue_row("smoke_s", submitted_at="2026-12-14T03:00:00Z")
+    stop = state.home() / "STOP"
+    stop.parent.mkdir(parents=True, exist_ok=True)
+    stop.write_text("stop\n", encoding="utf-8")
+    shell = SmokeShell()
+    assert launch_of(make(config(), cards=shell, mode="smoke-only"), "dense-smoke_s") is None
+    assert not [call for call in shell.calls if call.startswith("docker run")]
+    assert "STOP" in [entry["reason"] for entry in log_rows()
+                      if entry["action"] == "launch-refused"][-1]
+
+
+def test_smoke_only_refuses_when_the_job_has_a_stop_file():
+    queue_row("smoke_j", submitted_at="2026-12-14T03:00:00Z")
+    stop = state.job_dir("dense-smoke_j") / "STOP"
+    stop.parent.mkdir(parents=True, exist_ok=True)
+    stop.write_text("stop\n", encoding="utf-8")
+    shell = SmokeShell()
+    assert launch_of(make(config(), cards=shell, mode="smoke-only"), "dense-smoke_j") is None
+    assert not [call for call in shell.calls if call.startswith("docker run")]
+
+
+def test_smoke_rows_launch_in_plan_order_one_at_a_time():
+    queue_row("smoke_c", submitted_at="2026-12-14T03:00:00Z")
+    queue_row("smoke_b", submitted_at="2026-12-14T03:01:00Z")
+    queue_row("smoke_a", submitted_at="2026-12-14T03:02:00Z")
+    cfg = config(families={"smoke": {"timeout_min": 20, "output_gb": 2,
+                                     "max_concurrent": 1}})
+    shell = SmokeShell()
+    inst = make(cfg, cards=shell, mode="smoke-only")
+    first = inst.tick()
+    assert [item["job"] for item in first if item["action"] == "launch"] == ["dense-smoke_c"]
+    second = inst.tick()
+    assert not [item for item in second if item["action"] == "launch"]
+    assert any(item["reason"] == "max_concurrent" for item in second)
+    shell.containers["da_smoke_c"] = {"Running": False, "ExitCode": 0}
+    inst.tick()
+    runs = [call for call in shell.calls if call.startswith("docker run")]
+    assert "da_smoke_b" in runs[-1]
+    assert "da_smoke_b" not in runs[0]
+
+
+def test_a_finished_smoke_container_is_closed_and_removed():
+    queue_row("smoke_c", submitted_at="2026-12-14T03:00:00Z")
+    shell = SmokeShell()
+    inst = make(config(), cards=shell, mode="smoke-only")
+    inst.tick()
+    shell.containers["da_smoke_c"] = {"Running": False, "ExitCode": 0}
+    inst.tick()
+    saved = queue.all_rows("dense")[0]
+    assert saved["status"] == "done"
+    assert shell.removed == ["da_smoke_c"]
+    actions = log_actions()
+    assert "remove" in actions
+    rm_index = next(index for index, call in enumerate(shell.calls)
+                    if call.startswith("docker rm"))
+    assert any("wakey.owner" in call for call in shell.calls[:rm_index])
+
+
+def test_a_container_with_a_foreign_owner_label_is_not_removed():
+    queue_row("smoke_c", submitted_at="2026-12-14T03:00:00Z")
+    shell = SmokeShell()
+    inst = make(config(), cards=shell, mode="smoke-only")
+    inst.tick()
+    shell.owner["da_smoke_c"] = "someone-else"
+    shell.containers["da_smoke_c"] = {"Running": False, "ExitCode": 0}
+    inst.tick()
+    assert shell.removed == []
+    assert "remove-refused" in log_actions()
+
+
+def test_smoke_only_leaves_every_gpu_row_as_a_decision():
+    command = ["python", "train.py"]
+    cfg = with_plan(config(), command, [0], family="default")
+    queue_row("gpu_a", submitted_at="2026-12-14T03:00:00Z", family="default",
+              gpus=[0], command=command)
+    shell = SmokeShell()
+    inst = make(cfg, cards=shell, mode="smoke-only")
+    inst.tick()  # the first poll counts, the second confirms the free cards
+    decisions = inst.tick()
+    assert [item["action"] for item in decisions] == ["would_launch"]
+    assert decisions[0]["reason"] == "smoke-only"
+    assert not [call for call in shell.calls if call.startswith("docker run")]
+    assert queue.all_rows("dense")[0]["status"] == "ready"

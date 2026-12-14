@@ -160,6 +160,7 @@ Rules the loader enforces (each has a refusal test):
 - `families`: timeout 1..10,080 minutes, output ≥ 0 GB, optional `image` must be in
   `images.allow`; `checkpoint_at` in (0, 1] (default 0.25); optional `expect_min`
   (0..10,080), `progress_regex` (needs a named `step` group) and `total_steps`;
+  `max_concurrent` 1..64 (default 1) caps that family's CPU-only rows;
   `default_family` must name a family.
 - `family_match`: a list of `{pattern, family}`; `pattern` must compile and `family`
   must exist. First match wins; no match means `default_family`.
@@ -289,6 +290,46 @@ file's `(submitted_at, job_id)` tie-break would give the slots to the
 alphabetically first jobs instead of the four the watcher is about to start, and
 the 3b pairing would then judge the wrong jobs.
 
+### 3b. Dispatch: `smoke-only` first (phase 3b)
+
+Phase 3b adds a second mode, `--mode smoke-only`, between shadow and live. In it
+the daemon launches **only** family `smoke` rows (CPU-only test jobs) and every GPU
+row stays a `would_launch` decision with `reason=smoke-only`. Shadow remains the
+default: the daemon refuses to start without `--shadow` or an explicit `--mode`,
+and `mode=live` is not implemented.
+
+The dispatch path is deliberately narrow, because it is the first code that runs
+`docker run` on the shared server:
+
+- **Limits are forced, not configurable.** A smoke container gets
+  `--cpus 1 --memory 512m` and `-w /tmp`, whatever `resources` says, and never
+  `--gpus` (AGENTS §6.4, §6.5).
+- **Refusals are loud and recorded.** `_launch` refuses a row whose family is not
+  `smoke`, that reserves GPUs, whose name lacks the `smoke_` prefix (so its
+  container cannot start with `da_smoke_`), whose argv carries `--gpus` or a GPU
+  environment variable, whose argv lacks the `wakey.owner=<owner>` label, when a
+  global `STOP` (in the wakey home), the daemon's `STOP`, or the job's `STOP`
+  exists, and when `docker run` itself fails. Each refusal is one
+  `launch-refused` line in the queue log plus an audit line; nothing is launched.
+- **CPU rows are capped per family.** `families.<name>.max_concurrent`
+  (default 1) bounds CPU-only rows of that family; `gpus.max_concurrent` bounds
+  GPU rows only. DenseAnalysis sets `smoke.max_concurrent = 1`, `qf`/`both = 4`.
+  This is why the smoke phase runs one job at a time without touching the project
+  config.
+- **Close, then remove.** After the container exits, its exit code and state are
+  written to the row first, then the container is removed by name — only when the
+  name starts with `<prefix>smoke_` and the `wakey.owner` label matches. A foreign
+  label is a `remove-refused`; there is no `docker rm -f`, no prune.
+- **Mounts are per directory, per family.** `mounts.rw_by_family` lets `qf`/`both`
+  write `/data/DenseAnalysis` while `smoke` sees it read-only; dense's `smoke`
+  family has no rw mount at all. Validation rejects two entries with the same
+  container target, which is how the v3 config's `/data/DenseAnalysis` rw+ro
+  collision was caught before a launch.
+
+Phase 3b still does not install a plan, does not touch the watcher's cron line and
+does not dispatch GPU work; the GPU path (`_launch` for approved plans) stays in
+phase 3c behind the user's plan approval.
+
 ## 4. GPU policy on a shared server
 
 For every `ready` GPU job, in order:
@@ -309,9 +350,10 @@ For every `ready` GPU job, in order:
    considered in the same tick, so two jobs cannot claim the same card.
 5. **Never preempt.** No stop, no signal, no eviction, no fallback card. The job
    stays `ready` with `blocked_reason: gpu_busy` and its wait time is reported.
-6. **Concurrency.** `gpus.max_concurrent` (dense: 4) caps running jobs per
-   project. The global test-job cap (4 concurrent, CPU-only, < 3 min) is unchanged
-   and enforced by the guard.
+6. **Concurrency.** `gpus.max_concurrent` (dense: 4) caps running **GPU** jobs per
+   project; a CPU-only row is capped by `families.<family>.max_concurrent`
+   (default 1, so smoke runs one at a time and qf/both set 4). The global test-job
+   cap (4 concurrent, CPU-only, < 3 min) is unchanged and enforced by the guard.
 7. **Timeout.** `families.<family>.timeout_min` (2× the measured wall time) stops
    the container the daemon launched, after the label + prefix + `wakey.job` check,
    and records `timed_out`.
@@ -390,11 +432,15 @@ glob is `[verify]`; the structure is a fact.
 Operationally the project now runs two families plus smoke, because the timeout and
 the checkpoint fraction follow the arm, not the script:
 
-| family | covers | `timeout_min` | `checkpoint_at` | `expect_min` |
-|---|---|---|---|---|
-| `qf` | every job except `e_both_*` (qf arms, smoke sub-jobs, encoders) | 120 | 0.25 (no wake in practice: jobs finish under 30 min) | 6 (measured 4–6 min) |
-| `both` | `e_both_*` (1,500 steps, full corpus) | 3300 | 0.10 | 1633 (measured 97,982 s) |
-| `smoke` | `smoke_*` | 10 | 0.25 | — |
+| family | covers | `timeout_min` | `checkpoint_at` | `expect_min` | `max_concurrent` |
+|---|---|---|---|---|---|
+| `qf` | every job except `e_both_*` (qf arms, smoke sub-jobs, encoders) | 120 | 0.25 (no wake in practice: jobs finish under 30 min) | 6 (measured 4–6 min) | 4 |
+| `both` | `e_both_*` (1,500 steps, full corpus) | 3300 | 0.10 | 1633 (measured 97,982 s) | 4 |
+| `smoke` | `smoke_*` | 10 | 0.25 | — | 1 |
+
+`max_concurrent` is the cap for CPU-only rows of that family; GPU rows are capped by
+`gpus.max_concurrent`. `smoke = 1` is what makes the phase-3b smoke run serial
+without editing the project config.
 
 `family_match` maps a name the watcher launched to a family
 (`[{"pattern": "^e_both_", "family": "both"}]`); everything else falls back to

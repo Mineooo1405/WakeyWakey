@@ -47,6 +47,7 @@ def test_defaults_fill_the_whole_file():
     assert config["images"]["pull"] == "never"
     assert config["disk"] == {"min_free_gb": 50.0, "headroom": 1.5}
     assert config["families"] == {"default": {"timeout_min": 60, "output_gb": 5.0,
+                                              "max_concurrent": 1,
                                               "checkpoint_at": 0.25}}
     assert config["default_family"] == "default"
     assert config["family_match"] == []

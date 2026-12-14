@@ -24,8 +24,10 @@ are adopted as ``running`` rows.
 """
 from __future__ import annotations
 
+import json
 import os
 import signal
+import shlex
 import threading
 import time
 from pathlib import Path
@@ -35,6 +37,12 @@ from wakey import checkpoint, events, guard, monitor, preflight, project, queue,
 from wakey.util import pid_alive, proc_start, read_json, write_json
 
 SHADOW_REASON = "shadow mode: decisions only"
+MODES = ("shadow", "smoke-only")
+SMOKE_FAMILY = "smoke"
+SMOKE_JOB_PREFIX = "smoke_"
+SMOKE_LIMITS = {"cpus": "1", "memory": "512m"}
+SMOKE_WORKDIR = "/tmp"
+GPU_ENV_KEYS = ("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES")
 TERMINAL = ("done", "failed", "timed_out", "cancelled", "skipped")
 ACTIVE = ("launching", "running")
 SUMMARY_SECONDS = 3600.0
@@ -125,7 +133,7 @@ class DaemonState:
 class Daemon:
     def __init__(self, project_name: str, config: dict[str, Any],
                  rules_config: dict[str, Any] | None = None,
-                 job_id: str = "", *, shadow: bool = True,
+                 job_id: str = "", *, shadow: bool = True, mode: str = "",
                  runner: monitor.Runner | None = None,
                  shell: Callable[[str], "tuple[int, str, str]"] | None = None,
                  read_text: Callable[[str], "str | None"] | None = None,
@@ -135,7 +143,12 @@ class Daemon:
                  sleep: Callable[[float], None] | None = None):
         self.project = project_name
         self.config = config
-        self.shadow = bool(shadow)
+        self.mode = str(mode or ("shadow" if shadow else "live"))
+        if self.mode not in MODES:
+            raise DaemonError(f"unknown daemon mode {self.mode!r}; modes: {', '.join(MODES)}")
+        if self.mode == "live":
+            raise DaemonError("mode live is not implemented; use shadow or smoke-only")
+        self.shadow = self.mode == "shadow"
         self.job_id = job_id or ("d" + time.strftime("%Y%m%d-%H%M%S") + "-"
                                  + os.urandom(2).hex())
         self.directory = state.job_dir(self.job_id)
@@ -182,11 +195,12 @@ class Daemon:
             "id": self.job_id, "kind": "daemon", "status": "running",
             "pid": os.getpid(), "pid_start": proc_start(os.getpid()),
             "started_at": self.clock(), "heartbeat_at": self.clock(),
-            "project": self.project, "mode": "shadow" if self.shadow else "live",
+            "project": self.project, "mode": self.mode,
             "shadow": self.shadow, "poll_s": self.poll,
             "target": str(self.config.get("target") or ""),
             "command": "daemon run",
-            "params": {"project": self.project, "shadow": self.shadow, "poll": self.poll},
+            "params": {"project": self.project, "mode": self.mode, "shadow": self.shadow,
+                       "poll": self.poll},
         })
         state.save_meta(self.directory, meta)
 
@@ -204,7 +218,7 @@ class Daemon:
             self.project, pid=os.getpid(), pid_start=proc_start(os.getpid()),
             started_at=state.load_meta(self.directory).get("started_at", now),
             last_tick_at=now, tick_s=self.poll, poll_s=self.poll,
-            mode="shadow" if self.shadow else "live", shadow=self.shadow,
+            mode=self.mode, shadow=self.shadow,
             status=status, target=str(self.rules_config.get("target") or ""),
             id=self.job_id, ticks=self.state.ticks)
 
@@ -230,6 +244,9 @@ class Daemon:
             emitted.extend(self._reconcile(now))
         # 3. docker ps already happened inside the monitor tick; adopt what it saw
         self._adopt(now, list(self.monitor.state.containers))
+        # 3a. a smoke container that has exited is closed and removed before the
+        #     next decision, so its family slot comes back in the same tick
+        self._close_launched(now)
         # 3b. one mid-job checkpoint per job: the log says how far it got
         self._checkpoint(now)
         # 4. read-only GPU snapshot, then the dispatch decision
@@ -243,6 +260,10 @@ class Daemon:
         # 5. the summary below counts the rows that remain after pruning
         rows = queue.all_rows(self.project)
         self._log_decisions(now, decisions, rows, cards)
+        # 5b. dispatch: only a smoke-only daemon starts anything, and only a
+        #     family smoke row; every other decision stays a decision
+        if self.mode == "smoke-only":
+            self._dispatch(now, decisions)
         # 6. persist + heartbeat
         self.state.ticks += 1
         self.state.cards = [{"index": card["index"], "used_mib": card["used_mib"],
@@ -323,9 +344,19 @@ class Daemon:
         free = self._free_cards(cards)
         reserved: set[int] = set()
         active = self._active(rows)
-        limit = project.max_concurrent(self.config, list(free) or
-                                       project.effective_gpus(
-                                           self.config, [c["index"] for c in cards]))
+        gpu_limit = project.max_concurrent(self.config, list(free) or
+                                           project.effective_gpus(
+                                               self.config, [c["index"] for c in cards]))
+        # CPU-only jobs are bounded per family, never by gpus.max_concurrent:
+        # a family's ``max_concurrent`` (default 1) is the only cap they see.
+        gpu_running = sum(1 for row in rows
+                          if str(row.get("status")) in ACTIVE and (row.get("gpus") or []))
+        family_running: dict[str, int] = {}
+        for row in rows:
+            if str(row.get("status")) not in ACTIVE or (row.get("gpus") or []):
+                continue
+            name = self._row_family(row)
+            family_running[name] = family_running.get(name, 0) + 1
         status_by_id = {str(row.get("job_id")): str(row.get("status")) for row in rows}
         out: list[dict[str, Any]] = []
         rank = 0
@@ -337,6 +368,8 @@ class Daemon:
             job = str(row.get("job_id"))
             gpus = [int(item) for item in (row.get("gpus") or [])]
             base = {"job": job, "gpus": gpus, "rank": rank}
+            family = self._row_family(row)
+            limit = project.family_limit(self.config, family)
             if row.get("shadow"):
                 # A shadow row is never dispatched, but its first eligible scan is
                 # recorded as a would_launch: that is the line the watcher's real
@@ -346,7 +379,7 @@ class Daemon:
                 # A shadow row takes a slot exactly like an owned row: the owner has
                 # the same max_concurrent, so the shadow must not enjoy more.
                 reason = "shadow"
-                if self._deps_block(row, status_by_id) or active >= limit or not free:
+                if self._deps_block(row, status_by_id) or active >= gpu_limit or not free:
                     out.append({**base, "action": "wait", "reason": reason,
                                 "shadow": True})
                     continue
@@ -370,7 +403,13 @@ class Daemon:
             if not planned:
                 out.append({**base, "action": "wait", "reason": "plan"})
                 continue
-            if active >= limit:
+            if gpus:
+                # A GPU job is bounded by gpus.max_concurrent (it reserves cards);
+                # the family limit is the CPU-only cap below.
+                if gpu_running >= gpu_limit:
+                    out.append({**base, "action": "wait", "reason": "max_concurrent"})
+                    continue
+            elif family_running.get(family, 0) >= limit:
                 out.append({**base, "action": "wait", "reason": "max_concurrent"})
                 continue
             if gpus:
@@ -380,10 +419,27 @@ class Daemon:
                     out.append({**base, "action": "wait", "reason": "gpu_busy"})
                     continue
                 reserved.update(gpus)
-            active += 1
-            out.append({**base, "action": "launch",
-                        "reason": (SHADOW_REASON if self.shadow else "dispatch")})
+            if gpus:
+                gpu_running += 1
+            else:
+                family_running[family] = family_running.get(family, 0) + 1
+            if self.shadow:
+                action, reason = "launch", SHADOW_REASON
+            elif self.mode == "smoke-only" and not gpus and family == SMOKE_FAMILY:
+                action, reason = "launch", "dispatch"
+            elif self.mode == "smoke-only":
+                # Every GPU job, and every non-smoke job, stays a decision only.
+                action, reason = "would_launch", "smoke-only"
+            else:  # pragma: no cover - every mode is covered above
+                action, reason = "would_launch", self.mode
+            out.append({**base, "action": action, "reason": reason, "family": family})
         return out
+
+    def _row_family(self, row: dict[str, Any]) -> str:
+        try:
+            return project.family_for(self.config, row.get("family"))
+        except project.ProjectError:
+            return "default"
 
     def _deps_block(self, row: dict[str, Any], status_by_id: dict[str, str]) -> bool:
         for dep in row.get("deps") or []:
@@ -416,9 +472,10 @@ class Daemon:
                 continue
             self.state.decisions[job] = key
             changed += 1
-            extra = {"rank": decision["rank"]} if decision["action"] == "launch" else {}
+            launching = decision["action"] in ("launch", "would_launch")
+            extra = {"rank": decision["rank"]} if launching else {}
             queue.append_log(self.project,
-                             "would_launch" if decision["action"] == "launch" else "would_wait",
+                             "would_launch" if launching else "would_wait",
                              job=job, gpus=decision["gpus"], reason=decision["reason"],
                              cards=free if decision.get("shadow") else None,
                              scan=scan,
@@ -527,6 +584,143 @@ class Daemon:
                              daemon=self.job_id)
         except OSError:  # pragma: no cover - defensive
             pass
+
+    # -- dispatch (smoke-only) ---------------------------------------------
+
+    def _dispatch(self, now: float, decisions: list[dict[str, Any]]) -> None:
+        """Start the family smoke rows the decision marked for launch."""
+        for decision in decisions:
+            if decision["action"] != "launch" or decision.get("shadow"):
+                continue
+            try:
+                row = queue.read_row(self.project, str(decision["job"]))
+            except queue.QueueError:
+                continue
+            if str(row.get("status")) in ACTIVE or str(row.get("status")) in TERMINAL:
+                continue
+            self._launch(row, now)
+
+    def _launch(self, row: dict[str, Any], now: float) -> dict[str, Any] | None:
+        """Start one smoke container, or refuse and record why (AGENTS 6.4, 6.6)."""
+        job = str(row.get("job_id") or "")
+        name = str(row.get("name") or "")
+        family = self._row_family(row)
+        gpus = [int(item) for item in (row.get("gpus") or [])]
+        prefix = project.name_prefix(self.config)
+        if family != SMOKE_FAMILY:
+            return self._refuse(job, f"family {family!r} is not {SMOKE_FAMILY!r}")
+        if gpus:
+            return self._refuse(job, f"row reserves gpus {gpus}")
+        if not name.startswith(SMOKE_JOB_PREFIX):
+            return self._refuse(job, f"job name {name!r} lacks the {SMOKE_JOB_PREFIX!r} prefix")
+        container = project.container_name(self.config, name)
+        if not container.startswith(prefix + SMOKE_JOB_PREFIX):
+            return self._refuse(
+                job, f"container {container!r} lacks the {prefix + SMOKE_JOB_PREFIX!r} prefix")
+        # guard.STOP_FILE is relative ("STOP") because the server side runs with the
+        # wakey dir as its working directory; the daemon resolves it under the home.
+        for stop in (state.home() / "STOP", self.directory / "STOP",
+                     state.job_dir(job) / "STOP"):
+            if Path(stop).exists():
+                return self._refuse(job, f"STOP present: {stop}")
+        env_keys = {str(key) for key in (row.get("env") or {})}
+        env_keys |= {str(key) for key in (self.config.get("env") or {})}
+        gpu_env = sorted(key for key in env_keys if key.upper() in GPU_ENV_KEYS)
+        if gpu_env:
+            return self._refuse(job, f"GPU env in the row: {', '.join(gpu_env)}")
+        command = [str(part) for part in (row.get("command") or [])]
+        if any(str(part).startswith("--gpus") for part in command):
+            return self._refuse(job, "the command carries --gpus")
+        try:
+            argv = project.docker_argv(self.config, command, name, [], "",
+                                       family, limits=SMOKE_LIMITS, workdir=SMOKE_WORKDIR)
+        except project.ProjectError as err:
+            return self._refuse(job, f"argv refused: {err}")
+        owner_label = f"wakey.owner={self.config['owner']}"
+        if "--gpus" in argv:
+            return self._refuse(job, "the argv carries --gpus")
+        if owner_label not in argv:
+            return self._refuse(job, f"the argv lacks the {owner_label} label")
+        script = " ".join(shlex.quote(part) for part in ["docker", *argv])
+        rc, out, err = self.shell(script)
+        if rc != 0:
+            return self._refuse(job, f"docker run failed: {(err or out).strip()[-200:]}")
+        row.update({"status": "running", "started_at": now, "container": container,
+                    "launched": True, "launched_by": self.job_id,
+                    "reason": "launched by the queue (smoke-only)"})
+        row.setdefault("history", []).append(
+            {"at": queue.iso(now), "status": "running", "reason": "launch",
+             "container": container, "argv": argv})
+        queue.write_row(row)
+        queue.append_log(self.project, "launch", job=job, container=container,
+                         family=family, gpus=[], daemon=self.job_id, mode=self.mode)
+        guard.audit("launch", f"job={job} container={container} family={family} gpus=none")
+        return row
+
+    def _refuse(self, job: str, reason: str) -> None:
+        queue.append_log(self.project, "launch-refused", job=job, reason=reason,
+                         daemon=self.job_id, mode=self.mode)
+        guard.audit("launch-refused", f"job={job} reason={reason}")
+        return None
+
+    def _container_state(self, name: str) -> dict[str, Any] | None:
+        """``docker inspect`` one container we may own; None when it is gone."""
+        if not name or not name.startswith(project.name_prefix(self.config)):
+            return None
+        rc, out, _err = self.shell(
+            "docker inspect -f '{{json .State}}' " + shlex.quote(name))
+        if rc != 0:
+            return None
+        try:
+            payload = json.loads(out.strip() or "{}")
+        except ValueError:
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    def _remove_container(self, name: str) -> bool:
+        """Remove one container by name after checking our prefix and owner label."""
+        if not name.startswith(project.name_prefix(self.config) + SMOKE_JOB_PREFIX):
+            self._remove_refused(name, "name prefix")
+            return False
+        rc, out, _err = self.shell(
+            'docker inspect -f \'{{index .Config.Labels "wakey.owner"}}\' '
+            + shlex.quote(name))
+        owner = (out or "").strip()
+        if rc != 0 or owner != self.config["owner"]:
+            self._remove_refused(name, f"owner label {owner!r}")
+            return False
+        rc, out, err = self.shell("docker rm " + shlex.quote(name))
+        if rc != 0:
+            self._remove_refused(name, f"docker rm failed: {(err or out).strip()[-120:]}")
+            return False
+        queue.append_log(self.project, "remove", container=name, daemon=self.job_id)
+        guard.audit("remove", f"container={name}")
+        return True
+
+    def _remove_refused(self, name: str, reason: str) -> None:
+        queue.append_log(self.project, "remove-refused", container=name, reason=reason,
+                         daemon=self.job_id)
+        guard.audit("remove-refused", f"container={name} reason={reason}")
+
+    def _close_launched(self, now: float) -> None:
+        """Close and remove the smoke containers this daemon launched."""
+        for row in queue.all_rows(self.project):
+            if str(row.get("status")) not in ACTIVE or not row.get("launched"):
+                continue
+            name = str(row.get("container") or "")
+            state_now = self._container_state(name)
+            if state_now is None:
+                self._close_row(row, now, None, "removed", "container gone", name)
+                continue
+            if state_now.get("Running"):
+                continue
+            code = state_now.get("ExitCode")
+            try:
+                exit_code = int(code) if code is not None else None
+            except (TypeError, ValueError):
+                exit_code = None
+            self._close_row(row, now, exit_code, "exited", "docker inspect", name)
+            self._remove_container(name)
 
     # -- adopt -------------------------------------------------------------
 
@@ -851,11 +1045,6 @@ class Daemon:
 
     # -- loop --------------------------------------------------------------
 
-    def _launch(self, job: str) -> None:
-        """Phase 3b.  Refusing loudly is the point of shadow mode."""
-        raise DaemonError("shadow mode: launching is not implemented; "
-                          f"refusing to start {job}")
-
     def run(self) -> int:
         engine = monitor.running_engine(self.project, "monitor")
         if engine is not None:
@@ -948,13 +1137,15 @@ def rules_for(config: dict[str, Any], path: str = "") -> dict[str, Any]:
         raise DaemonError(f"project {config.get('project')}: {err}") from err
 
 
-def run(project_name: str, *, shadow: bool = True, poll: float | None = None,
+def run(project_name: str, *, shadow: bool = True, mode: str = "",
+        poll: float | None = None,
         rules_path: str = "", once: bool = False, daemon_id: str = "") -> int:
     config = load_project(project_name)
     rules_config = rules_for(config, rules_path)
     if poll is not None:
         rules_config["poll"] = float(poll)
-    daemon = Daemon(project_name, config, rules_config, job_id=daemon_id, shadow=shadow)
+    daemon = Daemon(project_name, config, rules_config, job_id=daemon_id, shadow=shadow,
+                    mode=mode)
     if once:
         daemon._start_meta()
         try:
@@ -962,7 +1153,7 @@ def run(project_name: str, *, shadow: bool = True, poll: float | None = None,
         except DaemonStopped:
             daemon._finish_meta("stopped")
             return 0
-        print(f"daemon {daemon.job_id} tick shadow={daemon.shadow} "
+        print(f"daemon {daemon.job_id} tick mode={daemon.mode} "
               f"project={daemon.project} decisions={len(decisions)}")
         for decision in decisions:
             print(f"  {decision['action']:5} {decision['job']} "
