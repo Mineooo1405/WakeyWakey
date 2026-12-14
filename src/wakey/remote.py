@@ -453,6 +453,48 @@ def upload_pyz(remote: dict[str, Any], directory: str, data: bytes) -> None:
         raise RemoteError(f"sha256 mismatch after upload to {target}: expected {expected}, got {actual or 'nothing'}")
 
 
+def _project_config_script(directory: str, project_name: str) -> str:
+    """Upload ``state/projects/<project>.json``; the old file goes to .trash."""
+    root = _join(directory, STATE_NAME, "projects")
+    target = _join(root, f"{project_name}.json")
+    tmp = target + ".tmp"
+    audit = _join(directory, AUDIT_NAME)
+    trash = '"' + _join(directory, TRASH, f"{project_name}.json.$(date +%s)") + '"'
+    return (f"mkdir -p {shlex.quote(root)} {shlex.quote(_join(directory, TRASH))}; "
+            f"printf '%s session=- action=project-config target=%s\\n' "
+            f"\"$(date -u +%FT%TZ)\" {shlex.quote(target)} >> {shlex.quote(audit)}; "
+            f"if [ -f {shlex.quote(target)} ]; then mv {shlex.quote(target)} {trash}; fi; "
+            f"cat > {shlex.quote(tmp)} && mv {shlex.quote(tmp)} {shlex.quote(target)}")
+
+
+def project_config_command(remote: dict[str, Any], directory: str,
+                           project_name: str) -> str:
+    """Display form of the project-config upload."""
+    script = _umask(_project_config_script(directory, project_name))
+    return "cat <local> | " + " ".join(shlex.quote(part) for part in
+                                       [*ssh_argv(remote), script])
+
+
+def upload_project_config(name: str, project_name: str, data: bytes) -> dict[str, Any]:
+    """Write one validated project config on the server, sha256-verified."""
+    remote = get(name)
+    directory = str(remote["dir"])
+    target = _join(directory, STATE_NAME, "projects", f"{project_name}.json")
+    proc = ssh_shell(remote, _project_config_script(directory, project_name),
+                     data=data, timeout=120.0)
+    if proc.returncode != 0:
+        err = proc.stderr if isinstance(proc.stderr, str) else proc.stderr.decode(errors="replace")
+        raise RemoteError(f"config upload to {target} failed: {err.strip()[-400:]}")
+    expected = sha256_bytes(data)
+    check = ssh_shell(remote, f"sha256sum {shlex.quote(target)}", timeout=30.0)
+    out = check.stdout if isinstance(check.stdout, str) else check.stdout.decode(errors="replace")
+    actual = parse_sha256sum(out)
+    if check.returncode != 0 or actual != expected:
+        raise RemoteError(f"sha256 mismatch after config upload to {target}: "
+                          f"expected {expected}, got {actual or 'nothing'}")
+    return {"remote": remote["name"], "path": target, "sha256": actual}
+
+
 # ---------------------------------------------------------------------------
 # operations
 # ---------------------------------------------------------------------------

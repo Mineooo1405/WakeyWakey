@@ -504,7 +504,7 @@ def cmd_project(argv: list[str]) -> int:
     from wakey import project
 
     if not argv or argv[0] in ("-h", "--help", "help"):
-        print("usage: wakey project init|show|validate|set|approve [options]")
+        print("usage: wakey project init|show|validate|set|approve|push [options]")
         return 0
     action, rest = argv[0], argv[1:]
     if action == "init":
@@ -771,6 +771,37 @@ def cmd_project(argv: list[str]) -> int:
         print("approve: recorded (a changed command, image, env, mount or GPU set needs a new one)")
         return 0
 
+
+    if action == "push":
+        from wakey import remote as remote_mod
+
+        parser = argparse.ArgumentParser(prog="wakey project push")
+        parser.add_argument("file", nargs="?", default=None)
+        parser.add_argument("--remote", default=None, metavar="HOST")
+        args = parser.parse_args(rest)
+        path = Path(args.file) if args.file else project.find()
+        if path is None or not Path(path).is_file():
+            print("project: no wakey.project.json found (pass a path)", file=sys.stderr)
+            return 2
+        try:
+            config = project.load(path)
+            name = str(config.get("project") or "")
+            if not name:
+                raise project.ProjectError("the file has no project name")
+            remote_name = args.remote or str(config.get("remote") or "")
+            if not remote_name:
+                raise project.ProjectError("pass --remote HOST (the file names no remote)")
+            data = path.read_bytes()
+            print("config upload: " + remote_mod.project_config_command(
+                remote_mod.get(remote_name), str(remote_mod.get(remote_name)["dir"]), name))
+            result = remote_mod.upload_project_config(remote_name, name, data)
+        except (project.ProjectError, remote_mod.RemoteError) as err:
+            print(f"project: {err}", file=sys.stderr)
+            return 1
+        print(f"uploaded: {result['path']}  sha256 {result['sha256']}")
+        print(f"local:    {path}  sha256 {remote_mod.sha256_bytes(data)}")
+        print("project push: done (the daemon reads it at its next start)")
+        return 0
 
     if action in ("show", "validate"):
         parser = argparse.ArgumentParser(prog=f"wakey project {action}")

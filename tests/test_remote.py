@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -83,14 +84,17 @@ class FakeSsh:
             return cp(0, chosen + "\n")
         if "cat >" in text:
             self.dir.mkdir(parents=True, exist_ok=True)
-            target = self.dir / "wakey.pyz"
+            found = re.search(r"cat > '([^']+)'", text) or re.search(r"cat > (\S+)", text)
+            raw = found.group(1) if found else str(self.dir / "wakey.pyz")
+            tmp = Path(raw)
+            target = Path(raw[:-4]) if raw.endswith(".tmp") else Path(raw)
+            tmp.parent.mkdir(parents=True, exist_ok=True)
             if target.exists():
                 (self.dir / ".trash").mkdir(exist_ok=True)
                 n = 1
-                while (self.dir / ".trash" / f"wakey.pyz.{n}").exists():
+                while (self.dir / ".trash" / f"{target.name}.{n}").exists():
                     n += 1
-                target.replace(self.dir / ".trash" / f"wakey.pyz.{n}")
-            tmp = self.dir / "wakey.pyz.tmp"
+                target.replace(self.dir / ".trash" / f"{target.name}.{n}")
             tmp.write_bytes(data or b"")
             tmp.replace(target)
             return cp(0)
@@ -385,6 +389,42 @@ def test_uninstall_script_uses_one_timestamp():
     assert script.count("$(date +%s)") == 1, "mkdir and mv must use the same trash dir"
     assert "touch /data/michael/wakeywakey/STOP" in script
     assert "rm " not in script
+
+
+def _add_lab(fake):
+    remote.add_remote(None, {"name": "lab", "ssh": "lab", "port": None,
+                             "dir": str(fake.dir), "home": str(fake.home),
+                             "pyz": str(fake.dir / "wakey.pyz"), "python": "python3",
+                             "owner": "michael"})
+
+
+def test_project_config_upload_moves_the_old_file_and_verifies(fake):
+    _add_lab(fake)
+    projects = fake.dir / "state" / "projects"
+    projects.mkdir(parents=True)
+    (projects / "dense.json").write_text('{"old": true}', encoding="utf-8")
+    data = b'{"version": 2, "project": "dense"}\n'
+
+    result = remote.upload_project_config("lab", "dense", data)
+
+    assert result["path"].endswith("state/projects/dense.json")
+    assert (projects / "dense.json").read_bytes() == data
+    assert result["sha256"] == remote.sha256_bytes(data)
+    trashed = list((fake.dir / ".trash").glob("dense.json.*"))
+    assert [path.read_text(encoding="utf-8") for path in trashed] == ['{"old": true}']
+    script = fake.shell_calls[-1] if fake.shell_calls else ""
+    assert "action=project-config" in " ".join(fake.shell_calls)
+    assert script  # the sha256sum check ran
+
+
+def test_project_config_command_shows_the_audit_line_and_umask(fake):
+    _add_lab(fake)
+    spec = remote.get("lab")
+    command = remote.project_config_command(spec, str(fake.dir), "dense")
+    assert command.startswith("cat <local> | ")
+    assert "'umask 077; mkdir -p" in command
+    assert "action=project-config" in command
+    assert "cat > " in command and "mv " in command
 
 
 # -- S4b: umask, STOP clear, permissions, client host -----------------------
