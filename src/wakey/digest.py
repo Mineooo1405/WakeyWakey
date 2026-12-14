@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import time as _time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -285,6 +286,57 @@ def _key_line_block(lines: list[Any] | None) -> list[str]:
     return out
 
 
+def _parse_iso_ts(value: Any) -> float | None:
+    """Epoch seconds from an ISO timestamp docker prints (``Z`` or ``+00:00``)."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _evidence_duration_s(evidence: dict[str, Any]) -> float | None:
+    """Wall time of the run: the status table's duration first, else the two stamps."""
+    raw = evidence.get("duration_s")
+    try:
+        if raw not in (None, ""):
+            return float(raw)
+    except (TypeError, ValueError):
+        pass
+    started = _parse_iso_ts(evidence.get("started_at"))
+    finished = _parse_iso_ts(evidence.get("finished_at"))
+    if started is None or finished is None:
+        return None
+    return max(0.0, finished - started)
+
+
+def _pace_note(evidence: dict[str, Any]) -> str:
+    """A completed run far shorter than its family expects is usually the wrong arm.
+
+    es750_s0–s2 (2026-12-14) ran the query-only arm in 138 s and reported exit 0;
+    nothing in the wake said the job had not done what its name promised.
+    """
+    if str(evidence.get("status") or "") == "removed":
+        return ""
+    try:
+        exit_code = int(evidence.get("exit_code"))
+    except (TypeError, ValueError):
+        return ""
+    if exit_code != 0:
+        return ""
+    try:
+        expect_min = float(evidence.get("expect_min") or 0.0)
+    except (TypeError, ValueError):
+        return ""
+    duration = _evidence_duration_s(evidence)
+    if expect_min <= 0 or duration is None or duration >= 0.1 * expect_min * 60:
+        return ""
+    return (f"[wakey] finished in {int(round(duration / 60))} min, "
+            f"expected ~{int(round(expect_min))} min: check the job ran what was intended")
+
+
 def _monitor_headline(event: dict[str, Any]) -> str:
     """First digest line: the rule and the numbers/lines that matter, at a glance."""
     rule = str(event.get("rule") or event.get("label") or "?")
@@ -391,6 +443,9 @@ def render_monitor_event(event: dict[str, Any]) -> str:
              f"monitor: {monitor_id}  {kind}"
              f"  project: {event.get('project') or '-'}"
              f"  target: {event.get('target') or '?'}"]
+    pace = _pace_note(event.get("evidence") or {})
+    if pace:
+        lines.append(pace)
     if job_name:
         lines.append(f"job: {_one_line(job_name, 120)}")
     if event.get("log"):

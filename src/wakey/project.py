@@ -537,6 +537,7 @@ def monitor_rules(config: dict[str, Any], *, poll: float | None = None) -> dict[
         "container_to_job": f"strip prefix: {name_prefix(config)}",
         "status_file": status_file,
         "job_log_glob": job_log_glob,
+        "families": dict(config.get("families") or {}),
         "rules": overrides,
     }
     return rules_mod.normalize_rules(cfg)

@@ -552,6 +552,7 @@ class Daemon:
                 elapsed = 0.0
             summary = checkpoint.summarise(points, total_steps=entry.get("total_steps"),
                                            header_steps=checkpoint.header_total(lines),
+                                           stop_at=checkpoint.header_stop_at(lines),
                                            expect_min=expect_min, elapsed_s=elapsed)
             kind = checkpoint.should_fire(
                 summary, bad_loss=checkpoint.is_bad_loss(summary.get("loss")),
@@ -762,29 +763,19 @@ class Daemon:
         rows = queue.all_rows(self.project)
         by_container = {str(row.get("container") or ""): row for row in rows}
         by_job = {str(row.get("name") or ""): row for row in rows if row.get("name")}
+        table = self._status_by_job()
         closed: set[str] = set()
         for name in finished:
             job = project.job_from_container(self.config, name)
             row = by_container.get(name) or (by_job.get(job) if job else None)
             if row is None or str(row.get("status")) not in ACTIVE:
                 continue
-            evidence = exited.get(name) or {}
-            code = evidence.get("exit_code")
-            try:
-                exit_code = int(code) if code is not None else None
-            except (TypeError, ValueError):
-                exit_code = None
-            state_text = str(evidence.get("status") or "")
-            if evidence and (exit_code is not None or state_text not in ("", "removed")):
-                source = "container_exited"
-            elif state_text and state_text != "removed":
-                source = "status_file"
-            else:
-                source = "container disappeared"
-            self._close_row(row, now, exit_code, state_text, source, name)
+            exit_code, state_text, source, duration = self._exit_info(
+                name, str(row.get("name") or job or ""), table, exited.get(name) or {})
+            self._close_row(row, now, exit_code, state_text, source, name,
+                            duration=duration)
             closed.add(str(row.get("job_id") or ""))
 
-        table = self._status_by_job()
         for row in rows:
             if str(row.get("status")) not in ACTIVE or not row.get("adopted"):
                 continue
@@ -793,17 +784,51 @@ class Daemon:
             name = str(row.get("container") or "")
             if not name or name in current:
                 continue
-            entry = table.get(str(row.get("name") or "")) or {}
-            state_text = _column(entry, "state", "status", "result")
-            code = _column(entry, "exit_code", "exit", "code")
+            exit_code, state_text, source, duration = self._exit_info(
+                name, str(row.get("name") or ""), table, exited.get(name) or {})
+            self._close_row(row, now, exit_code, state_text, source, name,
+                            duration=duration)
+
+    def _exit_info(self, name: str, job: str, table: dict[str, dict[str, str]],
+                   evidence: dict[str, Any]) -> tuple[int | None, str, str, float | None]:
+        """Exit code, status text and source for a container that is gone.
+
+        Precedence: the ``container_exited`` evidence the engine just produced,
+        then the project's status table (keyed by the row's job name, then by the
+        container name with the configured prefix stripped), then nothing.  A
+        container started with ``--rm`` is gone before ``docker inspect`` runs, so
+        without the table a successful 138 s run would be closed as "failed,
+        container disappeared" (es750, 2026-12-14).
+        """
+        code = evidence.get("exit_code")
+        try:
+            exit_code = int(code) if code not in (None, "") else None
+        except (TypeError, ValueError):
+            exit_code = None
+        state_text = str(evidence.get("status") or "")
+        if exit_code is not None:
+            return exit_code, state_text or "exited", "container_exited", None
+        if state_text and state_text != "removed":
+            return None, state_text, "container_exited", None
+        entry = table.get(job) or {}
+        if not entry:
+            stripped = project.job_from_container(self.config, name)
+            entry = table.get(stripped or "") or {}
+        if entry:
+            text = _column(entry, "state", "status", "result")
+            raw = _column(entry, "exit_code", "exit", "code")
+            seconds = _column(entry, "duration_s", "duration", "wall_s", "seconds")
             try:
-                exit_code = int(code) if code not in ("", None) else None
+                code2 = int(raw) if raw not in ("", None) else None
             except (TypeError, ValueError):
-                exit_code = None
-            if state_text in TERMINAL:
-                self._close_row(row, now, exit_code, state_text, "status_file", name)
-            else:
-                self._close_row(row, now, None, "removed", "container disappeared", name)
+                code2 = None
+            try:
+                duration = float(seconds) if seconds not in ("", None) else None
+            except (TypeError, ValueError):
+                duration = None
+            if code2 is not None or text in TERMINAL:
+                return code2, text, "status_file", duration
+        return None, "removed", "container disappeared", None
 
     def _status_by_job(self) -> dict[str, dict[str, str]]:
         """The project's status table, keyed by job name (read-only, one read)."""
@@ -819,7 +844,7 @@ class Daemon:
 
     def _close_row(self, row: dict[str, Any], now: float, exit_code: int | None,
                    state_text: str, source: str, container: str,
-                   emit: bool = False) -> None:
+                   emit: bool = False, duration: float | None = None) -> None:
         ok = exit_code == 0 or state_text == "done"
         status = "done" if ok else "failed"
         row["status"] = status
@@ -828,11 +853,15 @@ class Daemon:
         # The wake carried these from the start; the row kept neither, so a job
         # could not be inspected after the container was removed (2026-12-14).
         row["exit_code"] = exit_code
+        row["exit_source"] = source
         try:
             started = float(row.get("started_at") or 0.0)
         except (TypeError, ValueError):
             started = 0.0
-        row["duration_s"] = round(max(0.0, now - started), 3) if started else None
+        if duration is not None:
+            row["duration_s"] = duration
+        else:
+            row["duration_s"] = round(max(0.0, now - started), 3) if started else None
         row.setdefault("history", []).append(
             {"at": queue.iso(now), "status": status, "reason": row["reason"],
              "exit_code": exit_code, "source": source})
@@ -1100,6 +1129,11 @@ class Daemon:
             raise DaemonError(f"project {self.project!r} already has a monitor running as "
                               f"{engine.get('id')}; one rules engine per project "
                               f"(stop the monitor first)")
+        other = monitor.running_engine(self.project, "daemon")
+        if other is not None and str(other.get("id") or "") != self.job_id:
+            raise DaemonError(f"project {self.project!r} already has a daemon running as "
+                              f"{other.get('id')} (pid {other.get('pid')}); one daemon per "
+                              f"project (stop it first)")
         previous: Any = None
         if threading.current_thread() is threading.main_thread():
             try:

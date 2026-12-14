@@ -1,4 +1,4 @@
-﻿"""Mid-job checkpoint: progress parsing, loss summary, and the fire rule."""
+"""Mid-job checkpoint: progress parsing, loss summary, and the fire rule."""
 from __future__ import annotations
 
 import math
@@ -96,11 +96,27 @@ def test_header_total_reads_the_jobs_own_step_count():
     assert checkpoint.header_total(["step 5 loss 2.0 step_s 1 peak 2 GB t=5s"]) is None
 
 
-def test_header_total_beats_the_configured_total():
+def test_the_configured_total_beats_the_header_schedule():
+    """es750c prints its schedule (1500) but stops at 750; the family states 750."""
     lines = [HEADER] + [LINE.replace("step 730", "step 188")]
     points = checkpoint.parse_points(lines, checkpoint.compile_progress(REGEX))
-    summary = checkpoint.summarise(points, total_steps=1500, header_steps=750)
+    summary = checkpoint.summarise(points, total_steps=750, header_steps=1500)
     assert summary["total_steps"] == 750
     assert summary["percent"] == pytest.approx(100.0 * 188 / 750)
     assert summary["percent_source"] == "steps"
 
+
+def test_a_header_stop_at_beats_everything():
+    lines = ["steps=1500 stop_at=750", LINE.replace("step 730", "step 188")]
+    assert checkpoint.header_stop_at(lines) == 750
+    points = checkpoint.parse_points(lines, checkpoint.compile_progress(REGEX))
+    summary = checkpoint.summarise(points, total_steps=1200, header_steps=1500,
+                                   stop_at=checkpoint.header_stop_at(lines))
+    assert summary["total_steps"] == 750
+
+
+def test_without_a_configured_total_the_header_still_counts():
+    lines = [HEADER] + [LINE.replace("step 730", "step 188")]
+    points = checkpoint.parse_points(lines, checkpoint.compile_progress(REGEX))
+    summary = checkpoint.summarise(points, total_steps=None, header_steps=750)
+    assert summary["total_steps"] == 750

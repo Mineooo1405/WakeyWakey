@@ -24,9 +24,12 @@ FIRST_WAKE_PERCENT = 25.0
 MIN_EXPECT_MIN = 30.0
 PROGRESS_GROUPS = ("step", "loss", "step_s", "peak", "elapsed", "total")
 
-# "… steps=1500", "schedule steps 1500", "steps: 750". The job log prints the
-# real total in its header; a family's ``total_steps`` is only a fallback.
+# "… steps=1500", "schedule steps 1500", "steps: 750". A header may print the
+# *schedule* length while the job stops early (es750c: schedule 1500, stop-at
+# 750), so a header ``stop_at`` wins, then the family's configured
+# ``total_steps``, then the header's ``steps``.
 HEADER_TOTAL_RE = re.compile(r"(?<![\w.])steps\s*[=:]?\s*(\d+)", re.IGNORECASE)
+HEADER_STOP_RE = re.compile(r"(?<![\w.])stop[_-]?at\s*[=:]?\s*(\d+)", re.IGNORECASE)
 HEADER_LINES = 60
 
 
@@ -55,6 +58,23 @@ def header_total(lines: Iterable[str]) -> int | None:
         if index >= HEADER_LINES:
             break
         found = HEADER_TOTAL_RE.search(line or "")
+        if not found:
+            continue
+        try:
+            value = int(found.group(1))
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return value
+    return None
+
+
+def header_stop_at(lines: Iterable[str]) -> int | None:
+    """The step the job says it stops at (``--stop-at 750``), if the header prints it."""
+    for index, line in enumerate(lines):
+        if index >= HEADER_LINES:
+            break
+        found = HEADER_STOP_RE.search(line or "")
         if not found:
             continue
         try:
@@ -127,15 +147,18 @@ def is_bad_loss(value: float | None) -> bool:
 
 
 def summarise(points: list[dict[str, Any]], *, total_steps: float | None = None,
-              header_steps: float | None = None, expect_min: float = 0.0,
+              header_steps: float | None = None, stop_at: float | None = None,
+              expect_min: float = 0.0,
               elapsed_s: float = 0.0) -> dict[str, Any]:
     """The checkpoint payload: percentage, loss summary, step time and ETA.
 
-    ``header_steps`` (the total the job itself printed) wins over the family's
-    configured ``total_steps``: a job that runs fewer steps than its family
-    expects must still get its checkpoint at the real quarter point.
+    Precedence: a checkpoint line's own ``total`` group, then the header's
+    ``stop_at``, then the family's configured ``total_steps``, then the header's
+    ``steps``.  A header prints the *schedule* length, which can exceed the steps
+    the job actually runs (es750c: schedule 1500, stops at 750); the operator's
+    configured number is the better statement of what the job will do.
     """
-    total = header_steps if header_steps else total_steps
+    total = stop_at if stop_at else (total_steps if total_steps else header_steps)
     for point in reversed(points):
         if point.get("total"):
             total = float(point["total"])

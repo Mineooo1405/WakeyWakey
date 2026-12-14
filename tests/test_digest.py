@@ -333,3 +333,32 @@ def test_monitor_digest_container_removed_has_no_exit_code() -> None:
                   "note": "exit code unknown (container removed)"})
     first = render_monitor_event(event).splitlines()[0]
     assert first == "[wakey] container_exited da_y (container removed)"
+
+
+def test_a_completed_run_far_under_its_family_expectation_says_so() -> None:
+    """es750_s0–s2 ran the query-only arm in 138 s and reported exit 0 as if done."""
+    event = _monitor_event(
+        rule="container_exited", label="completed", containers=["da_es750_s1"],
+        evidence={"container": "da_es750_s1", "exit_code": 0, "status": "exited",
+                  "duration_s": "138", "expect_min": 660.0})
+    text = render_monitor_event(event)
+    assert ("[wakey] finished in 2 min, expected ~660 min: "
+            "check the job ran what was intended") in text
+
+
+def test_a_run_near_its_expectation_or_a_failure_gets_no_pace_note() -> None:
+    long_run = _monitor_event(
+        rule="container_exited", label="completed", containers=["da_x"],
+        evidence={"container": "da_x", "exit_code": 0, "status": "exited",
+                  "duration_s": "40000", "expect_min": 660.0})
+    assert "finished in" not in render_monitor_event(long_run)
+    failed = _monitor_event(
+        rule="container_exited", label="exception", containers=["da_x"],
+        evidence={"container": "da_x", "exit_code": 1, "status": "exited",
+                  "duration_s": "138", "expect_min": 660.0})
+    assert "finished in" not in render_monitor_event(failed)
+    removed = _monitor_event(
+        rule="container_exited", label="completed", containers=["da_x"],
+        evidence={"container": "da_x", "exit_code": 0, "status": "removed",
+                  "duration_s": "138", "expect_min": 660.0})
+    assert "finished in" not in render_monitor_event(removed)

@@ -149,9 +149,13 @@ def status_row(rows: list[dict[str, str]], job: str) -> dict[str, Any] | None:
             exit_code: int | None = int(float(raw_exit)) if raw_exit else None
         except ValueError:
             exit_code = None
-        return {"job": job, "exit_code": exit_code,
-                "state": _pick(row, ("state", "status", "result")),
-                "time_utc": _pick(row, ("time_utc", "time", "ended_utc"))}
+        found: dict[str, Any] = {"job": job, "exit_code": exit_code,
+                                 "state": _pick(row, ("state", "status", "result")),
+                                 "time_utc": _pick(row, ("time_utc", "time", "ended_utc"))}
+        duration = _pick(row, ("duration_s", "duration", "wall_s"))
+        if duration:
+            found["duration_s"] = duration
+        return found
     return None
 
 
@@ -1170,6 +1174,22 @@ class Monitor:
             return None
         return status_row(parse_status_rows(text), job)
 
+    def _expect_min(self, job: str) -> float:
+        """The job family's expected wall time, for the "finished too fast" note."""
+        if not job:
+            return 0.0
+        from wakey import project as project_mod
+
+        try:
+            family, _matched = project_mod.family_for_name(self.config, job)
+        except Exception:  # noqa: BLE001 - a bad name must not stop the tick
+            return 0.0
+        entry = (self.config.get("families") or {}).get(family) or {}
+        try:
+            return float(entry.get("expect_min") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
 
     def _feed_queue_empty(self, now: float) -> None:
         """A drained watcher proves the queue is empty: let queue_empty fire once."""
@@ -1311,6 +1331,9 @@ class Monitor:
                 evidence["job"] = job
             if early_count:
                 evidence["early_error_matches"] = early_count
+            expect = self._expect_min(job)
+            if expect:
+                evidence["expect_min"] = expect
             failure = digest.failure_label(exit_code, scan)
             event = self._emit_rule(
                 "container_exited", now, label=failure, job=job, job_name=job,
@@ -1332,6 +1355,8 @@ class Monitor:
                         "note": "container removed; exit/state from the status file"}
             if status.get("time_utc"):
                 evidence["status_time_utc"] = status.get("time_utc")
+            if status.get("duration_s") not in (None, ""):
+                evidence["duration_s"] = status.get("duration_s")
             source = f"status_file {self.config.get('status_file')}"
             if job_log:
                 source += f" + job log {job_log}"
@@ -1341,6 +1366,9 @@ class Monitor:
             source = "docker inspect (container removed); no status file row"
             if job_log:
                 source += f"; job log {job_log}"
+        expect = self._expect_min(job)
+        if expect:
+            evidence["expect_min"] = expect
         event = self._emit_rule(
             "container_exited", now,
             label=digest.failure_label(evidence.get("exit_code"), scan), job=job,

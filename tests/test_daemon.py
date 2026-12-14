@@ -493,6 +493,40 @@ def test_an_adopted_ghost_without_a_status_row_closes_as_disappeared():
     assert inst._active(queue.all_rows("dense")) == 0
 
 
+def test_a_removed_container_closes_done_from_the_status_table():
+    """es750_s0/s1/s2 (2026-12-14): a --rm container gone before inspect was closed failed.
+
+    The run had exit 0 in the watcher table; the row was mirrored under the
+    container-stripped name, so the table lookup missed it and the row ended
+    ``failed, container disappeared`` while the event said ``exit 0``.
+    """
+    existing = row("dense-shadow-es750_s1", name="es750_s1", status="running")
+    existing.update({"adopted": True, "container": "da_es750_s1"})
+    queue.write_row(existing)
+    texts = {"/runlogs/queue_status.tsv": (
+        "time_utc\tjob\texit_code\tduration_s\tstatus\n"
+        "2026-12-14T05:35:53Z\tes750_s1\t0\t138\tdone\n")}
+    inst = make(config(), texts=texts)
+    inst.tick()
+    after = queue.all_rows("dense")[0]
+    assert after["status"] == "done"
+    assert after["exit_code"] == 0
+    assert after["exit_source"] == "status_file"
+    assert after["duration_s"] == 138.0
+
+
+def test_a_removed_container_without_any_exit_source_stays_failed():
+    existing = row("dense-shadow-zz", name="zz", status="running")
+    existing.update({"adopted": True, "container": "da_zz"})
+    queue.write_row(existing)
+    inst = make(config(), texts={})
+    inst.tick()
+    after = queue.all_rows("dense")[0]
+    assert after["status"] == "failed"
+    assert after["exit_source"] == "container disappeared"
+    assert after["exit_code"] is None
+
+
 def test_two_events_in_one_tick_get_distinct_ids(wakey_home, monkeypatch):
     """One id builder: job + seq. Two exits in the same second must not collide."""
     monkeypatch.setattr(events, "iso", lambda: "2026-12-12T00:22:27+00:00")
@@ -611,6 +645,39 @@ def test_a_monitor_refuses_to_start_while_the_daemon_runs():
                                 "status": "running", "pid": os.getpid()})
     code = monitor.run("m-ref", project="dense", name_regex="^da_", target="workspace:X")
     assert code == 3
+
+
+def test_the_daemon_refuses_to_start_while_another_daemon_of_the_project_runs():
+    """Two daemons ran side by side on 2026-12-14: start only checked for a monitor."""
+    directory = state.job_dir("d-other")
+    directory.mkdir(parents=True, exist_ok=True)
+    state.save_meta(directory, {"id": "d-other", "kind": "daemon", "project": "dense",
+                                "status": "running", "pid": os.getpid()})
+    inst = make(config())
+    with pytest.raises(daemon.DaemonError, match="one daemon per project"):
+        inst.run()
+    assert not (inst.directory / "meta.json").exists()
+
+
+def test_a_dead_daemon_meta_does_not_block_a_new_start():
+    directory = state.job_dir("d-gone")
+    directory.mkdir(parents=True, exist_ok=True)
+    state.save_meta(directory, {"id": "d-gone", "kind": "daemon", "project": "dense",
+                                "status": "running", "pid": 999_999_999})
+    assert monitor.running_engine("dense", "daemon") is None
+
+
+def test_remote_daemon_stop_takes_the_id_as_its_value(monkeypatch):
+    """`--stop <id>` with no --project: the wrong form used on 2026-12-14 stopped nothing."""
+    seen: list[tuple[str, str]] = []
+
+    def fake_stop(remote: str, job_id: str) -> str:
+        seen.append((remote, job_id))
+        return f"/data/michael/wakeywakey/state/jobs/{job_id}/STOP"
+
+    monkeypatch.setattr(remote_mod, "stop_daemon", fake_stop)
+    assert cli.main(["remote", "daemon", "lab", "--stop", "d20261214-143049-7004"]) == 0
+    assert seen == [("lab", "d20261214-143049-7004")]
 
 
 def test_the_queue_log_rotates_instead_of_growing_past_twenty_megabytes():
