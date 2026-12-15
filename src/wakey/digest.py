@@ -357,8 +357,12 @@ def _monitor_headline(event: dict[str, Any]) -> str:
     if rule == "container_exited":
         label = str(event.get("label") or "")
         tag = f" [{label}]" if label and label != rule else ""
+        correction = ""
+        if evidence.get("correction"):
+            correction = f" (correction of #{evidence.get('correction_of')})"
         if str(evidence.get("status") or "") == "removed" and evidence.get("exit_code") is None:
-            return f"[wakey] container_exited {container} (container removed){tag}"
+            return (f"[wakey] container_exited {container} (container removed)"
+                    f"{tag}{correction}")
         exit_code = evidence.get("exit_code")
         suffix = ""
         try:
@@ -369,14 +373,16 @@ def _monitor_headline(event: dict[str, Any]) -> str:
             suffix = f"; early_error matched {early_count} times"
         if exit_code in (0, "0"):
             # A clean exit has no error line: do not quote a trailing warning at it.
-            return f"[wakey] container_exited {container} exit=0 (completed){suffix}"
+            return (f"[wakey] container_exited {container} exit=0 (completed)"
+                    f"{suffix}{correction}")
         report = key_line_report(event.get("log_scan") or event.get("log_tail") or [])
         line = (report["final"] or _last_error_line(event.get("log_tail") or [])
                 or _one_line(evidence.get("note")))
         line = _one_line(line) if line else ""
         head = (f"[wakey] container_exited {container} "
                 f"exit={exit_code if exit_code is not None else '?'}{tag}")
-        return f"{head}: {line}{suffix}" if line else f"{head}{suffix}"
+        return (f"{head}: {line}{suffix}{correction}" if line
+                else f"{head}{suffix}{correction}")
     if rule == "queue_empty":
         regex = event.get("name_regex") or "matching"
         idle = _minutes(event.get("idle_min", evidence.get("empty_min")))

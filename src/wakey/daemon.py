@@ -314,7 +314,9 @@ class Daemon:
             id=self.job_id, ticks=self.state.ticks)
 
     def _default_emit(self, event: dict[str, Any]) -> None:
-        events.append_stream(self.job_id, "monitor", **event)
+        stored = events.append_stream(self.job_id, "monitor", **event)
+        event.setdefault("seq", stored.get("seq"))
+        event.setdefault("id", stored.get("id"))
 
     # -- one tick ----------------------------------------------------------
 
@@ -334,6 +336,9 @@ class Daemon:
         self._read_die_events(now)
         emitted = self.monitor.tick()
         current = list(self.monitor.state.containers)
+        # 1a2. a row closed unknown is re-checked for a few ticks: the watcher's
+        #      status row may arrive after the container is gone
+        self._correct_unknown(now)
         # 1b. a row we adopted must not stay active after its container is gone
         self._close_finished(now, previous, current, emitted)
         # 2. first tick only: report jobs that ended while nobody was watching
@@ -893,8 +898,11 @@ class Daemon:
             name = str(row.get("container") or "")
             state_now = self._container_state(name)
             if state_now is None:
-                self._close_row(row, now, None, "removed", "container gone", name,
-                                emit=True)
+                resolved = monitor.resolve_finished(name, str(row.get("name") or ""),
+                                                    removed=True)
+                self._close_row(row, now, resolved["exit_code"], resolved["state"],
+                                resolved["source"], name, emit=True,
+                                label=resolved["label"])
                 continue
             if state_now.get("Running"):
                 continue
@@ -903,8 +911,12 @@ class Daemon:
                 exit_code = int(code) if code is not None else None
             except (TypeError, ValueError):
                 exit_code = None
-            self._close_row(row, now, exit_code, "exited", "docker inspect", name,
-                            emit=True)
+            resolved = monitor.resolve_finished(
+                name, str(row.get("name") or ""),
+                info={"exit_code": exit_code, "status": "exited"})
+            self._close_row(row, now, resolved["exit_code"], resolved["state"],
+                            resolved["source"], name, emit=True,
+                            label=resolved["label"])
             self._remove_container(name)
 
     # -- adopt -------------------------------------------------------------
@@ -932,7 +944,7 @@ class Daemon:
             evidence = event.get("evidence") or {}
             container = str(evidence.get("container") or "")
             if container:
-                exited[container] = evidence
+                exited[container] = event
                 self._mark_delivered(str(evidence.get("job") or ""), container)
         finished = [name for name in previous if name not in current or name in exited]
         rows = queue.all_rows(self.project)
@@ -945,10 +957,12 @@ class Daemon:
             row = by_container.get(name) or (by_job.get(job) if job else None)
             if row is None or str(row.get("status")) not in ACTIVE:
                 continue
+            event = exited.get(name) or {}
             exit_code, state_text, source, duration = self._exit_info(
-                name, str(row.get("name") or job or ""), table, exited.get(name) or {})
+                name, str(row.get("name") or job or ""), table, event or None)
             self._close_row(row, now, exit_code, state_text, source, name,
-                            duration=duration)
+                            duration=duration, seq=event.get("seq"),
+                            label=event.get("label"))
             closed.add(str(row.get("job_id") or ""))
             self._mark_delivered(str(row.get("name") or job or ""), name)
 
@@ -960,65 +974,42 @@ class Daemon:
             name = str(row.get("container") or "")
             if not name or name in current:
                 continue
+            event = exited.get(name) or {}
             exit_code, state_text, source, duration = self._exit_info(
-                name, str(row.get("name") or ""), table, exited.get(name) or {})
+                name, str(row.get("name") or ""), table, event or None)
             self._close_row(row, now, exit_code, state_text, source, name,
-                            duration=duration)
+                            duration=duration, seq=event.get("seq"),
+                            label=event.get("label"))
             self._mark_delivered(str(row.get("name") or ""), name)
 
     def _exit_info(self, name: str, job: str, table: dict[str, dict[str, str]],
-                   evidence: dict[str, Any]) -> tuple[int | None, str, str, float | None]:
+                   event: dict[str, Any] | None) -> tuple[int | None, str, str, float | None]:
         """Exit code, status text and source for a container that is gone.
 
-        Precedence: the ``container_exited`` evidence the engine just produced,
-        then the project's status table (keyed by the row's job name, then by the
-        container name with the configured prefix stripped), then nothing.  A
-        container started with ``--rm`` is gone before ``docker inspect`` runs, so
-        without the table a successful 138 s run would be closed as "failed,
-        container disappeared" (es750, 2026-12-14).
+        Delegates to :func:`monitor.resolve_finished` so the row uses the same
+        precedence as the event: event -> inspect -> docker events die ->
+        per-watcher status table -> unknown.
         """
-        code = evidence.get("exit_code")
-        try:
-            exit_code = int(code) if code not in (None, "") else None
-        except (TypeError, ValueError):
-            exit_code = None
-        state_text = str(evidence.get("status") or "")
-        if exit_code is not None:
-            source = str(evidence.get("exit_source") or "") or "container_exited"
-            return exit_code, state_text or "exited", source, None
-        if state_text and state_text != "removed":
-            return None, state_text, "container_exited", None
-        died = self.state.die.get(name) or {}
-        try:
-            code3 = int(died.get("exit")) if died.get("exit") is not None else None
-        except (TypeError, ValueError):
-            code3 = None
-        if code3 is not None:
-            # ``docker events … die`` saw the exit code even though ``--rm`` already
-            # removed the container (v8).
-            return code3, "exited", "docker events", None
         entry = table.get(job) or {}
         if not entry:
             stripped = project.job_from_container(self.config, name)
             entry = table.get(stripped or "") or {}
-        if entry:
-            text = _column(entry, "state", "status", "result")
-            raw = _column(entry, "exit_code", "exit", "code")
-            seconds = _column(entry, "duration_s", "duration", "wall_s", "seconds")
-            try:
-                code2 = int(raw) if raw not in ("", None) else None
-            except (TypeError, ValueError):
-                code2 = None
-            try:
-                duration = float(seconds) if seconds not in ("", None) else None
-            except (TypeError, ValueError):
-                duration = None
-            if code2 is not None or text in TERMINAL:
-                return code2, text, "status_file", duration
-        # No exit code anywhere: the container is gone and nothing recorded how it
-        # ended.  That is "unknown", not "failed" — calling it failed invented a
-        # failure for a run that may well have succeeded (es750 smokes, 2026-12-14).
-        return None, "unknown", "no exit code recorded", None
+        status = {**entry,
+                  "exit_code": _column(entry, "exit_code", "exit", "code"),
+                  "state": _column(entry, "state", "status", "result"),
+                  "time_utc": _column(entry, "time_utc", "time", "ended_utc"),
+                  "duration_s": _column(entry, "duration_s", "duration", "wall_s",
+                                        "seconds")} if entry else None
+        died = self.state.die.get(name) or {}
+        die_code = monitor._as_int(died.get("exit"))
+        resolved = monitor.resolve_finished(
+            name, job, event=event or None, die_code=die_code,
+            status=status, status_path="", removed=True)
+        state_text = resolved["state"]
+        if state_text == "removed":
+            state_text = "unknown"
+        return (resolved["exit_code"], state_text, resolved["source"],
+                resolved["duration_s"])
 
     def _read_die_events(self, now: float) -> None:
         """Record exit codes from ``docker events … die`` for our containers only.
@@ -1091,7 +1082,8 @@ class Daemon:
 
     def _close_row(self, row: dict[str, Any], now: float, exit_code: int | None,
                    state_text: str, source: str, container: str,
-                   emit: bool = False, duration: float | None = None) -> None:
+                   emit: bool = False, duration: float | None = None,
+                   label: str | None = None, seq: int | None = None) -> dict[str, Any] | None:
         if exit_code is None and state_text in ("unknown", "removed"):
             status = "unknown"
         else:
@@ -1123,11 +1115,18 @@ class Daemon:
         queue.append_log(self.project, "close", job=str(row.get("job_id")),
                          container=container, status=status, source=source,
                          exit_code=exit_code)
+        event = None
         if emit:
-            self._emit_exit(row, exit_code, state_text, source, container)
+            event = self._emit_exit(row, exit_code, state_text, source, container,
+                                    label=label, seq=seq)
+        if status == "unknown":
+            self._add_pending(now, row, container,
+                              seq if seq is not None else (event or {}).get("seq"))
+        return event
 
     def _emit_exit(self, row: dict[str, Any], exit_code: int | None, state_text: str,
-                   source: str, container: str) -> None:
+                   source: str, container: str, *, label: str | None = None,
+                   seq: int | None = None) -> dict[str, Any]:
         """Append the ``container_exited`` wake for a container this daemon launched.
 
         Containers the queue launched itself are not seen by the monitor (no
@@ -1145,14 +1144,141 @@ class Daemon:
                 scan = out.splitlines()
         evidence = {"container": container, "exit_code": exit_code,
                     "status": state_text, "source": source}
-        event = {"rule": "container_exited", "label": digest.failure_label(exit_code, scan),
+        event = {"rule": "container_exited",
+                 "label": label or digest.failure_label(exit_code, scan),
                  "job": job, "job_name": job,
                  "target": str(self.config.get("target") or ""),
                  "project": self.project, "monitor_id": self.job_id,
                  "source": source, "log": job_log, "evidence": evidence,
                  "log_tail": scan[-20:], "log_scan": scan}
+        if seq is not None:
+            event["seq"] = seq
         event["digest"] = digest.render_monitor_event(event)
         self.emit(event)
+        return event
+
+    # -- pending unknown: a correction a few ticks later --------------------
+
+    PENDING_TICKS = 5
+
+    def _load_pending(self) -> list[dict[str, Any]]:
+        data = read_json(state.pending_unknown_path(self.project), {}) or {}
+        pending = data.get("pending")
+        if not isinstance(pending, list):
+            return []
+        return [dict(item) for item in pending if isinstance(item, dict)]
+
+    def _save_pending(self, pending: list[dict[str, Any]]) -> None:
+        path = state.pending_unknown_path(self.project)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_json(path, {"project": self.project, "pending": pending,
+                          "written_at": state.iso_now()})
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+    def _add_pending(self, now: float, row: dict[str, Any], container: str,
+                     seq: Any) -> None:
+        """Record a row closed as unknown so a later status row can correct it."""
+        job = str(row.get("name") or "")
+        if not job or not container:
+            return
+        pending = self._load_pending()
+        if any(str(item.get("job")) == job and str(item.get("container")) == container
+               for item in pending):
+            return
+        pending.append({"job": job, "job_id": str(row.get("job_id") or ""),
+                        "container": container, "closed_at": float(now),
+                        "ticks_left": self.PENDING_TICKS, "seq": seq})
+        self._save_pending(pending)
+
+    def _correct_unknown(self, now: float) -> list[dict[str, Any]]:
+        """Re-check pending unknown rows: die events and the status tables.
+
+        One correction event per row (``correction_of`` = the unknown event's
+        seq), the row is updated, nothing is ever downgraded from done to
+        failed, and an entry that gets no source in five ticks expires silently.
+        """
+        pending = self._load_pending()
+        if not pending:
+            return []
+        table = self._status_by_job()
+        rows = queue.all_rows(self.project)
+        by_id = {str(row.get("job_id") or ""): row for row in rows if row.get("job_id")}
+        by_name = {str(row.get("name") or ""): row for row in rows if row.get("name")}
+        emitted: list[dict[str, Any]] = []
+        keep: list[dict[str, Any]] = []
+        for entry in pending:
+            job = str(entry.get("job") or "")
+            container = str(entry.get("container") or "")
+            died = self.state.die.get(container) or {}
+            die_code = monitor._as_int(died.get("exit"))
+            status_entry = table.get(job) or {}
+            if not status_entry and container:
+                try:
+                    stripped = project.job_from_container(self.config, container)
+                except project.ProjectError:
+                    stripped = ""
+                status_entry = table.get(stripped or "") or {}
+            status = {**status_entry,
+                      "exit_code": _column(status_entry, "exit_code", "exit", "code"),
+                      "state": _column(status_entry, "state", "status", "result"),
+                      "time_utc": _column(status_entry, "time_utc", "time", "ended_utc"),
+                      "duration_s": _column(status_entry, "duration_s", "duration",
+                                            "wall_s", "seconds")} if status_entry else None
+            resolved = monitor.resolve_finished(container, job, die_code=die_code,
+                                                status=status, status_path="")
+            if not (resolved["exit_code"] is not None
+                    or resolved["state"] in monitor.FINISHED_STATES):
+                left = int(entry.get("ticks_left") or 0) - 1
+                if left > 0:
+                    entry["ticks_left"] = left
+                    keep.append(entry)
+                continue
+            row = by_id.get(str(entry.get("job_id") or "")) or by_name.get(job)
+            if row is not None and str(row.get("status")) == "done" \
+                    and not (resolved["exit_code"] == 0 or resolved["state"] == "done"):
+                # never done -> failed: drop the pending entry, leave the row
+                continue
+            job_log = self.monitor._job_log(job)
+            scan = (self.monitor._tail_lines(job_log, digest.KEY_SCAN_LINES)
+                    if job_log else [])
+            evidence = {"container": container, "job": job,
+                        "exit_code": resolved["exit_code"],
+                        "status": resolved["state"],
+                        "correction": True,
+                        "correction_of": entry.get("seq"),
+                        "previous": "unknown",
+                        "note": "correction: previously reported unknown",
+                        "source": resolved["source"]}
+            if entry.get("seq") is not None:
+                evidence["correction_of"] = entry.get("seq")
+            event = {"rule": "container_exited", "label": resolved["label"],
+                     "job": job, "job_name": job,
+                     "target": str(self.config.get("target") or ""),
+                     "project": self.project, "monitor_id": self.job_id,
+                     "source": resolved["source"], "log": job_log,
+                     "evidence": evidence, "log_tail": scan[-20:], "log_scan": scan}
+            event["digest"] = digest.render_monitor_event(event)
+            self.emit(event)
+            emitted.append(event)
+            guard.audit("correction",
+                        f"job={job} container={container} "
+                        f"exit={resolved['exit_code']} "
+                        f"correction_of={entry.get('seq')} source={resolved['source']}")
+            queue.append_log(self.project, "correction", job=job,
+                             container=container, exit_code=resolved["exit_code"],
+                             status=resolved["state"], source=resolved["source"],
+                             correction_of=entry.get("seq"))
+            if row is not None:
+                self._close_row(row, now, resolved["exit_code"], resolved["state"],
+                                resolved["source"], container, duration=resolved["duration_s"],
+                                label=resolved["label"])
+                row["correction_of"] = entry.get("seq")
+                queue.write_row(row)
+        self._save_pending(keep)
+        return emitted
 
     def _adopt(self, now: float, containers: list[str]) -> None:
         rows = queue.all_rows(self.project)
@@ -1270,11 +1396,14 @@ class Daemon:
         emitted: list[dict[str, Any]] = []
         jobs: set[str] = set()
         self._seed_delivered_from_log()
+        pending_jobs = {str(item.get("job") or "") for item in self._load_pending()}
 
         for item in self.die_window:
             name = str(item.get("container") or "")
             job = project.job_from_container(self.config, name)
             if not job or not monitor.select_containers([name], pattern, exclude):
+                continue
+            if job in pending_jobs:
                 continue
             keys = {f"{job}|{name}"}
             if item.get("id"):
@@ -1299,6 +1428,8 @@ class Daemon:
             if not job or _column(row, "state", "status", "result") not in TERMINAL:
                 continue
             if job in jobs:
+                continue
+            if job in pending_jobs:
                 continue
             stamp = monitor.parse_log_ts(_column(row, "time_utc", "time", "ended_utc"))
             if self.since is not None and stamp is not None and stamp <= self.since:

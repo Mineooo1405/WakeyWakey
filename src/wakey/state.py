@@ -118,6 +118,18 @@ def episodes_path(project: str) -> Path:
     return daemons_dir() / f"{safe}.episodes.json"
 
 
+def pending_unknown_path(project: str) -> Path:
+    """Rows closed as unknown, per project, shared across daemon restarts.
+
+    The daemon re-checks these for a few ticks: a container that was removed
+    before its status row appeared can still be explained by the watcher's
+    table a tick later (es750c_s0/s2, 2026-12-14), and that correction must
+    survive a restart.
+    """
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", (project or "").strip()) or "unknown"
+    return daemons_dir() / f"{safe}.unknown.json"
+
+
 def read_daemons(now: float | None = None) -> list[dict[str, Any]]:
     """Read every heartbeat; ``age_s`` is None when the tick time is missing."""
     from wakey.util import pid_alive

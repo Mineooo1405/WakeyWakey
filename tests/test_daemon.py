@@ -454,7 +454,8 @@ def test_eight_adopted_rows_close_when_their_containers_are_gone():
     assert inst._active(rows) == 0
     assert {row["status"] for row in rows} == {"done"}
     assert all(row["ended_at"] for row in rows)
-    assert all(row["reason"].endswith("(container_exited)") for row in rows)
+    # Row and event now share one resolution: the inspect source, not a generic tag.
+    assert all(row["reason"].endswith("(docker inspect)") for row in rows)
     assert log_actions().count("close") == 8
 
 
@@ -1643,3 +1644,187 @@ def test_an_adopted_row_records_the_card_and_the_container_start():
     assert row_after["family"] == "es750c"
     assert row_after["started_at"] == pytest.approx(
         monitor.parse_started_at("2026-12-14T06:55:04.303136792Z"), rel=1e-9)
+
+
+# -- one resolution for a finished container + correction events (2026-12-15) --
+
+def finish_daemon(cfg, docker, texts, sent, job_id="d-test"):
+    def emit(event):
+        event.setdefault("seq", 100 + len(sent))
+        sent.append(event)
+    return daemon.Daemon("dense", cfg, project.monitor_rules(cfg), job_id=job_id,
+                         runner=docker, shell=free_cards(),
+                         read_text=lambda path: texts.get(path),
+                         emit=emit, clock=daemon._wall_clock,
+                         sleep=lambda seconds: None)
+
+
+def status_config(tmp_path):
+    """es750c config with a real status table under tmp_path."""
+    cfg = es750c_config()
+    cfg["migration"] = {"plan_file": "/runlogs/watcher.plan",
+                        "status_file": str(tmp_path / "queue_status.tsv")}
+    return cfg
+
+
+def write_status(tmp_path, texts, text):
+    path = str(tmp_path / "queue_status.tsv")
+    texts[path] = text
+    (tmp_path / "queue_status.tsv").write_text(text, encoding="utf-8")
+
+
+@pytest.mark.parametrize("scenario", ["inspect", "die", "tsv", "nothing"])
+def test_row_close_and_monitor_event_agree_on_a_finished_container(scenario, tmp_path):
+    cfg = status_config(tmp_path)
+    docker = FakeDocker()
+    docker.names = ["da_es750c_s0"]
+    docker.inspect = {"da_es750c_s0": inspect_line(running=True)}
+    texts: dict[str, str] = {}
+    sent: list[dict] = []
+    inst = finish_daemon(cfg, docker, texts, sent)
+    inst.tick()
+    docker.names = []
+    docker.inspect = {}
+    if scenario == "inspect":
+        docker.inspect = {"da_es750c_s0": inspect_line(running=False, status="exited",
+                                                       exit_code=0)}
+    elif scenario == "die":
+        docker.die_events = ["1797229000|da_es750c_s0|0"]
+    elif scenario == "tsv":
+        write_status(tmp_path, texts,
+            "time_utc\tjob\texit_code\tduration_s\tstate\n"
+            "2026-12-14T13:18:25Z\tes750c_s0\t0\t23003\tdone\n")
+    inst.tick()
+    events = [e for e in sent if e.get("rule") == "container_exited"]
+    assert len(events) == 1
+    event = events[0]
+    row_after = queue.all_rows("dense")[0]
+    assert row_after["exit_code"] == event["evidence"]["exit_code"]
+    assert row_after["exit_source"] == event["source"]
+    if row_after["status"] == "done":
+        assert event["label"] == "completed"
+    elif row_after["status"] == "unknown":
+        assert event["label"] == "unknown"
+    else:
+        assert event["label"] not in ("completed", "unknown")
+
+
+STATUS_DONE_S0 = ("time_utc\tjob\texit_code\tduration_s\tstate\n"
+                  "2026-12-14T13:18:25Z\tes750c_s0\t0\t23003\tdone\n")
+
+
+def _unknown_daemon(tmp_path, sent: list[dict], job_id="d-test"):
+    cfg = status_config(tmp_path)
+    docker = FakeDocker()
+    docker.names = ["da_es750c_s0"]
+    docker.inspect = {"da_es750c_s0": inspect_line(running=True)}
+    texts: dict[str, str] = {}
+    inst = finish_daemon(cfg, docker, texts, sent, job_id=job_id)
+    inst.tick()
+    docker.names = []
+    docker.inspect = {}
+    inst.tick()
+    return inst, docker, texts, cfg
+
+
+def _pending() -> list[dict]:
+    path = state.pending_unknown_path("dense")
+    if not path.is_file():
+        return []
+    return json.loads(path.read_text(encoding="utf-8")).get("pending") or []
+
+
+def test_a_row_closed_unknown_is_corrected_when_the_status_row_appears(tmp_path):
+    sent: list[dict] = []
+    inst, docker, texts, cfg = _unknown_daemon(tmp_path, sent)
+    unknown = [e for e in sent if e.get("rule") == "container_exited"]
+    assert len(unknown) == 1 and unknown[0]["label"] == "unknown"
+    seq = unknown[0]["seq"]
+    assert queue.all_rows("dense")[0]["status"] == "unknown"
+    pending = _pending()
+    assert len(pending) == 1 and pending[0]["seq"] == seq
+
+    write_status(tmp_path, texts, STATUS_DONE_S0)
+    inst.tick()
+    corrections = [e for e in sent if e.get("rule") == "container_exited"
+                   and (e.get("evidence") or {}).get("correction")]
+    assert len(corrections) == 1
+    assert corrections[0]["evidence"]["correction_of"] == seq
+    assert corrections[0]["label"] == "completed"
+    assert f"correction of #{seq}" in corrections[0]["digest"].splitlines()[0]
+    row_after = queue.all_rows("dense")[0]
+    assert row_after["status"] == "done"
+    assert row_after["exit_code"] == 0
+    assert row_after["exit_source"] == "status_file"
+    assert _pending() == []
+    inst.tick()
+    assert len([e for e in sent if e.get("rule") == "container_exited"]) == 2
+
+
+def test_a_pending_unknown_survives_a_restart_and_is_corrected_once(tmp_path):
+    sent: list[dict] = []
+    _inst, docker, _texts, cfg = _unknown_daemon(tmp_path, sent, job_id="d-one")
+    unknown = [e for e in sent if e.get("rule") == "container_exited"]
+    assert len(unknown) == 1
+    assert _pending()
+
+    texts = {}
+    second: list[dict] = []
+    two = finish_daemon(cfg, docker, texts, second, job_id="d-two")
+    write_status(tmp_path, texts, STATUS_DONE_S0)
+    two.tick()
+    exits = [e for e in second if e.get("rule") == "container_exited"]
+    assert len(exits) == 1
+    assert exits[0]["evidence"]["correction"] is True
+    assert exits[0]["evidence"]["correction_of"] == unknown[0]["seq"]
+    assert queue.all_rows("dense")[0]["status"] == "done"
+    assert _pending() == []
+
+    third: list[dict] = []
+    three = finish_daemon(cfg, docker, texts, third, job_id="d-three")
+    three.tick()
+    assert [e for e in third if e.get("rule") == "container_exited"] == []
+
+
+def test_a_pending_unknown_is_corrected_from_a_die_event_a_tick_later(tmp_path):
+    sent: list[dict] = []
+    inst, docker, _texts, _cfg = _unknown_daemon(tmp_path, sent)
+    docker.die_events = ["1797229400|da_es750c_s0|137"]
+    inst.tick()
+    corrections = [e for e in sent if (e.get("evidence") or {}).get("correction")]
+    assert len(corrections) == 1
+    assert corrections[0]["evidence"]["exit_code"] == 137
+    assert corrections[0]["label"] == "unknown_failure"
+    row_after = queue.all_rows("dense")[0]
+    assert row_after["status"] == "failed"
+    assert row_after["exit_code"] == 137
+    assert "docker events" in row_after["exit_source"]
+
+
+def test_a_correction_never_turns_done_into_failed(tmp_path):
+    sent: list[dict] = []
+    inst, _docker, texts, _cfg = _unknown_daemon(tmp_path, sent)
+    row_now = queue.all_rows("dense")[0]
+    row_now["status"] = "done"
+    row_now["exit_code"] = 0
+    queue.write_row(row_now)
+    write_status(tmp_path, texts, (
+        "time_utc\tjob\texit_code\tduration_s\tstate\n"
+        "2026-12-14T13:28:28Z\tes750c_s0\t1\t10\tfailed\n"))
+    inst.tick()
+    corrections = [e for e in sent if (e.get("evidence") or {}).get("correction")]
+    assert corrections == []
+    row_after = queue.all_rows("dense")[0]
+    assert row_after["status"] == "done"
+    assert row_after["exit_code"] == 0
+    assert _pending() == []
+
+
+def test_a_pending_unknown_expires_silently_after_five_ticks(tmp_path):
+    sent: list[dict] = []
+    inst, _docker, _texts, _cfg = _unknown_daemon(tmp_path, sent)
+    assert len(_pending()) == 1
+    for _ in range(5):
+        inst.tick()
+    assert [e for e in sent if (e.get("evidence") or {}).get("correction")] == []
+    assert _pending() == []

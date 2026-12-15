@@ -153,6 +153,102 @@ def job_name_for(container: str, spec: str) -> str:
     return container
 
 
+FINISHED_STATES = ("done", "failed", "timed_out", "cancelled", "skipped", "unknown")
+
+
+def _as_int(value: Any) -> int | None:
+    try:
+        if value in (None, ""):
+            return None
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_float(value: Any) -> float | None:
+    try:
+        if value in (None, ""):
+            return None
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def resolve_finished(container: str, job: str, *,
+                     event: dict[str, Any] | None = None,
+                     info: dict[str, Any] | None = None,
+                     die_code: int | None = None,
+                     status: dict[str, Any] | None = None,
+                     status_path: str = "",
+                     scan: list[str] | None = None,
+                     job_log: str = "",
+                     removed: bool = False) -> dict[str, Any]:
+    """Single resolution for a finished container.
+
+    Precedence, the same for the monitor event and the queue row:
+    an emitted ``container_exited`` event, then docker inspect, then
+    ``docker events … die``, then the per-watcher status table, then unknown.
+    Returns exit_code, state, label, source, exit_source, scan, note,
+    status_time_utc and duration_s.  A container with no recorded exit code is
+    ``unknown``, never a failure (es750c_s0/s2, 2026-12-14).
+    """
+    base_scan = list(scan or [])
+
+    def _source(text: str) -> str:
+        return f"{text} + job log {job_log}" if job_log else text
+
+    def _out(exit_code: int | None, state: str, source: str, *, label: str | None = None,
+             exit_source: str = "", note: str = "", used_scan: list[str] | None = None,
+             time_utc: str = "", duration_s: float | None = None) -> dict[str, Any]:
+        used = list(base_scan if used_scan is None else used_scan)
+        return {"exit_code": exit_code, "state": state,
+                "label": label if label is not None
+                else digest.failure_label(exit_code, used),
+                "source": source, "exit_source": exit_source, "scan": used,
+                "note": note, "status_time_utc": time_utc, "duration_s": duration_s}
+
+    if event:
+        evidence = event.get("evidence") or {}
+        code = _as_int(evidence.get("exit_code"))
+        state = str(evidence.get("status") or "")
+        if code is not None or state in FINISHED_STATES:
+            exit_source = str(evidence.get("exit_source") or "")
+            source = (exit_source or str(event.get("source") or "")
+                      or str(evidence.get("source") or "") or "container_exited")
+            return _out(code, state or "exited", source,
+                        label=str(event.get("label") or "") or None,
+                        exit_source=exit_source,
+                        note=str(evidence.get("note") or ""),
+                        used_scan=list(event.get("log_scan") or base_scan),
+                        time_utc=str(evidence.get("status_time_utc") or ""),
+                        duration_s=_as_float(evidence.get("duration_s")))
+
+    if info is not None:
+        code = _as_int(info.get("exit_code"))
+        if code is not None:
+            return _out(code, str(info.get("status") or "exited"), "docker inspect")
+
+    if die_code is not None:
+        return _out(int(die_code), "exited", _source("docker events die"),
+                    exit_source="docker events die",
+                    note=("container removed; exit code from docker events die"
+                          if removed else ""))
+
+    if status:
+        code = _as_int(status.get("exit_code"))
+        state = str(status.get("state") or "")
+        if code is not None or state in FINISHED_STATES:
+            source = _source(f"status_file {status_path}" if status_path else "status_file")
+            return _out(code, state or "unknown", source,
+                        note=("container removed; exit/state from the status file"
+                              if removed else ""),
+                        time_utc=str(status.get("time_utc") or ""),
+                        duration_s=_as_float(status.get("duration_s")))
+
+    return _out(None, "removed", "no exit code recorded", label="unknown",
+                note="exit code unknown (container removed)")
+
+
 def parse_status_rows(text: str) -> list[dict[str, str]]:
     """Parse a TSV status table with a header row (tab or 2+-space separated)."""
     lines = [line for line in (text or "").splitlines() if line.strip()]
@@ -1391,8 +1487,12 @@ class Monitor:
         return [path for path in dict.fromkeys(paths) if path]
 
     def _status_lookup(self, job: str) -> dict[str, Any] | None:
+        row, _path = self._status_lookup_path(job)
+        return row
+
+    def _status_lookup_path(self, job: str) -> tuple[dict[str, Any] | None, str]:
         if not job:
-            return None
+            return None, ""
         for path in self._watcher_sources("status_file"):
             try:
                 size = os.path.getsize(path)
@@ -1403,8 +1503,8 @@ class Monitor:
                 continue
             row = status_row(parse_status_rows(text), job)
             if row:
-                return row
-        return None
+                return row, path
+        return None, ""
 
     def _die_code(self, name: str) -> int | None:
         """Exit code recorded by ``docker events … die`` for a container name."""
@@ -1503,22 +1603,29 @@ class Monitor:
         them then, and the digest says so.  ``status`` may be the already parsed
         status row, so a caller does not read the table twice.
         """
-        status = status if status is not None else (self._status_lookup(job) or {})
+        if status is None:
+            status, status_path = self._status_lookup_path(job)
+        else:
+            status_path = str(self.config.get("status_file") or "")
+        status = status or {}
         job_log = self._job_log(job)
         scan = self._tail_lines(job_log, digest.KEY_SCAN_LINES) if job_log else []
+        resolved = resolve_finished(container, job,
+                                    die_code=self._die_code(container),
+                                    status=status, status_path=status_path,
+                                    scan=scan, job_log=job_log)
         evidence = {"container": container, "job": job,
-                    "exit_code": status.get("exit_code"),
-                    "status": status.get("state") or "unknown",
+                    "exit_code": resolved["exit_code"],
+                    "status": resolved["state"] or "unknown",
                     "note": note or "ended before this daemon started; from the status file"}
-        if status.get("time_utc"):
-            evidence["status_time_utc"] = status.get("time_utc")
-        source = source or f"status_file {self.config.get('status_file')}"
-        if job_log:
-            source += f" + job log {job_log}"
+        if resolved["status_time_utc"]:
+            evidence["status_time_utc"] = resolved["status_time_utc"]
+        out_source = resolved["source"] or source
         return self._emit_rule("container_exited", now,
-                               label=digest.failure_label(status.get("exit_code"), scan),
+                               label=resolved["label"],
                                job=job, job_name=job, log=job_log or "", evidence=evidence,
-                               source=source, log_tail=scan[-TAIL_LINES:], log_scan=scan)
+                               source=out_source, log_tail=resolved["scan"][-TAIL_LINES:],
+                               log_scan=resolved["scan"])
 
     def _check_container_exited(self, now: float,
                                 matching: list[str]) -> list[dict[str, Any]]:
@@ -1540,10 +1647,12 @@ class Monitor:
                 continue
             job = job_name_for(name, strip_spec)
             job_log = self._job_log(job)
+            die_code = self._die_code(name)
             try:
                 info = inspect_container(self.runner, name)
             except MonitorError:
-                emitted.extend(self._report_vanished(now, name, job, job_log))
+                emitted.extend(self._report_vanished(now, name, job, job_log,
+                                                     die_code=die_code))
                 continue
             if info.get("running"):
                 # inspect raced docker ps: it is still up, keep tracking it
@@ -1551,36 +1660,29 @@ class Monitor:
                 continue
             entry = self.state.early_armed.pop(str(info.get("id") or ""), None)
             early_count = int((entry or {}).get("count") or 0)
-            exit_code = info.get("exit_code")
-            state = info.get("status") or "exited"
-            source = "docker inspect + docker logs --tail 500"
-            if exit_code is None:
-                die_code = self._die_code(name)
-                if die_code is not None:
-                    exit_code = die_code
-                    state = "exited"
-                    source = "docker inspect (no exit code) + docker events die"
-                    scan = self._scan(name)
-                else:
-                    status = self._status_lookup(job)
-                    if status:
-                        exit_code = status.get("exit_code")
-                        state = status.get("state") or state
-                        source = (f"status_file {self.config.get('status_file')}"
-                                  f" + job log {job_log or '(none)'}")
-                        scan = (self._tail_lines(job_log, digest.KEY_SCAN_LINES)
-                                if job_log else [])
-                    else:
-                        scan = self._scan(name)
+            status = None
+            status_path = ""
+            if info.get("exit_code") is None:
+                status, status_path = self._status_lookup_path(job)
+            if info.get("exit_code") is not None or die_code is not None:
+                scan = self._scan(name)
+            elif status:
+                scan = self._tail_lines(job_log, digest.KEY_SCAN_LINES) if job_log else []
             else:
                 scan = self._scan(name)
+            resolved = resolve_finished(name, job, info=info, die_code=die_code,
+                                        status=status, status_path=status_path,
+                                        scan=scan, job_log=job_log)
             evidence = {"container": name,
-                        "exit_code": exit_code,
-                        "status": state,
+                        "exit_code": resolved["exit_code"],
+                        "status": resolved["state"],
                         "started_at": info.get("started_at"),
-                        "finished_at": info.get("finished_at")}
-            if source.endswith("docker events die"):
-                evidence["exit_source"] = "docker events die"
+                        "finished_at": info.get("finished_at"),
+                        "source": resolved["source"]}
+            if resolved["exit_source"]:
+                evidence["exit_source"] = resolved["exit_source"]
+            if resolved["note"]:
+                evidence["note"] = resolved["note"]
             if job != name:
                 evidence["job"] = job
             if early_count:
@@ -1588,55 +1690,47 @@ class Monitor:
             expect = self._expect_min(job)
             if expect:
                 evidence["expect_min"] = expect
-            failure = digest.failure_label(exit_code, scan)
             event = self._emit_rule(
-                "container_exited", now, label=failure, job=job, job_name=job,
-                log=job_log or "", evidence=evidence, source=source,
-                log_tail=scan[-TAIL_LINES:], log_scan=scan)
+                "container_exited", now, label=resolved["label"], job=job,
+                job_name=job, log=job_log or "", evidence=evidence,
+                source=resolved["source"], log_tail=resolved["scan"][-TAIL_LINES:],
+                log_scan=resolved["scan"])
             if event:
                 emitted.append(event)
         return emitted
 
     def _report_vanished(self, now: float, name: str, job: str,
-                         job_log: str) -> list[dict[str, Any]]:
+                         job_log: str, *, die_code: int | None = None,
+                         status: dict[str, Any] | None = None,
+                         status_path: str = "") -> list[dict[str, Any]]:
         """A container that is already gone (``--rm``): ask the project's sources."""
-        status = self._status_lookup(job)
-        die_code = self._die_code(name)
+        if die_code is None:
+            die_code = self._die_code(name)
+        if status is None:
+            status, status_path = self._status_lookup_path(job)
         scan = self._tail_lines(job_log, digest.KEY_SCAN_LINES) if job_log else []
-        if die_code is not None:
-            evidence = {"container": name, "job": job,
-                        "exit_code": die_code, "status": "exited",
-                        "exit_source": "docker events die",
-                        "note": "container removed; exit code from docker events die"}
-            source = "docker events die"
-            if job_log:
-                source += f" + job log {job_log}"
-        elif status:
-            evidence = {"container": name, "job": job,
-                        "exit_code": status.get("exit_code"),
-                        "status": status.get("state") or "removed",
-                        "note": "container removed; exit/state from the status file"}
-            if status.get("time_utc"):
-                evidence["status_time_utc"] = status.get("time_utc")
-            if status.get("duration_s") not in (None, ""):
-                evidence["duration_s"] = status.get("duration_s")
-            source = f"status_file {self.config.get('status_file')}"
-            if job_log:
-                source += f" + job log {job_log}"
-        else:
-            evidence = {"container": name, "exit_code": None, "status": "removed",
-                        "note": "exit code unknown (container removed)"}
-            source = "docker inspect (container removed); no status file row"
-            if job_log:
-                source += f"; job log {job_log}"
+        resolved = resolve_finished(name, job, die_code=die_code, status=status,
+                                    status_path=status_path, scan=scan,
+                                    job_log=job_log, removed=True)
+        evidence = {"container": name, "job": job,
+                    "exit_code": resolved["exit_code"],
+                    "status": resolved["state"], "source": resolved["source"]}
+        if resolved["note"]:
+            evidence["note"] = resolved["note"]
+        if resolved["exit_source"]:
+            evidence["exit_source"] = resolved["exit_source"]
+        if resolved["status_time_utc"]:
+            evidence["status_time_utc"] = resolved["status_time_utc"]
+        if resolved["duration_s"] is not None:
+            evidence["duration_s"] = resolved["duration_s"]
         expect = self._expect_min(job)
         if expect:
             evidence["expect_min"] = expect
         event = self._emit_rule(
-            "container_exited", now,
-            label=digest.failure_label(evidence.get("exit_code"), scan), job=job,
-            job_name=job, log=job_log or "", evidence=evidence, source=source,
-            log_tail=scan[-TAIL_LINES:], log_scan=scan)
+            "container_exited", now, label=resolved["label"], job=job,
+            job_name=job, log=job_log or "", evidence=evidence,
+            source=resolved["source"], log_tail=resolved["scan"][-TAIL_LINES:],
+            log_scan=resolved["scan"])
         return [event] if event else []
 
     # -- loop --------------------------------------------------------------
