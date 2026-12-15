@@ -385,6 +385,20 @@ def _monitor_headline(event: dict[str, Any]) -> str:
         return (f"[wakey] eta_exceeded {container or '?'}: running "
                 f"{evidence.get('running_min')} min (limit {evidence.get('limit_min')} min)")
     if rule == "watcher_dead":
+        plan_jobs = evidence.get("plan_jobs") or []
+        if evidence.get("heartbeat_at") and plan_jobs:
+            watcher = _one_line(evidence.get("watcher") or "?", 60)
+            head = (f"[wakey] watcher_dead: {watcher}: dead since "
+                    f"{evidence.get('heartbeat_at')}")
+            if evidence.get("dead_before_started"):
+                head += " (before this daemon started)"
+            jobs = " ".join(_one_line(job, 60) for job in plan_jobs[:12])
+            head += f"; plan still lists {jobs}"
+            last = evidence.get("last_job") or {}
+            if last:
+                head += (f"; last job {_one_line(str(last.get('job') or '?'), 60)} "
+                         f"exit {last.get('exit_code')}")
+            return head
         pid_file = evidence.get("pid_file") or "?"
         age = evidence.get("heartbeat_age_min")
         tail = f", heartbeat {age} min old" if age is not None else ", no heartbeat"

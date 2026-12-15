@@ -1287,3 +1287,51 @@ def test_a_flat_project_status_file_is_tried_before_the_watcher_dirs(
     mon = make_monitor(FakeDocker(), Clock(), [], rules=rules)
     row = mon._status_lookup("pn_k8_s2")
     assert row and row["exit_code"] == 0, row
+
+
+def test_a_dead_watcher_with_a_live_watchers_plan_is_superseded(
+        tmp_path, monkeypatch, capsys) -> None:
+    """runlogs_e5l vs runlogs_wa2: same plan, one live: log it, no wake."""
+    root = tmp_path / "data"
+    root.mkdir()
+    _watcher_dir(root, "runlogs_wa2", "4242", plan="tmp/plan_e5l.txt\n")
+    dead = _watcher_dir(root, "runlogs_e5l", "999", plan="tmp/plan_e5l.txt\n")
+    (dead / "queue_status.tsv").write_text(
+        "time_utc\tjob\tdevice\texit\tseconds\tstate\n", encoding="utf-8")
+    emitted: list = []
+    mon = make_monitor(FakeDocker(), Clock(), emitted, rules=_discovery_rules(root))
+    monkeypatch.setattr(monitor, "pid_alive", lambda pid, *_a: pid == 4242)
+    mon.tick()
+    assert not [event for event in emitted if event["rule"] == "watcher_dead"], emitted
+    err = capsys.readouterr().err
+    assert "watcher runlogs_e5l superseded" in err, err
+    mon.tick()
+    assert capsys.readouterr().err.count("superseded") == 0
+
+
+def test_a_dead_watcher_with_its_own_plan_still_wakes_with_old_death_evidence(
+        tmp_path, monkeypatch) -> None:
+    """runlogs_wa: dead, not drained, plan lists jobs, last job failed."""
+    root = tmp_path / "data"
+    root.mkdir()
+    _watcher_dir(root, "runlogs_wa2", "4242", plan="tmp/plan_e5l.txt\n")
+    wa = _watcher_dir(root, "runlogs_wa", "777",
+                      plan="wa_e5b_s1_a0p25 wa_e5b_s1_a0p75\n")
+    (wa / "queue_status.tsv").write_text(
+        "time_utc\tjob\tdevice\texit\tseconds\tstate\n"
+        "2026-12-14T08:14:08Z\twa_e5b_s1_a0p25\t3\t1\t120\tfailed\n", encoding="utf-8")
+    emitted: list = []
+    mon = make_monitor(FakeDocker(), Clock(), emitted, rules=_discovery_rules(root))
+    monkeypatch.setattr(monitor, "pid_alive", lambda pid, *_a: pid == 4242)
+    mon.tick()
+    dead = [event for event in emitted if event["rule"] == "watcher_dead"]
+    assert len(dead) == 1, emitted
+    evidence = dead[0]["evidence"]
+    assert evidence["plan_jobs"] == ["wa_e5b_s1_a0p25", "wa_e5b_s1_a0p75"]
+    assert evidence["last_job"]["job"] == "wa_e5b_s1_a0p25"
+    assert evidence["last_job"]["exit_code"] == 1, evidence["last_job"]
+    head = digest._monitor_headline(dead[0])
+    assert "watcher_dead: runlogs_wa" in head, head
+    assert "plan still lists wa_e5b_s1_a0p25 wa_e5b_s1_a0p75" in head, head
+    assert "last job wa_e5b_s1_a0p25 exit 1" in head, head
+    assert "dead since " in head, head

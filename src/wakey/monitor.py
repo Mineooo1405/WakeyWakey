@@ -365,7 +365,7 @@ class MonitorState:
         "disk_armed", "results_armed", "eta_armed", "eta_started", "early_armed",
         "oom_armed", "restart_armed", "log_ts", "log_size", "unknown_gpus",
         "containers", "running", "drained_seen", "rule_wakes",
-        "watcher_alive", "drained_by",
+        "watcher_alive", "drained_by", "superseded",
     )
 
     def __init__(self) -> None:
@@ -392,6 +392,7 @@ class MonitorState:
         # and whether its drained marker was already turned into a queue_empty hint
         self.watcher_alive: dict[str, bool] = {}
         self.drained_by: dict[str, bool] = {}
+        self.superseded: dict[str, bool] = {}
         self.rule_wakes: dict[str, list[float]] = {}
 
     def as_dict(self, now: float) -> dict[str, Any]:
@@ -413,7 +414,7 @@ class MonitorState:
             elif name in ("stall_armed", "silent_armed", "oom_armed", "restart_armed",
                           "watcher_restarted"):
                 setattr(self, name, {str(k): bool(v) for k, v in (value or {}).items()})
-            elif name in ("watcher_alive", "drained_by"):
+            elif name in ("watcher_alive", "drained_by", "superseded"):
                 setattr(self, name, {str(k): bool(v) for k, v in (value or {}).items()})
             elif name in ("eta_started",):
                 self.eta_started = {str(k): str(v) for k, v in (value or {}).items()}
@@ -1075,8 +1076,15 @@ class Monitor:
         if cfg is None:
             return []
         emitted: list[dict[str, Any]] = []
-        for watcher in self._watcher_configs(cfg):
-            event = self._check_one_watcher(now, watcher)
+        watchers = self._watcher_configs(cfg)
+        live_plans = set()
+        for item in watchers:
+            if self._watcher_pid_alive(item):
+                key = self._plan_key(item)
+                if key:
+                    live_plans.add(key)
+        for watcher in watchers:
+            event = self._check_one_watcher(now, watcher, live_plans)
             if event:
                 emitted.append(event)
         return emitted
@@ -1127,8 +1135,71 @@ class Monitor:
             configs.append(discovered)
         return configs
 
-    def _check_one_watcher(self, now: float,
-                           cfg: dict[str, Any]) -> dict[str, Any] | None:
+    def _watcher_pid_alive(self, cfg: dict[str, Any]) -> bool:
+        """Fresh read of the pid file: is this watcher running right now?"""
+        path = str(cfg.get("pid_file") or "")
+        if not path:
+            return False
+        try:
+            raw = Path(path).read_text(encoding="utf-8").strip()
+            pid = int(raw.split()[0]) if raw else None
+        except (OSError, ValueError):
+            pid = None
+        if pid is None or not pid_alive(pid):
+            return False
+        pattern = str(cfg.get("process_pattern") or "")
+        if pattern and not _pid_matches(self.runner, pid, pattern):
+            return False
+        return True
+
+    def _plan_key(self, cfg: dict[str, Any]) -> str:
+        """The plan file as one comparable string (empty if absent)."""
+        path = str(cfg.get("plan_file") or "")
+        if not path:
+            return ""
+        try:
+            return " ".join(Path(path).read_text(encoding="utf-8",
+                                                 errors="replace").split())
+        except OSError:
+            return ""
+
+    def _plan_jobs(self, cfg: dict[str, Any]) -> list[str]:
+        key = self._plan_key(cfg)
+        return key.split() if key else []
+
+    def _last_status_row(self, cfg: dict[str, Any]) -> dict[str, Any] | None:
+        path = str(cfg.get("status_file") or "")
+        if not path:
+            return None
+        try:
+            size = os.path.getsize(path)
+            with open(path, "rb") as handle:
+                handle.seek(max(0, size - STATUS_MAX_BYTES))
+                text = handle.read().decode("utf-8", errors="replace")
+        except OSError:
+            return None
+        rows = parse_status_rows(text)
+        if not rows:
+            return None
+        last = rows[-1]
+        job = str(_pick(last, ("job", "name", "container", "run")) or "")
+        found = status_row(rows, job) if job else None
+        return {"job": job,
+                "exit_code": found.get("exit_code") if found else None,
+                "state": found.get("state") if found else ""}
+
+    def _engine_started(self) -> float | None:
+        """When this monitor/daemon process started (meta written before the tick)."""
+        try:
+            meta = state.load_meta(self.directory) or {}
+            raw = meta.get("started_at")
+            return float(raw) if raw is not None else None
+        except (TypeError, ValueError, OSError):
+            return None
+
+    def _check_one_watcher(self, now: float, cfg: dict[str, Any],
+                           live_plans: set[str] | None = None
+                           ) -> dict[str, Any] | None:
         """``watcher_dead`` for one watcher (D-232 semantics, per watcher since v8)."""
         name = str(cfg.get("name") or "main")
         pid_file = str(cfg.get("pid_file") or "")
@@ -1169,6 +1240,7 @@ class Monitor:
             self.state.watcher_armed = True
             self.state.watcher_restarted[name] = False
             self.state.drained_by[name] = False
+            self.state.superseded[name] = False
             self.episodes.drop("watcher_dead", name)
             return None
         if marker.get("consistent"):
@@ -1201,6 +1273,18 @@ class Monitor:
             return None
         self.state.watcher_restarted[name] = False
         self.state.drained_by[name] = False
+        plan_key = self._plan_key(cfg)
+        if plan_key and plan_key in (live_plans or set()):
+            # A dead dir whose plan is exactly a live watcher's plan is a leftover
+            # of an earlier setup (runlogs_e5l vs runlogs_wa2): log, never wake.
+            self.state.watcher_armed = False
+            self.episodes.drop("watcher_dead", name)
+            if not self.state.superseded.get(name):
+                self.state.superseded[name] = True
+                print(f"monitor: watcher {name} superseded (dead; plan matches a "
+                      f"live watcher); no wake", file=sys.stderr, flush=True)
+            return None
+        self.state.superseded[name] = False
         death_key = f"{pid or 0}|{int(heartbeat_mtime) if heartbeat_mtime is not None else 0}"
         dead_episode = self.episodes.get("watcher_dead", name)
         if dead_episode and dead_episode.get("key") == death_key \
@@ -1216,6 +1300,14 @@ class Monitor:
             evidence={"watcher": name, "pid_file": pid_file, "pid": pid, "alive": False,
                       "heartbeat_age_min": (round(heartbeat_age_min, 1)
                                             if heartbeat_age_min is not None else None),
+                      "heartbeat_at": (iso_utc(heartbeat_mtime)
+                                       if heartbeat_mtime is not None else None),
+                      "dead_before_started": bool(
+                          heartbeat_mtime is not None
+                          and self._engine_started() is not None
+                          and heartbeat_mtime < self._engine_started()),
+                      "plan_jobs": self._plan_jobs(cfg),
+                      "last_job": self._last_status_row(cfg),
                       "max_age_min": cfg.get("max_age_min"),
                       "process_pattern": pattern,
                       "drained_marker": marker,
