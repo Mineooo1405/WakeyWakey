@@ -230,11 +230,14 @@ test('a success event resets the attempt counter for that job', async () => {
     await waitFor(() => agent.received.length === 1)
     appendEvent(home, monitorEvent({ type: 'finished', status: 'success', rule: '', label: '',
       seq: 70, digest: 'job m20261211-094101-af81 finished' }))
-    await waitFor(() => agent.received.length === 2)
+    // A success is held (not woken) under the default wake policy, yet it
+    // still resets the playbook attempt counter.
+    await waitFor(() => Object.keys(bridge.state.attempts).length === 0)
+    assert.equal(agent.received.length, 1)
     appendEvent(home, monitorEvent({ seq: 71 }))
-    await waitFor(() => agent.received.length === 3)
+    await waitFor(() => agent.received.length === 2)
     assert.match(textOf(agent.received[0].message), /Attempt 1\/2/)
-    assert.match(textOf(agent.received[2].message), /Attempt 1\/2/)
+    assert.match(textOf(agent.received[1].message), /Attempt 1\/2/)
   } finally {
     bridge.stop()
   }
@@ -411,5 +414,5 @@ test('the per-job cap escalates across labels, and a success resets it', async (
   } finally {
     bridge.stop()
   }
-  assert.equal(deliveries.length, 4)
+  assert.equal(deliveries.length, 3)
 })

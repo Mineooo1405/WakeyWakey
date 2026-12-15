@@ -910,3 +910,121 @@ test('a stale daemon for a workspace with no live session is held and delivered 
     bridge.stop()
   }
 })
+
+// -- wake policy: hold successes, release on drain / timeout -----------------
+
+let successCounter = 0
+function successEvent(session, job, extra = {}) {
+  successCounter += 1
+  return {
+    id: `${job}:${extra.seq ?? successCounter}`,
+    seq: extra.seq ?? successCounter,
+    ts: new Date().toISOString(),
+    job,
+    job_name: job,
+    session,
+    project: 'dense',
+    type: 'monitor',
+    rule: 'container_exited',
+    label: 'completed',
+    evidence: { exit_code: 0, status: 'exited' },
+    digest: `[wakey] container_exited ${job} exit=0 (completed)`,
+    ...extra,
+  }
+}
+
+test('six held successes release as one wake with six rows when the queue drains', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const bridge = makeBridge(home, new Map([['session-a', agent]]))
+  const held = () => (bridge.state.held && bridge.state.held.dense) || []
+  bridge.start()
+  try {
+    for (let index = 1; index <= 6; index += 1) {
+      appendEvent(home, successEvent('session-a', `job-${index}`, { seq: index }))
+    }
+    await waitFor(() => held().length === 6)
+    assert.equal(agent.received.length, 0)
+    appendEvent(home, {
+      id: 'drain:7', seq: 7, ts: new Date().toISOString(), job: 'dense', session: 'session-a',
+      project: 'dense', type: 'monitor', rule: 'queue_empty', label: 'queue_empty',
+      digest: '[wakey] queue_empty: no da_* container for 10 min (watcher drained)',
+    })
+    await waitFor(() => agent.received.length === 1)
+    const text = textOf(agent.received[0].message)
+    assert.match(text, /held successes \(6\):/)
+    for (let index = 1; index <= 6; index += 1) {
+      assert.match(text, new RegExp(`job-${index}#${index}`))
+    }
+    assert.equal(held().length, 0)
+    const journalFile = path.join(home, 'journal', 'job-1.md')
+    assert.match(fs.readFileSync(journalFile, 'utf8'), /kind=auto-digest/)
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('a failure wake carries the held successes of the same project', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const bridge = makeBridge(home, new Map([['session-a', agent]]))
+  bridge.start()
+  try {
+    appendEvent(home, successEvent('session-a', 'ok-job', { seq: 1 }))
+    appendEvent(home, {
+      id: 'fail-job:2', seq: 2, ts: new Date().toISOString(), job: 'fail-job', job_name: 'fail-job',
+      session: 'session-a', project: 'dense', type: 'monitor', rule: 'container_exited',
+      label: 'exception', evidence: { exit_code: 1, status: 'exited' },
+      digest: '[wakey] container_exited fail-job exit=1 [exception]: RuntimeError: boom',
+    })
+    await waitFor(() => agent.received.length === 1)
+    const text = textOf(agent.received[0].message)
+    assert.match(text, /held successes \(1\):/)
+    assert.match(text, /ok-job#1/)
+    assert.match(text, /fail-job/)
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('held successes release after max_hold_min without a drain', async () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'projects'), { recursive: true })
+  fs.writeFileSync(path.join(home, 'projects', 'dense.json'), JSON.stringify(
+    { wake_policy: { successes: 'hold', max_hold_min: 0.002 } }))
+  const agent = new FakeAgent()
+  const bridge = makeBridge(home, new Map([['session-a', agent]]))
+  bridge.start()
+  try {
+    appendEvent(home, successEvent('session-a', 'slow-job', { seq: 1 }))
+    await waitFor(() => agent.received.length === 1, 5000)
+    const text = textOf(agent.received[0].message)
+    assert.match(text, /held successes \(1\):/)
+    assert.match(text, /slow-job#1/)
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('wake_policy successes=wake delivers at once; a correction always wakes', async () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'projects'), { recursive: true })
+  fs.writeFileSync(path.join(home, 'projects', 'dense.json'), JSON.stringify(
+    { wake_policy: { successes: 'wake', max_hold_min: 120 } }))
+  const agent = new FakeAgent()
+  const bridge = makeBridge(home, new Map([['session-a', agent]]))
+  bridge.start()
+  try {
+    appendEvent(home, successEvent('session-a', 'now-job', { seq: 1 }))
+    await waitFor(() => agent.received.length === 1)
+    // A correction event is a wake-now event even though its label is completed.
+    appendEvent(home, successEvent('session-a', 'fix-job', {
+      seq: 2, correction: true, evidence: { exit_code: 0, correction_of: 1 },
+      digest: '[wakey] container_exited fix-job exit=0 (completed) correction: previously reported unknown',
+    }))
+    await waitFor(() => agent.received.length === 2)
+    assert.match(textOf(agent.received[1].message), /fix-job/)
+  } finally {
+    bridge.stop()
+  }
+})

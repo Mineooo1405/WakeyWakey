@@ -152,8 +152,8 @@ export function notesFor(home, job, seqs) {
 export function appendEntry({ home, job, seq, rule = '', label = '', kind = 'note', text = '',
                               now = Date.now(), session = '' }) {
   safeJob(job)
-  const entryKind = ['note', 'note-steer', 'note-copy', 'auto', 'auto-steer', 'none'].includes(kind)
-    ? kind : 'note'
+  const entryKind = ['note', 'note-steer', 'note-copy', 'auto', 'auto-steer', 'auto-digest',
+    'none'].includes(kind) ? kind : 'note'
   const body = clean(text, entryKind)
   const file = jobPath(home, job)
   const iso = isoAt(now)

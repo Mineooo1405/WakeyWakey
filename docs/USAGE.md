@@ -381,6 +381,8 @@ wakey playbook dry-run <file> [--event JSON|FILE] [--sample RULE] [--attempt N]
                              [--total-attempts N] [--project P]
 wakey mcp [--remote HOST] [--consumer C]
 wakey hook stop [--wait S] --remote HOST --consumer C [--format {copilot,exit2}]
+wakey held [PROJECT]                                  list held successes
+wakey policy PROJECT [--successes {hold,wake}] [--max-hold-min N]  per-project wake policy
 wakey install [--profile DIR] [--dry-run] [--remote HOST] [--upload-only]
 wakey uninstall [--profile DIR] [--dry-run] [--remote HOST]
 wakey doctor [--profile DIR]
@@ -396,6 +398,21 @@ wakey docker rm --name NAME
 There is no `docker status`, `docker logs` or `docker stop`. `docker run` is the guarded test path:
 `--pull=never`, `--cpus 1 --memory 512m`, name prefix `<prefix><job>`, the `wakey.owner` label.
 `docker rm` refuses a container whose labels are not ours.
+
+### Wake policy (plugin side, laptop only)
+
+Failures wake immediately (any failure label, oom, nan, stall, lost, unknown, watcher_dead,
+pace warning, correction events, daemon_dead). A clean success (`completed`, exit 0, no
+warning) does not wake: it is recorded in the journal as `kind=auto-digest` with its digest
+line and held. Held successes are released as one wake containing a table of all of them
+when the project's queue drains (`queue_empty` / watcher drained), when a failure wake for
+the same project goes out (that wake carries the held ones too), or after `max_hold_min`
+since the first held one, whichever comes first.
+
+Per-project config: `<WAKEY_HOME>/projects/<project>.json`
+`{"wake_policy": {"successes": "hold"|"wake", "max_hold_min": 120}}` (default `hold`, 120).
+`wakey policy PROJECT --successes hold --max-hold-min 120` writes it; `wakey held PROJECT`
+lists what is currently held.
 
 ---
 

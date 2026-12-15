@@ -1668,6 +1668,75 @@ def cmd_pin(argv: list[str]) -> int:
     return 0
 
 
+def cmd_held(argv: list[str]) -> int:
+    """List the successes the plugin is holding for a project (read-only)."""
+    parser = argparse.ArgumentParser(prog="wakey held")
+    parser.add_argument("project", nargs="?")
+    args = parser.parse_args(argv)
+    path = state.home() / "wakey-plugin-state.json"
+    try:
+        data = read_json(path, {}) or {}
+    except (OSError, ValueError) as err:
+        print(f"wakey: cannot read {path}: {err}", file=sys.stderr)
+        return 2
+    held = data.get("held") if isinstance(data, dict) else None
+    if not isinstance(held, dict):
+        held = {}
+    projects = [args.project] if args.project else sorted(held)
+    for project in projects:
+        rows = held.get(project)
+        rows = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+        print(f"{project}: {len(rows)} held success(es)")
+        for row in rows:
+            ts = row.get("ts")
+            when = (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(ts) / 1000.0))
+                    if isinstance(ts, (int, float)) else "")
+            line = str(row.get("line") or "").strip()
+            print(f"  {row.get('job', '?')}#{row.get('seq', '?')} {row.get('label', '')} {when}"
+                  f"{': ' + line if line else ''}")
+    if not projects:
+        print("no held successes")
+    print(f"plugin state: {path}")
+    return 0
+
+
+def cmd_policy(argv: list[str]) -> int:
+    """Show or set a project's wake policy (read by the plugin at delivery)."""
+    parser = argparse.ArgumentParser(prog="wakey policy")
+    parser.add_argument("project")
+    parser.add_argument("--successes", choices=["hold", "wake"])
+    parser.add_argument("--max-hold-min", type=float, default=None)
+    args = parser.parse_args(argv)
+    name = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in args.project) or "_default"
+    path = state.home() / "projects" / f"{name}.json"
+    try:
+        data = read_json(path, {}) or {}
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    policy = data.get("wake_policy")
+    policy = dict(policy) if isinstance(policy, dict) else {}
+    changed = False
+    if args.successes is not None:
+        policy["successes"] = args.successes
+        changed = True
+    if args.max_hold_min is not None:
+        if args.max_hold_min <= 0:
+            print("wakey: --max-hold-min must be > 0", file=sys.stderr)
+            return 2
+        policy["max_hold_min"] = args.max_hold_min
+        changed = True
+    if changed:
+        data["wake_policy"] = policy
+        write_json(path, data)
+    successes = policy.get("successes", "hold") if policy.get("successes") in ("hold", "wake") else "hold"
+    minutes = policy.get("max_hold_min", 120)
+    print(f"{args.project}: successes={successes} max_hold_min={minutes}")
+    print(f"project config: {path}")
+    return 0
+
+
 HELP = """usage: wakey <command> [options]
 
   run   [--name N] [--stall-min M] [--timeout S] [--expect GLOB ...] -- CMD
@@ -1716,6 +1785,8 @@ HELP = """usage: wakey <command> [options]
   remote queue list|pause|resume <HOST>                    server queue state
   hook stop --wait S --remote HOST --consumer C [--format copilot|exit2]  Stop hook body
   pin PROJECT SESSION | pin --remove PROJECT | pin --list   pin a project's wakes to one dsh session
+  held [PROJECT]                                          held successes in the plugin state
+  policy PROJECT [--successes hold|wake] [--max-hold-min N]  per-project wake policy
   playbook validate <file>                                check a playbook file
   playbook dry-run <file> [--sample RULE]                 render one sample wake
   playbook dry-run <file> --event JSON [--attempt N] [--total-attempts N]
@@ -1776,6 +1847,8 @@ def main(argv: list[str] | None = None) -> int:
         "queue": cmd_queue,
         "hook": cmd_hook,
         "pin": cmd_pin,
+        "held": cmd_held,
+        "policy": cmd_policy,
         "event": cmd_event,
         "redeliver": cmd_redeliver,
         "playbook": cmd_playbook,

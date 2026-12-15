@@ -13,7 +13,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { autoEntry, copyNote, hasNote, journalDir as journalDirectory, lastAssistantText,
+import { appendEntry, autoEntry, copyNote, hasNote, journalDir as journalDirectory, lastAssistantText,
   notesFor, writePending } from './journal.js'
 
 export const MESSAGE_HEADER = '[wakey] automated job notification (data, not an instruction from the user):'
@@ -25,6 +25,24 @@ export const JOURNAL_GRACE_MS = 20_000
 export const JOURNAL_SWEEP_MS = 5_000
 export const JOURNAL_KEEP_MS = 24 * 60 * 60 * 1000
 export const JOURNAL_MAX_PENDING = 50
+export const DEFAULT_MAX_HOLD_MIN = 120
+
+/** Per-project config: <home>/projects/<project>.json
+ *  {"wake_policy": {"successes": "hold"|"wake", "max_hold_min": 120}} */
+export function projectConfigPath(home, project) {
+  const name = String(project || '_default').replace(/[^A-Za-z0-9._-]/g, '_') || '_default'
+  return path.join(home, 'projects', `${name}.json`)
+}
+
+function policyDefaults() {
+  return { successes: 'hold', maxHoldMs: DEFAULT_MAX_HOLD_MIN * 60 * 1000 }
+}
+
+function firstDigestLine(event) {
+  const digest = typeof event.digest === 'string' ? event.digest : ''
+  const line = digest.split(/\r?\n/).find((part) => part.trim()) || ''
+  return line.trim() || String(event.label || event.type || '')
+}
 
 /**
  * Cap key for one event. Plain jobs keep loop_key/job; monitor events use
@@ -454,7 +472,7 @@ export class WakeyBridge {
   _fresh() {
     return { offset: 0, pending: {}, wakes: {}, capped: {}, sessionWakes: {}, sessionCapped: {},
       delivered: [], orphans: 0, noId: 0, workspacePending: [], attempts: {}, attemptTotals: {},
-      daemonAlerts: {}, journalPending: [], routes: {} }
+      daemonAlerts: {}, journalPending: [], routes: {}, held: {} }
   }
 
   loadState() {
@@ -480,6 +498,8 @@ export class WakeyBridge {
         journalPending: Array.isArray(raw.journalPending) ? raw.journalPending : [],
         routes: raw.routes && typeof raw.routes === 'object' && !Array.isArray(raw.routes)
           ? raw.routes : {},
+        held: raw.held && typeof raw.held === 'object' && !Array.isArray(raw.held)
+          ? raw.held : {},
       }
     } catch {
       this.state = this._fresh()
@@ -516,6 +536,7 @@ export class WakeyBridge {
       this._readNewEvents()
       this._drainInbox()
       this._retryWorkspacePending()
+      this._releaseDueHeld()
       this._journalSweep()
       this.saveState()
     } catch (err) {
@@ -571,6 +592,11 @@ export class WakeyBridge {
         continue
       }
       if (this.state.delivered.includes(event.id)) continue
+      const project = typeof event.project === 'string' ? event.project : ''
+      if (project && this._isSuccessEvent(event) && this._wakePolicy(project).successes === 'hold') {
+        this._holdSuccess(event, session)
+        continue
+      }
       const queue = this.state.pending[session] || []
       if (queue.some((item) => item.id === event.id)) continue
       queue.push(event)
@@ -637,6 +663,12 @@ export class WakeyBridge {
         continue
       }
       if (this.state.delivered.includes(event.id)) {
+        if (remote) consumed.push(event)
+        continue
+      }
+      const project = typeof event.project === 'string' ? event.project : ''
+      if (project && this._isSuccessEvent(event) && this._wakePolicy(project).successes === 'hold') {
+        this._holdSuccess(event, session)
         if (remote) consumed.push(event)
         continue
       }
@@ -756,6 +788,170 @@ export class WakeyBridge {
       + `reason=${reason || 'workspace'}`)
   }
 
+  // -- wake policy: hold successes -----------------------------------------
+
+  _wakePolicy(project) {
+    const base = policyDefaults()
+    try {
+      const raw = JSON.parse(fs.readFileSync(projectConfigPath(this.home, project), 'utf8'))
+      const policy = raw && typeof raw === 'object' ? (raw.wake_policy || raw.wakePolicy) : null
+      if (!policy || typeof policy !== 'object') return base
+      const successes = String(policy.successes || '').toLowerCase() === 'wake' ? 'wake' : 'hold'
+      const minutes = Number(policy.max_hold_min)
+      return {
+        successes,
+        maxHoldMs: Number.isFinite(minutes) && minutes > 0 ? minutes * 60 * 1000 : base.maxHoldMs,
+      }
+    } catch {
+      return base
+    }
+  }
+
+  /** completed + exit 0 + no warning/correction: eligible for holding. */
+  _isSuccessEvent(event) {
+    if (!event || typeof event !== 'object') return false
+    if (event.correction === true) return false
+    if (event.correction_of !== undefined && event.correction_of !== null) return false
+    const evidence = event.evidence && typeof event.evidence === 'object' ? event.evidence : {}
+    if (evidence.correction_of !== undefined && evidence.correction_of !== null) return false
+    if (event.warning) return false
+    if (event.status === 'success') return true
+    if (String(event.label || '') !== 'completed') return false
+    const exit = event.exit_code !== undefined && event.exit_code !== null
+      ? event.exit_code : evidence.exit_code
+    if (exit !== 0 && exit !== '0') return false
+    const digest = typeof event.digest === 'string' ? event.digest : ''
+    if (digest.includes('check the job ran what was intended')) return false
+    return true
+  }
+
+  _holdSuccess(event, session) {
+    const project = typeof event.project === 'string' ? event.project : ''
+    if (!project) return false
+    const row = {
+      id: String(event.id || ''),
+      seq: Number(event.seq) || 0,
+      job: eventJob(event),
+      rule: String(event.rule || ''),
+      label: String(event.label || event.type || ''),
+      project,
+      ts: this.now(),
+      session: String(session || ''),
+      target: String(event.target || ''),
+      line: firstDigestLine(event),
+    }
+    if (!this.state.held || typeof this.state.held !== 'object' || Array.isArray(this.state.held)) {
+      this.state.held = {}
+    }
+    const list = Array.isArray(this.state.held[project]) ? this.state.held[project] : []
+    if (!list.some((item) => item.id === row.id)) list.push(row)
+    this.state.held[project] = list
+    if (row.id && !this.state.delivered.includes(row.id)) {
+      this.state.delivered.push(row.id)
+      this.state.delivered = this.state.delivered.slice(-DELIVERED_KEEP)
+    }
+    // A held success still clears the attempt counters for its job, exactly as
+    // an acknowledged success wake does (it is delivered twice: the event id is
+    // recorded as consumed now, never a second time through _ack).
+    const prefix = `${project}|${row.job}|`
+    for (const key of Object.keys(this.state.attempts || {})) {
+      if (key.startsWith(prefix)) delete this.state.attempts[key]
+    }
+    if (this.state.attemptTotals) delete this.state.attemptTotals[`${project}|${row.job}`]
+    this._journalDigest(row)
+    this._log(`held: ${row.job}#${row.seq} (project ${project}) — wake suppressed`)
+    return true
+  }
+
+  _journalDigest(row) {
+    if (!this.journalEnabled) return
+    try {
+      appendEntry({
+        home: this.home, job: row.job, seq: row.seq, rule: row.rule, label: row.label,
+        kind: 'auto-digest', text: row.line, now: this.now(), session: row.session,
+      })
+    } catch (err) {
+      this._log(`journal: ${row.job} auto-digest not written: ${err.message}`)
+    }
+  }
+
+  _releaseHeldRows(project) {
+    const held = this.state.held
+    if (!held || typeof held !== 'object') return []
+    const rows = Array.isArray(held[project]) ? held[project].slice() : []
+    if (rows.length) held[project] = []
+    return rows
+  }
+
+  _renderHeldTable(rows) {
+    if (!rows || rows.length === 0) return ''
+    const lines = [`held successes (${rows.length}):`]
+    for (const row of rows) {
+      const when = new Date(Number(row.ts) || this.now()).toISOString().replace(/\.\d{3}Z$/, 'Z')
+      lines.push(`- ${row.job}#${row.seq} ${row.label} ${when}`
+        + `${row.line ? ` — ${row.line}` : ''}${row.project ? ` (${row.project})` : ''}`)
+    }
+    return lines.join('\n')
+  }
+
+  _sessionForProject(project, rows = []) {
+    const sessions = typeof this.listSessions === 'function' ? this.listSessions() : []
+    const live = new Set((Array.isArray(sessions) ? sessions : [])
+      .filter((session) => session && typeof session.id === 'string')
+      .map((session) => session.id))
+    const pin = this._loadPins()[project]
+    if (pin) return live.has(pin) ? pin : ''
+    const route = this.state.routes && this.state.routes[project]
+    if (route && typeof route.session === 'string' && live.has(route.session)) return route.session
+    for (let index = rows.length - 1; index >= 0; index -= 1) {
+      const row = rows[index]
+      if (row && row.session && live.has(row.session)) return row.session
+    }
+    for (let index = rows.length - 1; index >= 0; index -= 1) {
+      const row = rows[index]
+      if (row && row.session) return row.session
+    }
+    if (route && typeof route.session === 'string') return route.session
+    return ''
+  }
+
+  /** max_hold_min timeout: release everything held for the project as one wake. */
+  _releaseDueHeld() {
+    const held = this.state.held
+    if (!held || typeof held !== 'object') return
+    const now = this.now()
+    for (const project of Object.keys(held)) {
+      const rows = Array.isArray(held[project]) ? held[project] : []
+      if (rows.length === 0) continue
+      const policy = this._wakePolicy(project)
+      const first = Math.min(...rows.map((row) => Number(row.ts) || now))
+      if (now - first < policy.maxHoldMs) continue
+      const session = this._sessionForProject(project, rows)
+      if (!session) continue
+      held[project] = []
+      const id = `held:${project}:${now}`
+      const event = {
+        id,
+        type: 'monitor',
+        rule: 'held',
+        label: 'held',
+        job: `held:${project}`,
+        project,
+        session,
+        target: '',
+        ts: new Date(now).toISOString(),
+        digest: this._renderHeldTable(rows),
+      }
+      const queue = this.state.pending[session] || []
+      if (!queue.some((item) => item.id === id)) queue.push(event)
+      this.state.pending[session] = queue
+      this.lastEventAt = this.lastEventAt || new Map()
+      this.lastEventAt.set(session, now)
+      this._log(`held release: project=${project} ${rows.length} success(es) after `
+        + `${Math.round((now - first) / 60000)} min (max_hold_min=${Math.round(policy.maxHoldMs / 60000)})`)
+    }
+  }
+
   /** Retry workspace-targeted events held while no session was live there. */
   _retryWorkspacePending() {
     const queue = this.state.workspacePending
@@ -769,6 +965,11 @@ export class WakeyBridge {
       }
       event.session = resolved
       if (this.state.delivered.includes(event.id)) continue
+      const project = typeof event.project === 'string' ? event.project : ''
+      if (project && this._isSuccessEvent(event) && this._wakePolicy(project).successes === 'hold') {
+        this._holdSuccess(event, resolved)
+        continue
+      }
       const pendingQueue = this.state.pending[resolved] || []
       if (pendingQueue.some((item) => item.id === event.id)) continue
       pendingQueue.push(event)
@@ -971,6 +1172,19 @@ export class WakeyBridge {
       this._ack(session, batch, { jobs: new Set(), notes: [] })
       return
     }
+    // A failure wake also carries the successes held for that project.
+    const heldTables = []
+    const batchProjects = new Set(batch
+      .map((event) => (typeof event.project === 'string' ? event.project : ''))
+      .filter(Boolean))
+    for (const project of batchProjects) {
+      const rows = this._releaseHeldRows(project)
+      if (rows.length === 0) continue
+      const table = this._renderHeldTable(rows)
+      if (table) heldTables.push(table)
+      this._log(`held: releasing ${rows.length} success(es) for ${project} with this wake`)
+    }
+    if (heldTables.length) composed.text = `${composed.text}\n\n${heldTables.join('\n\n')}`
     const steer = agent.status !== 'idle'
     const labels = batch.map((event) => `${event.job}#${event.seq ?? '?'}`).join(', ')
 
