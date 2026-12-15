@@ -97,3 +97,13 @@ small and independent:
 9. `wakey project set` accepts only `container.prefix`; any other key is refused.
 10. `wakey submit --gpus` help says "all, none, or e.g. 2,3" while `none` duplicates
     `--cpu-only`.
+
+## Cleanup tickets from the 2026-12-15 freeze (no fix now)
+
+1. `tests/test_pyz.py` rebuilds `dist/wakey.pyz` in place, so every `pytest` run changes the
+   file and the next `wakey doctor` reports `remote lab: WARN server pyz differs from
+   D:\WakeyWakey\dist\wakey.pyz`. Build the test archive into a temp dir instead and compare
+   that, leaving `dist/wakey.pyz` untouched.
+2. `wakey doctor` prints `remote lab: WARN server pyz differs …` but the summary line
+   (`doctor: N failure(s), M warning(s)`) does not count it. Count remote pyz warnings (and
+   other remote failures) in the summary, or label them as informational there.
