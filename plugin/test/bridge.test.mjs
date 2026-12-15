@@ -541,6 +541,157 @@ test('session: target delivers to that session (unknown id stays pending)', asyn
   }
 })
 
+test('sticky: a project wake keeps the session that took the last wake', async () => {
+  const home = tmpHome()
+  const a = new FakeAgent()
+  const b = new FakeAgent()
+  const agents = new Map([['session-a', a], ['session-b', b]])
+  const sessions = [{ id: 'session-a', cwd: 'D:\\workspace\\CD-QueryPredict' }]
+  const bridge = makeBridge(home, agents, { listSessions: () => sessions })
+  bridge.start()
+  try {
+    bridge.ingest({ id: 'r:lab:20', remote: 'lab', seq: 20, type: 'monitor', project: 'dense',
+      target: 'workspace:D:\\workspace\\CD-QueryPredict', label: 'stall', job: 'm20' })
+    bridge.pump()
+    await waitFor(() => a.received.length === 1)
+    assert.equal(bridge.state.routes.dense.session, 'session-a')
+    sessions.push({ id: 'session-b', cwd: 'D:\\workspace\\CD-QueryPredict' })
+    bridge.ingest({ id: 'r:lab:21', remote: 'lab', seq: 21, type: 'monitor', project: 'dense',
+      target: 'workspace:D:\\workspace\\CD-QueryPredict', label: 'stall', job: 'm21' })
+    bridge.pump()
+    await waitFor(() => a.received.length === 2)
+    assert.equal(b.received.length, 0, 'the newer live session does not steal a sticky route')
+    assert.match(textOf(a.received[1].message), /m21/)
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('sticky: the route moves to the newest live session when the sticky one is dead', async () => {
+  const home = tmpHome()
+  const a = new FakeAgent()
+  const b = new FakeAgent()
+  const agents = new Map([['session-a', a], ['session-b', b]])
+  const sessions = [{ id: 'session-a', cwd: 'D:\\workspace\\CD-QueryPredict' }]
+  const logs = []
+  const bridge = makeBridge(home, agents, {
+    listSessions: () => sessions, log: (message) => logs.push(message),
+  })
+  bridge.start()
+  try {
+    bridge.ingest({ id: 'r:lab:22', remote: 'lab', seq: 22, type: 'monitor', project: 'dense',
+      target: 'workspace:D:\\workspace\\CD-QueryPredict', label: 'stall', job: 'm22' })
+    bridge.pump()
+    await waitFor(() => a.received.length === 1)
+    sessions.splice(0, 1)
+    agents.delete('session-a')
+    sessions.push({ id: 'session-b', cwd: 'D:\\workspace\\CD-QueryPredict' })
+    bridge.ingest({ id: 'r:lab:23', remote: 'lab', seq: 23, type: 'monitor', project: 'dense',
+      target: 'workspace:D:\\workspace\\CD-QueryPredict', label: 'stall', job: 'm23' })
+    bridge.pump()
+    await waitFor(() => b.received.length === 1)
+    assert.match(textOf(b.received[0].message), /m23/)
+    assert.ok(logs.some((line) => line.includes('route: project=dense session-a -> session-b')
+      && line.includes('reason=sticky-dead')), `switch logged: ${logs.join(' | ')}`)
+    assert.equal(bridge.state.routes.dense.session, 'session-b')
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('pin: session-pins.json overrides sticky and newest-live routing', async () => {
+  const home = tmpHome()
+  const a = new FakeAgent()
+  const pinned = new FakeAgent()
+  const agents = new Map([['session-a', a], ['session-pinned', pinned]])
+  const sessions = [
+    { id: 'session-a', cwd: 'D:\\workspace\\CD-QueryPredict' },
+    { id: 'session-pinned', cwd: 'D:\\workspace\\CD-QueryPredict' },
+  ]
+  fs.writeFileSync(path.join(home, 'session-pins.json'),
+    JSON.stringify({ dense: 'session-pinned' }))
+  const logs = []
+  const bridge = makeBridge(home, agents, {
+    listSessions: () => sessions, log: (message) => logs.push(message),
+  })
+  bridge.start()
+  try {
+    bridge.ingest({ id: 'r:lab:24', remote: 'lab', seq: 24, type: 'monitor', project: 'dense',
+      target: 'workspace:D:\\workspace\\CD-QueryPredict', label: 'stall', job: 'm24' })
+    bridge.pump()
+    await waitFor(() => pinned.received.length === 1)
+    assert.equal(a.received.length, 0)
+    assert.ok(logs.some((line) => line.includes('reason=pin')))
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('pin: a pin to a session that is not live holds the event, then delivers to the pin', async () => {
+  const home = tmpHome()
+  const a = new FakeAgent()
+  const pinned = new FakeAgent()
+  const agents = new Map([['session-a', a], ['session-pinned', pinned]])
+  const sessions = [{ id: 'session-a', cwd: 'D:\\workspace\\CD-QueryPredict' }]
+  fs.writeFileSync(path.join(home, 'session-pins.json'),
+    JSON.stringify({ dense: 'session-pinned' }))
+  const bridge = makeBridge(home, agents, { listSessions: () => sessions })
+  bridge.start()
+  try {
+    bridge.ingest({ id: 'r:lab:25', remote: 'lab', seq: 25, type: 'monitor', project: 'dense',
+      target: 'workspace:D:\\workspace\\CD-QueryPredict', label: 'stall', job: 'm25' })
+    bridge.pump()
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    assert.equal(a.received.length, 0, 'not delivered to another live session while pinned')
+    assert.equal(pinned.received.length, 0)
+    assert.equal(bridge.state.workspacePending.length, 1)
+    sessions.push({ id: 'session-pinned', cwd: 'D:\\workspace\\CD-QueryPredict' })
+    bridge.pump()
+    await waitFor(() => pinned.received.length === 1)
+    assert.match(textOf(pinned.received[0].message), /m25/)
+    assert.equal(bridge.state.workspacePending.length, 0)
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('pin: removing the pin lets routing fall back; session: targets ignore the pin', async () => {
+  const home = tmpHome()
+  const a = new FakeAgent()
+  const b = new FakeAgent()
+  const agents = new Map([['session-a', a], ['session-b', b]])
+  const sessions = [
+    { id: 'session-a', cwd: 'D:\\workspace\\CD-QueryPredict' },
+    { id: 'session-b', cwd: 'D:\\workspace\\CD-QueryPredict' },
+  ]
+  fs.writeFileSync(path.join(home, 'session-pins.json'), JSON.stringify({ dense: 'session-b' }))
+  const bridge = makeBridge(home, agents, { listSessions: () => sessions })
+  bridge.start()
+  try {
+    bridge.ingest({ id: 'r:lab:26', remote: 'lab', seq: 26, type: 'monitor', project: 'dense',
+      target: 'session:session-a', label: 'stall', job: 'm26' })
+    bridge.pump()
+    await waitFor(() => a.received.length === 1)
+    assert.equal(b.received.length, 0, 'explicit session target ignores a pin')
+    fs.writeFileSync(path.join(home, 'session-pins.json'), JSON.stringify({}))
+    bridge.ingest({ id: 'r:lab:27', remote: 'lab', seq: 27, type: 'monitor', project: 'dense',
+      target: 'workspace:D:\\workspace\\CD-QueryPredict', label: 'stall', job: 'm27' })
+    bridge.pump()
+    await waitFor(() => a.received.length === 2)
+    assert.equal(b.received.length, 0, 'after unpin the sticky session (the one that took the '
+      + 'explicit session wake) keeps the project route')
+    sessions.splice(0, 1)
+    agents.delete('session-a')
+    bridge.ingest({ id: 'r:lab:28', remote: 'lab', seq: 28, type: 'monitor', project: 'dense',
+      target: 'workspace:D:\\workspace\\CD-QueryPredict', label: 'stall', job: 'm28' })
+    bridge.pump()
+    await waitFor(() => b.received.length === 1)
+    assert.equal(bridge.state.routes.dense.session, 'session-b')
+  } finally {
+    bridge.stop()
+  }
+})
+
 test('session backstop caps wakes even when every job is new', async () => {
   const home = tmpHome()
   const agent = new FakeAgent()

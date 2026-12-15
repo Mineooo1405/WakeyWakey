@@ -12,7 +12,7 @@ from typing import Any
 
 from wakey import (__version__, digest as digest_mod, guard, installer, mcp_server, reap,
                    state, stream as stream_mod, supervisor)
-from wakey.util import pid_state
+from wakey.util import pid_state, read_json, write_json
 
 
 def _one_line(text: str, limit: int = 400) -> str:
@@ -1530,6 +1530,48 @@ def cmd_remote(argv: list[str]) -> int:
     return 2
 
 
+def cmd_pin(argv: list[str]) -> int:
+    """Pin a project's wakes to one dsh session (read by the plugin at delivery)."""
+    parser = argparse.ArgumentParser(prog="wakey pin")
+    parser.add_argument("project", nargs="?")
+    parser.add_argument("session", nargs="?")
+    parser.add_argument("--list", action="store_true")
+    parser.add_argument("--remove", action="store_true")
+    args = parser.parse_args(argv)
+    path = state.home() / "session-pins.json"
+    try:
+        pins = read_json(path, {}) or {}
+    except (OSError, ValueError) as err:
+        print(f"wakey: cannot read {path}: {err}", file=sys.stderr)
+        return 2
+    if not isinstance(pins, dict):
+        pins = {}
+    if args.list or (not args.project and not args.remove):
+        for project, session_id in sorted(pins.items()):
+            print(f"{project}: {session_id}")
+        print(f"pins file: {path}")
+        return 0
+    if args.remove:
+        if not args.project:
+            print("wakey: pin --remove needs PROJECT", file=sys.stderr)
+            return 2
+        removed = pins.pop(args.project, None)
+        write_json(path, pins)
+        print(f"unpinned {args.project}" if removed is not None
+              else f"not pinned: {args.project}")
+        print(f"pins file: {path}")
+        return 0
+    if not args.session:
+        print("wakey: pin needs PROJECT SESSION (or --remove PROJECT / --list)",
+              file=sys.stderr)
+        return 2
+    pins[args.project] = args.session
+    write_json(path, pins)
+    print(f"pinned {args.project} -> {args.session}")
+    print(f"pins file: {path}")
+    return 0
+
+
 HELP = """usage: wakey <command> [options]
 
   run   [--name N] [--stall-min M] [--timeout S] [--expect GLOB ...] -- CMD
@@ -1576,6 +1618,7 @@ HELP = """usage: wakey <command> [options]
   remote cancel <HOST> JOB_ID [--reason TEXT]              cancel a server job
   remote queue list|pause|resume <HOST>                    server queue state
   hook stop --wait S --remote HOST --consumer C [--format copilot|exit2]  Stop hook body
+  pin PROJECT SESSION | pin --remove PROJECT | pin --list   pin a project's wakes to one dsh session
   playbook validate <file>                                check a playbook file
   playbook dry-run <file> [--sample RULE]                 render one sample wake
   playbook dry-run <file> --event JSON [--attempt N] [--total-attempts N]
@@ -1635,6 +1678,7 @@ def main(argv: list[str] | None = None) -> int:
         "cancel": cmd_cancel,
         "queue": cmd_queue,
         "hook": cmd_hook,
+        "pin": cmd_pin,
         "event": cmd_event,
         "playbook": cmd_playbook,
         "_supervise": cmd_supervise,

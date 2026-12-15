@@ -285,6 +285,7 @@ export function renderMessage(blocks) {
 
 const STATE_NAME = 'wakey-plugin-state.json'
 const LOCK_NAME = 'wakey-plugin.lock'
+const SESSION_PINS_FILE = 'session-pins.json'
 const DELIVERED_KEEP = 200
 const CAP_WINDOW_MS = 60 * 60 * 1000
 const MAX_BACKOFF_MS = 30 * 1000
@@ -453,7 +454,7 @@ export class WakeyBridge {
   _fresh() {
     return { offset: 0, pending: {}, wakes: {}, capped: {}, sessionWakes: {}, sessionCapped: {},
       delivered: [], orphans: 0, noId: 0, workspacePending: [], attempts: {}, attemptTotals: {},
-      daemonAlerts: {}, journalPending: [] }
+      daemonAlerts: {}, journalPending: [], routes: {} }
   }
 
   loadState() {
@@ -477,6 +478,8 @@ export class WakeyBridge {
         daemonAlerts: raw.daemonAlerts && typeof raw.daemonAlerts === 'object'
           && !Array.isArray(raw.daemonAlerts) ? raw.daemonAlerts : {},
         journalPending: Array.isArray(raw.journalPending) ? raw.journalPending : [],
+        routes: raw.routes && typeof raw.routes === 'object' && !Array.isArray(raw.routes)
+          ? raw.routes : {},
       }
     } catch {
       this.state = this._fresh()
@@ -609,7 +612,7 @@ export class WakeyBridge {
         continue
       }
       if (!session && target) {
-        const resolved = this._resolveTarget(target)
+        const resolved = this._resolveTarget(target, event)
         if (resolved) {
           session = resolved
           event.session = resolved
@@ -656,8 +659,13 @@ export class WakeyBridge {
    * session whose cwd is that path (case/slash-insensitive on Windows). A
    * workspace with no live session resolves to null so the caller can keep the
    * event pending; bare targets are MCP consumers and never resolve here.
+   *
+   * For a project event the route is sticky: a pin in `<home>/session-pins.json`
+   * wins; otherwise the session that took this project's last wake keeps it as
+   * long as it is live at that workspace. Only then does the newest live
+   * session win. Every switch is logged (`route: project=… old -> new …`).
    */
-  _resolveTarget(target) {
+  _resolveTarget(target, event = {}) {
     if (typeof target !== 'string') return null
     const value = target.trim()
     if (value.startsWith(SESSION_TARGET_PREFIX)) {
@@ -668,13 +676,84 @@ export class WakeyBridge {
     const wanted = normalizeWorkspacePath(value.slice(WORKSPACE_TARGET_PREFIX.length))
     if (!wanted) return null
     const sessions = typeof this.listSessions === 'function' ? this.listSessions() : []
-    // creation order: the newest live session at that cwd comes last
-    for (let index = sessions.length - 1; index >= 0; index -= 1) {
-      const session = sessions[index]
-      if (!session || typeof session.cwd !== 'string') continue
-      if (normalizeWorkspacePath(session.cwd) === wanted) return session.id
+    const live = Array.isArray(sessions)
+      ? sessions.filter((session) => session && typeof session.id === 'string') : []
+    const liveIds = new Set(live.map((session) => session.id))
+    const project = typeof event.project === 'string' ? event.project : ''
+    const previous = project && this.state.routes
+      && this.state.routes[project] && typeof this.state.routes[project].session === 'string'
+      ? this.state.routes[project].session : ''
+    if (project) {
+      const pin = this._loadPins()[project]
+      if (pin) {
+        if (!liveIds.has(pin)) {
+          this._logPinHeld(project, pin)
+          return null // hold until the pinned session is live
+        }
+        this._rememberRoute(project, pin, 'pin')
+        return pin
+      }
+      if (previous && liveIds.has(previous)) {
+        const entry = live.find((session) => session.id === previous)
+        if (entry && typeof entry.cwd === 'string'
+          && normalizeWorkspacePath(entry.cwd) === wanted) {
+          return previous // sticky: the session that took the last wake keeps it
+        }
+      }
     }
-    return null
+    // creation order: the newest live session at that cwd comes last
+    let resolved = null
+    for (let index = live.length - 1; index >= 0; index -= 1) {
+      const session = live[index]
+      if (!session || typeof session.cwd !== 'string') continue
+      if (normalizeWorkspacePath(session.cwd) === wanted) {
+        resolved = session.id
+        break
+      }
+    }
+    if (!resolved) return null
+    if (project) {
+      const why = previous ? (liveIds.has(previous) ? 'sticky-other-workspace' : 'sticky-dead')
+        : 'workspace'
+      this._rememberRoute(project, resolved, why)
+    }
+    return resolved
+  }
+
+  /** Pins are read from disk on every routing decision (set with `wakey pin`). */
+  _loadPins() {
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(this.home, SESSION_PINS_FILE), 'utf8'))
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+      const pins = {}
+      for (const [project, value] of Object.entries(raw)) {
+        if (typeof project === 'string' && typeof value === 'string' && value.trim()) {
+          pins[project] = value.trim()
+        }
+      }
+      return pins
+    } catch {
+      return {}
+    }
+  }
+
+  _logPinHeld(project, pin) {
+    this.heldPinLog = this.heldPinLog || new Map()
+    const key = `${project}|${pin}`
+    const now = this.now()
+    if (now - (this.heldPinLog.get(key) ?? -Infinity) < 60_000) return
+    this.heldPinLog.set(key, now)
+    this._log(`route: project=${project} pinned to ${pin} (not live); event held`)
+  }
+
+  _rememberRoute(project, session, reason = '') {
+    if (!project || !session) return
+    if (!this.state.routes || typeof this.state.routes !== 'object') this.state.routes = {}
+    const previous = this.state.routes[project] && this.state.routes[project].session
+    if (previous === session) return
+    this.state.routes[project] = { session, at: this.now(), reason }
+    this._log(`route: project=${project} ${previous || '(none)'} -> ${session} `
+      + `reason=${reason || 'workspace'}`)
   }
 
   /** Retry workspace-targeted events held while no session was live there. */
@@ -683,7 +762,7 @@ export class WakeyBridge {
     if (!Array.isArray(queue) || queue.length === 0) return
     const rest = []
     for (const event of queue) {
-      const resolved = this._resolveTarget(event.target || '')
+      const resolved = this._resolveTarget(event.target || '', event)
       if (!resolved) {
         rest.push(event)
         continue
@@ -771,7 +850,7 @@ export class WakeyBridge {
       const sessions = new Set()
       for (const item of asleep) {
         const target = String(item.target || '')
-        const resolved = target ? this._resolveTarget(target) : null
+        const resolved = target ? this._resolveTarget(target, item) : null
         if (!resolved) {
           if (target.startsWith(WORKSPACE_TARGET_PREFIX)
             && !this.state.workspacePending.some((pending) => pending.id === item.id)) {
@@ -1045,6 +1124,10 @@ export class WakeyBridge {
       .filter((event) => !ids.has(event.id))
     this.state.delivered.push(...ids)
     this.state.delivered = this.state.delivered.slice(-DELIVERED_KEEP)
+    for (const event of batch) {
+      const project = typeof event.project === 'string' ? event.project : ''
+      if (project) this._rememberRoute(project, session, 'delivered')
+    }
     const now = this.now()
     for (const key of composed.attempts || []) {
       const count = (this.state.attempts[key] || {}).count || 0

@@ -21,6 +21,10 @@ laptop                                    lab (optional, over ssh)
 - **Wakes.** The dsh plugin turns an event into one message in the session that launched the job
   (`agent-followup` when idle, `agent-steer` when busy), coalesces events within 5 s, caps 3 wakes
   per hour per (rule, container) and 20 per session.
+- **Routing.** A `workspace:` target keeps delivering to the live session that took the project's
+  last wake (sticky); it moves only when that session is gone or pinned otherwise. A pin is
+  `wakey pin <project> <session>` (file `.wakey/session-pins.json`, read at each delivery);
+  `wakey pin --remove <project>` clears it; every switch is logged as `route: …` in the plugin log.
 - **Journal.** Every wake is recorded (`journal/<job>.md` + `INDEX.md`); the agent replaces the
   automatic entry with `wakey_note`.
 
