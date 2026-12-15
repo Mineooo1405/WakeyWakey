@@ -252,6 +252,17 @@ def test_container_exited_headline_carries_the_classifier_label() -> None:
     assert "job: grid_1e4_005" in render_monitor_event(event)
 
 
+def test_failure_label_without_an_exit_code_is_unknown_not_a_failure() -> None:
+    """es750c_s0/s2 (2026-12-14): nothing said these failed, so say unknown."""
+    from wakey import digest as digest_mod
+
+    assert digest_mod.failure_label(None, []) == "unknown"
+    assert digest_mod.failure_label(None, ["step 999 done, exiting"]) == "unknown"
+    assert digest_mod.failure_label(None, ["Traceback (most recent call last):"]) == "exception"
+    assert digest_mod.failure_label(1, []) == "unknown_failure"
+    assert digest_mod.failure_label(0, ["Traceback (most recent call last):"]) == "completed"
+
+
 def test_clip_lines_keeps_the_newest_lines_within_the_byte_cap() -> None:
     lines = ["line %04d " % index + "x" * 400 for index in range(600)]
     clipped = clip_lines(lines, max_bytes=8192)

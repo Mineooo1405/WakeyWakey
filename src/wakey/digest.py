@@ -191,11 +191,18 @@ def failure_label(exit_code: Any, lines: list[Any] | None) -> str:
     job as a failure woke the user with a wrong label on 2026-12-12.
     """
     try:
-        if exit_code is not None and int(str(exit_code).strip()) == 0:
-            return "completed"
+        code = int(str(exit_code).strip()) if exit_code is not None else None
     except (TypeError, ValueError):
-        pass
-    return classify_failure(lines)
+        code = None
+    if code == 0:
+        return "completed"
+    label = classify_failure(lines)
+    if code is None and label == "unknown_failure":
+        # No exit code and no failure pattern: the outcome is unknown, not a
+        # failure.  ``unknown_failure`` would tell the agent (and playbooks) a
+        # job failed when nothing recorded that it did (es750c_s0/s2, 2026-12-14).
+        return "unknown"
+    return label
 
 
 _PATTERN_PREFIX_RE = re.compile(r"^\^(?:\(\?:)?([A-Za-z0-9_.-]+)")
@@ -350,7 +357,7 @@ def _monitor_headline(event: dict[str, Any]) -> str:
     if rule == "container_exited":
         label = str(event.get("label") or "")
         tag = f" [{label}]" if label and label != rule else ""
-        if str(evidence.get("status") or "") == "removed":
+        if str(evidence.get("status") or "") == "removed" and evidence.get("exit_code") is None:
             return f"[wakey] container_exited {container} (container removed){tag}"
         exit_code = evidence.get("exit_code")
         suffix = ""

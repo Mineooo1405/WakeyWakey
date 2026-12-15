@@ -96,7 +96,8 @@ class Clock:
 
 def make_monitor(docker: FakeDocker, clock: Clock, emitted: list, *,
                  job_id: str = "m-test-0001", exclude: list[str] | None = None,
-                 rules: dict | None = None, extra: dict | None = None) -> monitor.Monitor:
+                 rules: dict | None = None, extra: dict | None = None,
+                 die=None) -> monitor.Monitor:
     config = {"name_regex": "^da_", "exclude": exclude or ["ejpark_cl"],
               "empty_min": 10.0, "stall_min": 30.0, "poll": 60.0,
               "target": "da_orchestrator", "project": "dense"}
@@ -105,7 +106,8 @@ def make_monitor(docker: FakeDocker, clock: Clock, emitted: list, *,
     if extra:
         config.update(extra)
     return monitor.Monitor(config, job_id, runner=monitor.Runner(docker),
-                           emit=emitted.append, clock=clock.call, sleep=lambda _s: None)
+                           emit=emitted.append, clock=clock.call, sleep=lambda _s: None,
+                           die=die)
 
 
 def only(rule: str, **opts) -> dict:
@@ -569,6 +571,48 @@ def test_container_exited_reports_removed_container() -> None:
     assert evidence["status"] == "removed"
     assert "exit code unknown (container removed)" in evidence["note"]
     assert emitted[0]["log_tail"] == []
+
+
+def test_a_vanished_container_is_completed_when_docker_events_records_exit_zero() -> None:
+    """es750c_s0/s2 (2026-12-14): --rm hid the container, the die event had exit 0."""
+    docker = FakeDocker()
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(docker, clock, emitted,
+                       die=lambda name: {"exit": 0} if name == "da_run" else None)
+    docker.names = ["da_run"]
+    docker.inspect["da_run"] = inspect_line()
+    clock.now = BASE
+    mon.tick()
+    docker.names = []
+    docker.gone.add("da_run")
+    clock.now = BASE + 60.0
+    mon.tick()
+    assert len(emitted) == 1
+    event = emitted[0]
+    assert event["label"] == "completed", event["label"]
+    assert event["evidence"]["exit_code"] == 0
+    assert event["evidence"]["status"] == "exited"
+    assert event["source"].startswith("docker events die")
+    assert "exit=0 (completed)" in event["digest"]
+
+
+def test_a_vanished_container_without_any_source_is_labelled_unknown_not_failure() -> None:
+    docker = FakeDocker()
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(docker, clock, emitted)
+    docker.names = ["da_run"]
+    docker.inspect["da_run"] = inspect_line()
+    clock.now = BASE
+    mon.tick()
+    docker.names = []
+    docker.gone.add("da_run")
+    clock.now = BASE + 60.0
+    mon.tick()
+    event = emitted[0]
+    assert event["label"] == "unknown", event["label"]
+    assert "unknown_failure" not in event["digest"]
 
 
 def test_container_exited_carries_a_wide_scan_and_a_short_tail() -> None:

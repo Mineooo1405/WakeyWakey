@@ -1540,6 +1540,8 @@ def test_exit_code_comes_from_docker_events_for_a_removed_container():
     docker.names = ["da_es750c_s0"]
     docker.inspect = {"da_es750c_s0": inspect_line(running=True)}
     inst = make(es750c_config(), docker=docker)
+    sent: list[dict] = []
+    inst.monitor.emit = sent.append
     inst.tick()
     docker.names = []
     docker.inspect = {}
@@ -1549,6 +1551,31 @@ def test_exit_code_comes_from_docker_events_for_a_removed_container():
     assert row_after["status"] == "done"
     assert row_after["exit_code"] == 0
     assert "docker events" in row_after["reason"]
+    exits = [event for event in sent if event.get("rule") == "container_exited"]
+    assert exits, "the wake event must carry the exit code too"
+    assert exits[0]["label"] == "completed"
+    assert exits[0]["evidence"]["exit_code"] == 0
+    assert "unknown_failure" not in exits[0]["digest"]
+
+
+def test_a_vanished_container_with_no_source_closes_unknown_and_wakes_unknown():
+    """es750c_s0/s2 (2026-12-14): nothing recorded how it ended, so not a failure."""
+    docker = FakeDocker()
+    docker.names = ["da_es750c_s1"]
+    docker.inspect = {"da_es750c_s1": inspect_line(running=True)}
+    inst = make(es750c_config(), docker=docker)
+    sent: list[dict] = []
+    inst.monitor.emit = sent.append
+    inst.tick()
+    docker.names = []
+    docker.inspect = {}
+    inst.tick()
+    row_after = queue.all_rows("dense")[0]
+    assert row_after["status"] == "unknown"
+    exits = [event for event in sent if event.get("rule") == "container_exited"]
+    assert exits
+    assert exits[0]["label"] == "unknown"
+    assert "unknown_failure" not in exits[0]["digest"]
 
 
 def test_two_watchers_status_tables_are_merged():

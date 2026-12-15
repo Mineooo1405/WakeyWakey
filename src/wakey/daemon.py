@@ -189,7 +189,8 @@ class Daemon:
         self.rules_config = rules_cfg
         self.poll = float(rules_cfg.get("poll") or 60)
         self.monitor = monitor.Monitor(rules_cfg, self.job_id, runner=self.runner,
-                                       emit=self.emit, clock=self.clock, sleep=self.sleep)
+                                       emit=self.emit, clock=self.clock, sleep=self.sleep,
+                                       die=lambda name: self.state.die.get(name))
         self.reconciled = False
         self.since: float | None = None
         # The docker-events cursor, the last-seen containers and the exits
@@ -325,11 +326,14 @@ class Daemon:
         # 1. the rules, exactly as the monitor runs them (container_exited,
         #    queue_empty, stall, early_error, ...)
         previous = list(self.monitor.state.running)
+        # 1a. exit codes of containers that died since the last tick: a --rm
+        #     container is gone before inspect, but its die event still carries one.
+        #     Read BEFORE the rules so the container_exited event itself has the
+        #     code (es750c_s0/s2 were reported unknown_failure while the die map
+        #     and the queue row already said exit 0, 2026-12-14).
+        self._read_die_events(now)
         emitted = self.monitor.tick()
         current = list(self.monitor.state.containers)
-        # 1a. exit codes of containers that died since the last tick: a --rm
-        #     container is gone before inspect, but its die event still carries one
-        self._read_die_events(now)
         # 1b. a row we adopted must not stay active after its container is gone
         self._close_finished(now, previous, current, emitted)
         # 2. first tick only: report jobs that ended while nobody was watching
@@ -980,7 +984,8 @@ class Daemon:
             exit_code = None
         state_text = str(evidence.get("status") or "")
         if exit_code is not None:
-            return exit_code, state_text or "exited", "container_exited", None
+            source = str(evidence.get("exit_source") or "") or "container_exited"
+            return exit_code, state_text or "exited", source, None
         if state_text and state_text != "removed":
             return None, state_text, "container_exited", None
         died = self.state.die.get(name) or {}
