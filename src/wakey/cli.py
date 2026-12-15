@@ -315,6 +315,102 @@ def cmd_event(argv: list[str]) -> int:
     return 0
 
 
+def cmd_redeliver(argv: list[str]) -> int:
+    """Send chosen stream events once more to one dsh session, as one wake.
+
+    Used when a wake went to a retired session (2026-12-15). The originals stay
+    in the stream; one new event carries their digests, marked as redelivered,
+    and a record under WAKEY_HOME prevents sending the same seq twice to the
+    same session.
+    """
+    parser = argparse.ArgumentParser(prog="wakey redeliver")
+    parser.add_argument("--session", required=True, help="target dsh session id")
+    parser.add_argument("--remote", default="",
+                        help="read the events from this remote's stream (e.g. lab)")
+    parser.add_argument("--project", default="")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("seqs", nargs="+", type=int)
+    args = parser.parse_args(argv)
+    from wakey import events, guard
+
+    by_seq: dict[int, dict[str, Any]] = {}
+    seqs = list(dict.fromkeys(args.seqs))
+    if args.remote:
+        from wakey import remote as remote_mod
+
+        record = remote_mod.get(args.remote)
+        args_remote = remote_mod.stream_once_args(min(seqs) - 1)
+        proc = remote_mod.ssh_exec(record, args_remote, timeout=120)
+        text = proc.stdout or ""
+        if getattr(proc, "returncode", 0) != 0:
+            print(f"wakey: remote stream failed: {(proc.stderr or text).strip()[:300]}",
+                  file=sys.stderr)
+            return 2
+    else:
+        path = state.stream_path()
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as err:
+            print(f"wakey: cannot read {path}: {err}", file=sys.stderr)
+            return 2
+    for line in text.splitlines():
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict) and isinstance(item.get("seq"), int):
+            by_seq[item["seq"]] = item
+    missing = [seq for seq in seqs if seq not in by_seq]
+    if missing:
+        print(f"wakey: no stream event with seq {missing}", file=sys.stderr)
+        return 2
+    record_path = state.home() / "redelivered.json"
+    record = read_json(record_path, {}) or {}
+    if not isinstance(record, dict):
+        record = {}
+    already = [seq for seq in seqs if seq in (record.get(args.session) or [])]
+    if already:
+        print(f"wakey: already redelivered to {args.session}: {already}",
+              file=sys.stderr)
+        return 2
+    parts = ["redelivered: these went to a retired session"]
+    project = args.project
+    for seq in seqs:
+        event = by_seq[seq]
+        job = str(event.get("job") or event.get("job_id") or "")
+        kind = str(event.get("label") or event.get("type") or "event")
+        body = str(event.get("digest") or event.get("label") or event.get("hint") or "")
+        parts.append(f"event: {job}#{seq} {kind}\n{body}")
+        if not project and event.get("project"):
+            project = str(event["project"])
+    digest = "\n\n".join(parts)
+    if args.dry_run:
+        print(digest)
+        print(f"dry run: would redeliver {len(seqs)} event(s) to {args.session}")
+        return 0
+    fields: dict[str, Any] = {
+        "rule": "redeliver",
+        "label": "redelivered",
+        "session": args.session,
+        "digest": digest,
+        "redelivered_seqs": seqs,
+    }
+    if project:
+        fields["project"] = project
+    event = events.append_stream("redelivery", "redeliver", **fields)
+    record[args.session] = list(dict.fromkeys((record.get(args.session) or []) + seqs))
+    write_json(record_path, record)
+    try:
+        guard.audit("redeliver", f"session={args.session} seqs={','.join(map(str, seqs))} "
+                                 f"stream_seq={event['seq']}")
+    except OSError:
+        pass
+    print(f"redelivered: {len(seqs)} event(s) seq {','.join(map(str, seqs))} "
+          f"-> session {args.session}")
+    print(f"stream event: seq {event['seq']} id {event['id']}")
+    return 0
+
+
 def cmd_playbook(argv: list[str]) -> int:
     if not argv or argv[0] not in ("validate", "dry-run"):
         print("usage: wakey playbook validate <file>\n"
@@ -1585,6 +1681,7 @@ HELP = """usage: wakey <command> [options]
   journal JOB [--tail N]                                  one job's journal
   journal --index [--tail N]                              one line per wake
   event add --job J --rule R [--target T] [--digest TEXT]   append a late stream event
+  redeliver --session S [--remote HOST] SEQ...            resend stream events once to a session
   kill JOB_ID                                             stop a running job's worker
   reap                                                    recover lost/missed jobs
   stream --after N [--once] [--keepalive S]               follow the event stream
@@ -1680,6 +1777,7 @@ def main(argv: list[str] | None = None) -> int:
         "hook": cmd_hook,
         "pin": cmd_pin,
         "event": cmd_event,
+        "redeliver": cmd_redeliver,
         "playbook": cmd_playbook,
         "_supervise": cmd_supervise,
         "digest": cmd_digest,
