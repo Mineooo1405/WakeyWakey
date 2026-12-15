@@ -87,6 +87,110 @@ test('routes an event to its own session only', async () => {
   }
 })
 
+function savedHeld(home, project) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(home, 'wakey-plugin-state.json'), 'utf8'))
+    return (raw.held && raw.held[project]) || []
+  } catch {
+    return []
+  }
+}
+
+function drainEvent(seq) {
+  return {
+    id: `drain:${seq}`, seq, ts: new Date().toISOString(), job: 'dense', session: 'session-a',
+    project: 'dense', type: 'monitor', rule: 'queue_empty', label: 'queue_empty',
+    digest: '[wakey] queue_empty: no da_* container for 10 min (watcher drained)',
+  }
+}
+
+test('three held successes survive a plugin restart and release as one wake with three rows', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const first = makeBridge(home, new Map([['session-a', agent]]))
+  first.start()
+  try {
+    for (let index = 1; index <= 3; index += 1) {
+      appendEvent(home, successEvent('session-a', `job-${index}`, { seq: index }))
+    }
+    await waitFor(() => savedHeld(home, 'dense').length === 3)
+    assert.equal(agent.received.length, 0)
+  } finally {
+    first.stop()
+  }
+  const second = makeBridge(home, new Map([['session-a', agent]]))
+  second.start()
+  try {
+    appendEvent(home, drainEvent(4))
+    await waitFor(() => agent.received.length === 1)
+    const text = textOf(agent.received[0].message)
+    assert.match(text, /held successes \(3\):/)
+    for (let index = 1; index <= 3; index += 1) {
+      assert.match(text, new RegExp(`job-${index}#${index}`))
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    assert.equal(agent.received.length, 1)
+    assert.equal(savedHeld(home, 'dense').length, 0)
+  } finally {
+    second.stop()
+  }
+})
+
+test('held successes release once at startup after max_hold_min passed while the plugin was down', async () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'projects'), { recursive: true })
+  fs.writeFileSync(path.join(home, 'projects', 'dense.json'), JSON.stringify(
+    { wake_policy: { successes: 'hold', max_hold_min: 0.002 } }))
+  const agent = new FakeAgent()
+  const first = makeBridge(home, new Map([['session-a', agent]]))
+  first.start()
+  try {
+    appendEvent(home, successEvent('session-a', 'sleep-job', { seq: 1 }))
+    await waitFor(() => savedHeld(home, 'dense').length === 1)
+    assert.equal(agent.received.length, 0)
+  } finally {
+    first.stop()
+  }
+  await new Promise((resolve) => setTimeout(resolve, 220))
+  const second = makeBridge(home, new Map([['session-a', agent]]))
+  second.start()
+  try {
+    await waitFor(() => agent.received.length === 1, 3000)
+    const text = textOf(agent.received[0].message)
+    assert.match(text, /held successes \(1\):/)
+    assert.match(text, /sleep-job#1/)
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    assert.equal(agent.received.length, 1)
+  } finally {
+    second.stop()
+  }
+})
+
+test('a held success released before a plugin restart is not sent again', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const first = makeBridge(home, new Map([['session-a', agent]]))
+  first.start()
+  try {
+    appendEvent(home, successEvent('session-a', 'once-job', { seq: 1 }))
+    await waitFor(() => savedHeld(home, 'dense').length === 1)
+    appendEvent(home, drainEvent(2))
+    await waitFor(() => agent.received.length === 1)
+    assert.match(textOf(agent.received[0].message), /held successes \(1\):/)
+  } finally {
+    first.stop()
+  }
+  const second = makeBridge(home, new Map([['session-a', agent]]))
+  second.start()
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    assert.equal(agent.received.length, 1)
+    assert.equal(savedHeld(home, 'dense').length, 0)
+  } finally {
+    second.stop()
+  }
+})
+
 test('idle agent gets followup, busy agent gets steer', async () => {
   const home = tmpHome()
   const idle = new FakeAgent('idle')
