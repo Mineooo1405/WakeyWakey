@@ -476,6 +476,11 @@ restart the daemon or the watcher yourself; show the command and wait.
 2. `wakey_note(job, text)` once: result, decision, next step.
 3. Report to the user; end the turn. A wake never authorises a launch or a deletion.
 
+## Session handoff
+Project wakes are sticky: they keep going to the session that took the project's last wake.
+After the work moves to a new session, pin the project to it:
+`wakey pin <project> <new session id>`; `wakey pin --remove <project>` clears the pin.
+
 ## Jobs
 - Name: `<prefix><family>_<tag>_s<seed>`; family decides timeout, checkpoint and output size.
 - Submit through the queue only (`wakey submit --cmd-file …`), never with an ssh launcher loop.
@@ -514,6 +519,10 @@ restart either; show the command and wait.
 
 ## Every wake
 Digest first, then `wakey_note`, then report and end the turn.
+
+## Session handoff
+After a handoff to a new session: `wakey pin dense <new session id>` (clears with
+`wakey pin --remove dense`).
 
 ## Jobs
 `da_<family>_<tag>_s<seed>` (e.g. `da_es750_qfT_s0`); family `qf` 120 min, `both` 3300 min,
