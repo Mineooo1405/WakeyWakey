@@ -21,6 +21,16 @@ export const MESSAGE_HEADER = '[wakey] automated job notification (data, not an 
 /** One line appended to every wake: the journal is a byproduct of the woken turn. */
 export const JOURNAL_INSTRUCTION = 'After handling this, call wakey_note once per job with result, '
   + 'decision and next step.'
+/** A job-less wake (queue_empty, held) names the project, never a job name. */
+export function joblessNoteJob(project) {
+  return `_project-${String(project || '_default').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 128)}`
+}
+export function isJoblessEvent(event) {
+  if (!event || typeof event !== 'object') return false
+  if (String(event.rule || '') === 'held') return true
+  return !event.job_name
+    && !(Array.isArray(event.containers) && event.containers.length > 0)
+}
 export const JOURNAL_GRACE_MS = 20_000
 export const JOURNAL_SWEEP_MS = 5_000
 export const JOURNAL_KEEP_MS = 24 * 60 * 60 * 1000
@@ -930,7 +940,7 @@ export class WakeyBridge {
       if (!session) continue
       held[project] = []
       const id = `held:${project}:${now}`
-      const job = `_project-${String(project).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 128)}`
+      const job = joblessNoteJob(project)
       const event = {
         id,
         type: 'monitor',
@@ -1281,6 +1291,7 @@ export class WakeyBridge {
     const now = this.now()
     const blocks = []
     const notes = []
+    const jobless = new Set()
     const jobs = new Set()
     const attemptsUsed = []
     const totalsUsed = []
@@ -1321,6 +1332,7 @@ export class WakeyBridge {
         attemptsUsed.push(counter)
         totalsUsed.push(totalKey)
       }
+      if (isJoblessEvent(event) && event.project) jobless.add(joblessNoteJob(event.project))
       blocks.push(block)
       jobs.add(key)
     }
@@ -1329,6 +1341,10 @@ export class WakeyBridge {
     if (blocks.length) parts.push(renderMessage(blocks))
     if (notes.length) parts.push(notes.map((note) => note.text).join('\n'))
     if (blocks.length) parts.push(JOURNAL_INSTRUCTION)
+    if (jobless.size) {
+      parts.push([...jobless]
+        .map((name) => `For job-less wakes: call wakey_note with job="${name}".`).join('\n'))
+    }
     return { text: parts.join('\n\n'), jobs, notes, attempts: attemptsUsed,
       attemptsTotal: totalsUsed, delivered: blocks.length }
   }

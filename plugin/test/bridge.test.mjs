@@ -1156,3 +1156,51 @@ test('a held-release wake writes its job-less project entry into the pending fil
     bridge.stop()
   }
 })
+
+test('a job-less wake text ends with the _project note job', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const bridge = makeBridge(home, new Map([['session-a', agent]]))
+  bridge.start()
+  try {
+    appendEvent(home, makeEvent('session-a', 'dense', {
+      seq: 7,
+      type: 'monitor',
+      rule: 'queue_empty',
+      label: 'queue_empty',
+      project: 'dense',
+      digest: '[wakey] queue_empty: no da_* container for 11 min (watcher drained)',
+    }))
+    await waitFor(() => agent.received.length === 1)
+    const text = textOf(agent.received[0].message)
+    assert.ok(text.endsWith('call wakey_note with job="_project-dense".'), text)
+    assert.doesNotMatch(text, /job="d20261216/)
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('a container wake text carries no _project note job', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const bridge = makeBridge(home, new Map([['session-a', agent]]))
+  bridge.start()
+  try {
+    appendEvent(home, makeEvent('session-a', 'title_anchor_wa_smoke', {
+      seq: 8,
+      type: 'monitor',
+      rule: 'container_exited',
+      label: 'completed',
+      job_name: 'title_anchor_wa_smoke',
+      containers: ['da_title_anchor_wa_smoke'],
+      project: 'dense',
+    }))
+    await waitFor(() => agent.received.length === 1)
+    const text = textOf(agent.received[0].message)
+    assert.ok(text.endsWith('After handling this, call wakey_note once per job with result, '
+      + 'decision and next step.'), text)
+    assert.doesNotMatch(text, /_project-/)
+  } finally {
+    bridge.stop()
+  }
+})
