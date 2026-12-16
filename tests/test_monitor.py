@@ -203,6 +203,95 @@ def test_queue_empty_once_after_tolerance_then_rearms_on_new_container() -> None
     assert len(emitted) == 2 and emitted[1]["rule"] == "queue_empty"
 
 
+def _watcher_extra(tmp_path, lines: list[str]) -> dict:
+    queue_log = tmp_path / "queue.log"
+    queue_log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"container_to_job": "strip prefix: da_",
+            "watchers": [{"name": "main", "queue_log_file": str(queue_log)}]}
+
+
+def _quiet_rules(**on) -> dict:
+    names = ("queue_empty", "stall", "log_silent", "watcher_dead", "eta_exceeded",
+             "early_error", "disk_low", "oom_killed", "restarting", "container_exited",
+             "results_ready")
+    out = {name: {"enabled": False} for name in names}
+    out.update(on)
+    return out
+
+
+def test_queue_empty_ignores_a_hand_run_container(tmp_path) -> None:
+    """The lab #285/#287 case: a smoke started outside the watcher is not a queue transition."""
+    extra = _watcher_extra(tmp_path, [
+        "2026-12-16T02:20:24Z launched job1 on device 0 (timeout 12400s)",
+        "2026-12-16T02:20:24Z queue complete"])
+    rules = _quiet_rules(queue_empty={"enabled": True, "empty_min": 10})
+    docker = FakeDocker()
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(docker, clock, emitted, rules=rules, extra=extra)
+    clock.now = BASE
+    mon.tick()
+    clock.now = BASE + 600.0
+    mon.tick()
+    assert [event["rule"] for event in emitted] == ["queue_empty"]
+    docker.names = ["da_title_anchor_wa_smoke"]
+    docker.inspect["da_title_anchor_wa_smoke"] = inspect_line(
+        requests=[{"DeviceIDs": ["0"]}], cid="cid-smoke")
+    clock.now = BASE + 700.0
+    mon.tick()
+    docker.names = []
+    clock.now = BASE + 800.0
+    mon.tick()
+    clock.now = BASE + 1500.0
+    mon.tick()
+    assert [event["rule"] for event in emitted] == ["queue_empty"], (
+        "a container the watcher did not launch must not re-arm queue_empty")
+    assert docker.inspected() == ["da_title_anchor_wa_smoke"]
+
+
+def test_queue_empty_refires_after_a_watcher_launched_container(tmp_path) -> None:
+    extra = _watcher_extra(tmp_path, [
+        "2026-12-16T02:20:24Z launched job2 on device 0 (timeout 12400s)",
+        "2026-12-16T02:20:24Z queue complete"])
+    rules = _quiet_rules(queue_empty={"enabled": True, "empty_min": 10})
+    docker = FakeDocker()
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(docker, clock, emitted, rules=rules, extra=extra)
+    clock.now = BASE
+    mon.tick()
+    clock.now = BASE + 600.0
+    mon.tick()
+    assert [event["rule"] for event in emitted] == ["queue_empty"]
+    docker.names = ["da_job2"]
+    docker.inspect["da_job2"] = inspect_line(requests=[{"DeviceIDs": ["1"]}], cid="cid-2")
+    clock.now = BASE + 700.0
+    mon.tick()
+    docker.names = []
+    clock.now = BASE + 800.0
+    mon.tick()
+    clock.now = BASE + 1400.0
+    mon.tick()
+    assert [event["rule"] for event in emitted] == ["queue_empty", "queue_empty"]
+    assert emitted[1]["idle_min"] >= 10.0
+
+
+def test_queue_empty_refire_gate_uses_the_drained_marker_mtime(tmp_path) -> None:
+    marker = tmp_path / "watcher.drained"
+    _write_at(marker, BASE)
+    extra = _watcher_extra(tmp_path, ["2026-12-16T02:20:24Z launched job1 on device 0"])
+    extra["watchers"][0]["drained_file"] = str(marker)
+    rules = _quiet_rules(queue_empty={"enabled": True, "empty_min": 10})
+    mon = make_monitor(FakeDocker(), Clock(), [], rules=rules, extra=extra)
+    mon._remember_queue_empty_history(fired_at=BASE + 10.0)
+    _write_at(marker, BASE + 20.0)
+    assert mon._queue_empty_allowed() is True
+    _write_at(marker, BASE + 5.0)
+    assert mon._queue_empty_allowed() is False
+    mon._remember_queue_empty_history(watcher_job=True)
+    assert mon._queue_empty_allowed() is True
+
+
 def test_non_matching_containers_are_never_inspected_or_read() -> None:
     docker = FakeDocker()
     docker.names = ["da_main", "ejpark_cl", "someone_else", "da_ejpark_cl_run"]

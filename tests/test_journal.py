@@ -244,3 +244,39 @@ def test_note_accepts_a_job_the_caller_vouches_for(wakey_home: Path):
 def test_unknown_jobs_are_still_rejected_with_extra_known(wakey_home: Path):
     with pytest.raises(journal.JournalError):
         journal.note("pn_k4_typo", "text", extra_known={"pn_k4_s1"})
+
+
+def test_note_accepts_the_rule_name_of_a_jobless_event(wakey_home: Path):
+    """#285: the agent passed job='queue_empty'; the daemon id was in the pending batch."""
+    _event("d20261216-025537-eace", rule="queue_empty", label="queue_empty",
+           project="dense")
+    _pending("session-a", {"d20261216-025537-eace": {
+        "seq": 287, "rule": "queue_empty", "label": "queue_empty",
+        "jobless": True, "project": "dense", "steered": False}})
+    row = journal.note("queue_empty", "queue empty, nothing queued",
+                       session="session-a", seq=287, when=1797000000.0)
+    assert row["path"].endswith("_project-dense.md") and row["kind"] == "note"
+    assert "queue_empty" in Path(row["path"]).read_text(encoding="utf-8")
+    assert not journal.job_path("d20261216-025537-eace").exists()
+
+
+def test_note_accepts_a_jobless_rule_name_from_the_event_log(wakey_home: Path):
+    """The pending batch moved on to a newer wake; the event log still names the rule."""
+    _event("d20261216-025537-eace", rule="queue_empty", label="queue_empty",
+           project="dense")
+    _pending("session-a", {"d20261216-025537-eace": {
+        "seq": 287, "rule": "queue_empty", "label": "queue_empty",
+        "jobless": True, "project": "dense"}})
+    row = journal.note("queue_empty", "drained, nothing queued", session="session-a",
+                       when=1797000000.0)
+    assert row["path"].endswith("_project-dense.md") and row["kind"] == "note"
+
+
+def test_note_accepts_a_held_release_project_entry(wakey_home: Path):
+    """A held-release wake is job-less: the pending entry carries _project-<name>."""
+    _pending("session-a", {"_project-dense": {
+        "seq": 0, "rule": "held", "label": "held", "jobless": True,
+        "project": "dense"}})
+    row = journal.note("held", "three successes released", session="session-a",
+                       when=1797000000.0)
+    assert row["path"].endswith("_project-dense.md") and row["kind"] == "note"

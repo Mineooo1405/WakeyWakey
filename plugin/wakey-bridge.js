@@ -930,12 +930,13 @@ export class WakeyBridge {
       if (!session) continue
       held[project] = []
       const id = `held:${project}:${now}`
+      const job = `_project-${String(project).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 128)}`
       const event = {
         id,
         type: 'monitor',
         rule: 'held',
         label: 'held',
-        job: `held:${project}`,
+        job,
         project,
         session,
         target: '',
@@ -1392,13 +1393,14 @@ export class WakeyBridge {
     for (const event of batch) {
       const job = eventJob(event)
       const seq = Number(event.seq)
-      if (!job || !Number.isFinite(seq) || jobs[job]) continue
+      const held = String(event.rule || '') === 'held'
+      if (!job || (!Number.isFinite(seq) && !held) || jobs[job]) continue
       jobs[job] = {
-        seq,
+        seq: Number.isFinite(seq) ? seq : 0,
         rule: String(event.rule || ''),
         label: String(event.label || event.type || ''),
         // A queue_empty names only the daemon: the note belongs to the project.
-        jobless: !event.job_name && !(Array.isArray(event.containers) && event.containers.length),
+        jobless: held || (!event.job_name && !(Array.isArray(event.containers) && event.containers.length)),
         project: String(event.project || ''),
         steered: Boolean(steered),
       }

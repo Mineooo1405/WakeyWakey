@@ -1132,3 +1132,27 @@ test('wake_policy successes=wake delivers at once; a correction always wakes', a
     bridge.stop()
   }
 })
+
+test('a held-release wake writes its job-less project entry into the pending file', async () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'projects'), { recursive: true })
+  fs.writeFileSync(path.join(home, 'projects', 'dense.json'), JSON.stringify(
+    { wake_policy: { successes: 'hold', max_hold_min: 0.002 } }))
+  const agent = new FakeAgent()
+  const bridge = makeBridge(home, new Map([['session-a', agent]]))
+  bridge.start()
+  try {
+    appendEvent(home, successEvent('session-a', 'slow-job', { seq: 1 }))
+    await waitFor(() => agent.received.length === 1, 5000)
+    const pending = JSON.parse(fs.readFileSync(
+      path.join(home, 'journal', 'pending', 'session-a.json'), 'utf8'))
+    const entry = pending.jobs['_project-dense']
+    assert.ok(entry, 'the held release is in the pending file')
+    assert.equal(entry.jobless, true)
+    assert.equal(entry.project, 'dense')
+    assert.equal(entry.rule, 'held')
+    assert.match(textOf(agent.received[0].message), /held successes \(1\):/)
+  } finally {
+    bridge.stop()
+  }
+})

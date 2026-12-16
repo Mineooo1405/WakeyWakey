@@ -131,7 +131,10 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "job": {"type": "string", "description": "job id from the wake line, e.g. e_both_s0"},
+                "job": {"type": "string",
+                        "description": ("job id from the wake line, e.g. e_both_s0; for a "
+                                        "job-less event the rule name (queue_empty, held) "
+                                        "is accepted too")},
                 "text": {"type": "string",
                          "description": "result, decision and next step, in a few lines"},
                 "seq": {"type": "integer",

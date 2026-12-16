@@ -299,6 +299,42 @@ def event_job(job: str) -> dict[str, Any]:
     return {}
 
 
+def rule_alias_job(alias: str, *, session: str = "") -> str:
+    """The job a job-less wake names by its rule (``queue_empty``, ``held``).
+
+    ``wakey_note`` takes the job from the wake line.  A job-less event has no
+    job name, so a caller that passes the rule name instead (``queue_empty``)
+    used to be refused.  Resolve that alias to the daemon id that carried the
+    event, first from this session's pending batch, then from the event log.
+    """
+    name = str(alias or "").strip()
+    if not name:
+        return ""
+    def is_jobless_event_job(job: str, meta: dict[str, Any]) -> bool:
+        if meta.get("jobless"):
+            return True
+        return "jobless" not in meta and is_jobless_rule(str(meta.get("rule") or ""))
+
+    def is_jobless_rule(rule: str) -> bool:
+        return rule in ("queue_empty", "held")
+
+    for job, meta in pending_jobs(session).items():
+        if not isinstance(meta, dict) or not is_jobless_event_job(str(job), meta):
+            continue
+        if name in (str(meta.get("rule") or ""), str(meta.get("label") or "")):
+            return str(job)
+    for row in reversed(_stream_rows()):
+        if row.get("job_name") or row.get("containers"):
+            continue
+        names = (str(row.get("rule") or ""), str(row.get("label") or ""),
+                 str(row.get("type") or ""))
+        if name in names:
+            job = str(row.get("job") or "")
+            if job:
+                return job
+    return ""
+
+
 def project_entry(project: str) -> str:
     """The journal file name for a project-level event (``_project-<name>``)."""
     return f"{PROJECT_PREFIX}{_safe_file_part(project)}"
@@ -350,6 +386,10 @@ def note(job: str, text: str, *, session: str = "", seq: int | None = None,
     event = event_job(job) or {}
     known = known_jobs(extra_known)
     if job not in pending and not event and job not in known:
+        resolved = rule_alias_job(job, session=session)
+        if resolved and resolved != job:
+            return note(resolved, text, session=session, seq=seq, when=when,
+                        extra_known=extra_known)
         valid = sorted(set(pending) | set(known))[:20]
         raise JournalError(
             f"job {job!r} is not in this wake's batch, not in the event log, "

@@ -40,6 +40,8 @@ from wakey.util import iso, pid_alive, proc_start, read_json, write_json
 DEFAULT_POLL = 60.0
 TAIL_LINES = 20
 CAP_WINDOW_S = 3600.0
+LAUNCHED_RE = re.compile(r"\blaunched\s+(\S+)")
+QUEUE_LOG_SCAN_BYTES = 256 * 1024
 
 
 DEFAULT_WATCHER_GLOB = rules.DEFAULT_WATCHER_GLOB
@@ -554,8 +556,8 @@ class Episodes:
     Until then a new engine loads the record, sees ``fired`` and stays quiet.
     """
 
-    RULES = ("queue_empty", "watcher_dead", "stall", "early_error", "checkpointed_jobs",
-             "containers")
+    RULES = ("queue_empty", "queue_empty_last", "watcher_dead", "stall", "early_error",
+             "checkpointed_jobs", "containers")
 
     def __init__(self, path: Path | None):
         self.path = path
@@ -946,10 +948,18 @@ class Monitor:
         cfg = self._rule("queue_empty")
         if cfg is None:
             return []
-        if running:
+        watcher_running = self._running_watcher_containers(running)
+        if watcher_running:
             self.state.armed_empty = True
             self.state.empty_since = None
             self.episodes.drop("queue_empty")
+            if not self._queue_empty_history().get("watcher_job"):
+                self._remember_queue_empty_history(watcher_job=True)
+            return []
+        if running:
+            # A container started outside the queue watcher (a hand-run smoke) does
+            # not end the empty-queue episode and must not arm a new one.  Its
+            # held successes are released by max_hold_min instead.
             return []
         if self.state.empty_since is None:
             self.state.empty_since = now
@@ -969,6 +979,8 @@ class Monitor:
             return []
         idle_min = (now - self.state.empty_since) / 60.0
         if self.state.armed_empty and idle_min >= float(cfg.get("empty_min") or 10.0):
+            if not self._queue_empty_allowed():
+                return []
             self.state.armed_empty = False
             event = self._emit_rule("queue_empty", now, idle_min=round(idle_min, 1),
                                     drained=bool(self.state.drained_seen),
@@ -977,8 +989,91 @@ class Monitor:
             if event:
                 queued["fired"] = True
                 self.episodes.set("queue_empty", queued)
+                self._remember_queue_empty_history(fired_at=float(now),
+                                                   watcher_job=False)
             return [event] if event else []
         return []
+
+    def _watcher_job_names(self) -> set[str] | None:
+        """Job names the queue watchers launched; None when no watcher source exists."""
+        base = self._rule("watcher_dead") or {}
+        try:
+            configs = self._watcher_configs(base)
+        except Exception:  # noqa: BLE001 - a bad watcher config must not stop the tick
+            configs = []
+        names: set[str] = set()
+        known = False
+        for cfg in configs:
+            plan_key = self._plan_key(cfg)
+            if plan_key:
+                known = True
+                names.update(plan_key.split())
+            queue_log = str(cfg.get("queue_log_file") or "")
+            if queue_log and os.path.exists(queue_log):
+                known = True
+                for line in self._tail_lines(queue_log, 4000,
+                                             max_bytes=QUEUE_LOG_SCAN_BYTES):
+                    match = LAUNCHED_RE.search(line)
+                    if match:
+                        names.add(match.group(1))
+            status_file = str(cfg.get("status_file") or "")
+            if status_file and os.path.exists(status_file):
+                known = True
+                try:
+                    size = os.path.getsize(status_file)
+                    with open(status_file, "rb") as handle:
+                        handle.seek(max(0, size - STATUS_MAX_BYTES))
+                        text = handle.read().decode("utf-8", errors="replace")
+                    for row in parse_status_rows(text):
+                        job = str(_pick(row, ("job", "name", "container", "run")) or "")
+                        if job:
+                            names.add(job)
+                except OSError:
+                    pass
+        return names if known else None
+
+    def _running_watcher_containers(self, running: list[str]) -> list[str]:
+        names = self._watcher_job_names()
+        if names is None:
+            return list(running)
+        strip_spec = str(self.config.get("container_to_job") or "")
+        out = []
+        for name in running:
+            job = job_name_for(name, strip_spec)
+            if job in names or name in names:
+                out.append(name)
+        return out
+
+    def _queue_empty_history(self) -> dict[str, Any]:
+        record = self.episodes.get("queue_empty_last", "main")
+        return dict(record) if isinstance(record, dict) else {}
+
+    def _remember_queue_empty_history(self, **fields: Any) -> None:
+        record = self._queue_empty_history()
+        record.update(fields)
+        self.episodes.put("queue_empty_last", "main", record)
+
+    def _drained_marker_mtime(self) -> float | None:
+        best: float | None = None
+        for path in self._watcher_sources("drained_file"):
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                continue
+            if best is None or mtime > best:
+                best = mtime
+        return best
+
+    def _queue_empty_allowed(self) -> bool:
+        """Re-fire only for a fresh drain or after a watcher-launched job ran."""
+        history = self._queue_empty_history()
+        fired_at = history.get("fired_at")
+        if not isinstance(fired_at, (int, float)):
+            return True
+        if history.get("watcher_job"):
+            return True
+        marker = self._drained_marker_mtime()
+        return marker is not None and marker > float(fired_at)
 
     def _check_stall(self, now, infos, util, activity, running) -> list[dict[str, Any]]:
         cfg = self._rule("stall")
