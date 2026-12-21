@@ -1304,3 +1304,108 @@ test('a container wake text carries no _project note job', async () => {
     bridge.stop()
   }
 })
+
+test('redelivery to another session never releases held successes or moves the project route', async () => {
+  const home = tmpHome()
+  const owner = new FakeAgent()
+  const other = new FakeAgent()
+  const workspace = 'D:\\workspace\\DenseAnalysis'
+  const sessions = [{ id: 'session-owner', cwd: workspace }, { id: 'session-other', cwd: workspace }]
+  fs.writeFileSync(path.join(home, 'session-pins.json'), JSON.stringify({ dense: 'session-owner' }))
+  const bridge = makeBridge(home, new Map([['session-owner', owner], ['session-other', other]]), {
+    listSessions: () => sessions,
+  })
+  bridge.state.workspaces = { dense: workspace }
+  bridge.start()
+  try {
+    bridge.ingest({ id: 'r:lab:900', remote: 'lab', seq: 900, type: 'monitor', project: 'dense',
+      target: `workspace:${workspace}`, label: 'stall', job: 'stall-1' })
+    bridge.pump()
+    await waitFor(() => owner.received.length === 1)
+    assert.equal(bridge.state.routes.dense.session, 'session-owner')
+    appendEvent(home, successEvent('session-owner', 'azs_recompute', { seq: 901 }))
+    await waitFor(() => savedHeld(home, 'dense').length === 1)
+    appendEvent(home, makeEvent('session-other', 'azs_recompute', {
+      seq: 902, project: 'dense', type: 'monitor', rule: 'redeliver', label: 'redelivered',
+      digest: 'redelivered #502', redelivered_seqs: [501],
+    }))
+    await waitFor(() => other.received.length === 1)
+    assert.equal(savedHeld(home, 'dense').length, 1, 'the success must still be held')
+    assert.equal(owner.received.length, 1)
+    assert.equal(bridge.state.routes.dense.session, 'session-owner')
+    bridge.ingest({ id: 'r:lab:903', remote: 'lab', seq: 903, type: 'monitor', project: 'dense',
+      target: `workspace:${workspace}`, rule: 'queue_empty', label: 'queue_empty',
+      job: 'dense', digest: 'queue drained' })
+    bridge.pump()
+    await waitFor(() => owner.received.length === 2)
+    assert.match(textOf(owner.received[1].message), /held successes \(1\):/)
+    assert.match(textOf(owner.received[1].message), /azs_recompute/)
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('a live workspace registration supersedes the pin and every wake states its recipient', async () => {
+  const home = tmpHome()
+  const old = new FakeAgent()
+  const current = new FakeAgent()
+  const workspace = path.join(home, 'workspace')
+  fs.mkdirSync(path.join(workspace, '.wakey'), { recursive: true })
+  fs.writeFileSync(path.join(home, 'session-pins.json'), JSON.stringify({ dense: 'session-a' }))
+  fs.writeFileSync(path.join(home, 'registrations.json'), JSON.stringify({
+    dense: { workspace, session: 'session-b' },
+  }))
+  fs.writeFileSync(path.join(workspace, '.wakey', 'session.json'), JSON.stringify({
+    project: 'dense', session: 'session-b', workspace,
+  }))
+  const bridge = makeBridge(home, new Map([['session-a', old], ['session-b', current]]), {
+    listSessions: () => [{ id: 'session-b', cwd: workspace }],
+  })
+  bridge.start()
+  try {
+    bridge.ingest({ id: 'r:lab:911', remote: 'lab', seq: 911, type: 'monitor', project: 'dense',
+      target: `workspace:${workspace}`, label: 'stall', job: 'm1' })
+    bridge.pump()
+    await waitFor(() => current.received.length === 1)
+    assert.match(textOf(current.received[0].message), /^\[wakey\].*to: session-b\n\n/s)
+    assert.equal(old.received.length, 0)
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('registration churn sends the retired session only its replacement notice', async () => {
+  const home = tmpHome()
+  const old = new FakeAgent()
+  const current = new FakeAgent()
+  const workspace = path.join(home, 'workspace')
+  fs.mkdirSync(path.join(workspace, '.wakey'), { recursive: true })
+  fs.writeFileSync(path.join(home, 'registrations.json'), JSON.stringify({
+    dense: { workspace, session: 'session-new' },
+  }))
+  fs.writeFileSync(path.join(workspace, '.wakey', 'session.json'), JSON.stringify({
+    project: 'dense', session: 'session-new', workspace,
+  }))
+  const bridge = makeBridge(home, new Map([['session-old', old], ['session-new', current]]), {
+    listSessions: () => [{ id: 'session-old', cwd: workspace }, { id: 'session-new', cwd: workspace }],
+  })
+  bridge.start()
+  try {
+    appendEvent(home, makeEvent('session-old', 'session', {
+      seq: 921, project: 'dense', type: 'monitor', rule: 'session_replaced',
+      label: 'session_replaced', target: 'session:session-old',
+      digest: 'replaced by session-new; stop receiving project wakes',
+    }))
+    await waitFor(() => old.received.length === 1)
+    assert.match(textOf(old.received[0].message), /to: session-old/)
+    bridge.ingest({ id: 'r:lab:922', remote: 'lab', seq: 922, type: 'monitor', project: 'dense',
+      target: `workspace:${workspace}`, label: 'stall', job: 'm2' })
+    bridge.pump()
+    await waitFor(() => current.received.length === 1)
+    assert.equal(old.received.length, 1, 'the reopened/retired session receives no project wake')
+    assert.match(textOf(current.received[0].message), /to: session-new/)
+    assert.equal(bridge.state.routes.dense.session, 'session-new')
+  } finally {
+    bridge.stop()
+  }
+})

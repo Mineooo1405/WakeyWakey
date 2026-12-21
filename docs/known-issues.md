@@ -77,7 +77,14 @@ No fix yet (2026-12-09, user decision: note it, do not build a cleaner): a futur
 command should send names older than N days to the Recycle Bin via `tools\recycle.ps1`, never
 delete them itself.
 
-## `--help` mismatches (cleanup ticket, 2026-12-14)
+## Fixed 2026-12-21: `--help` mismatches (cleanup ticket, 2026-12-14)
+
+Fixed offline, pending deployment: command groups have short help pages; `jobs` and `reap`
+honour `--help` without acting; `journal note` exists; monitor/daemon/gpu help no longer
+advertises invalid invocations; `project init` writes the canonical `external_watcher` key.
+`docker` still has only `run` and `rm` (now stated by its help), and remote queue keeps its
+action-before-host syntax (also stated in its help). Regression tests are in
+`tests/test_cli_cleanup.py`, `tests/test_project.py` and `tests/test_checkpoint.py`.
 
 Found while writing `docs/USAGE.md`; documented there as they behave today, not fixed. Each is
 small and independent:
@@ -98,7 +105,13 @@ small and independent:
 10. `wakey submit --gpus` help says "all, none, or e.g. 2,3" while `none` duplicates
     `--cpu-only`.
 
-## Cleanup tickets from the 2026-12-15 freeze (no fix now)
+## Fixed 2026-12-21: cleanup tickets from the 2026-12-15 freeze
+
+Both are fixed offline, pending deployment. `tests/test_pyz.py` builds into its own
+`tmp_path` (the build script accepts `--work`) and asserts that `dist/wakey.pyz` is unchanged.
+`wakey doctor` probes remotes before printing its single summary; remote pyz warnings count
+as warnings and remote probe failures count as failures. Tests are in `tests/test_pyz.py`
+and `tests/test_install.py`.
 
 1. `tests/test_pyz.py` rebuilds `dist/wakey.pyz` in place, so every `pytest` run changes the
    file and the next `wakey doctor` reports `remote lab: WARN server pyz differs from

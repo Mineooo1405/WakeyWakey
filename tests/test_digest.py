@@ -398,7 +398,7 @@ def _checkpoint_event(source: str, expect_min: float) -> dict:
 
 def test_a_checkpoint_from_steps_says_train_eta_and_the_job_estimate():
     line = render_monitor_event(_checkpoint_event("steps", 720.0)).splitlines()[0]
-    assert line.startswith("[wakey] checkpoint es750c_s0: 10% (75/750 steps)")
+    assert line.startswith("[wakey] progress_check es750c_s0: 10% (75/750 steps)")
     assert "train ETA 143.3 min" in line
     assert "job estimate ~720 min" in line
     assert ", ETA " not in line

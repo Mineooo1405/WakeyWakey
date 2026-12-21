@@ -144,6 +144,24 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "wakey_register",
+        "description": (
+            "Register this live DSH session for a project. The plugin's fresh "
+            "live-session snapshot must show this session (DSH_SESSION_ID) in the "
+            "project's recorded workspace. Writes <workspace>/.wakey/session.json "
+            "and makes this session the only recipient of project wakes; a replaced "
+            "session is notified that it is retired."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "description": "project name"},
+            },
+            "required": ["project"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -509,11 +527,31 @@ def _tool_note(arguments: dict[str, Any]) -> str:
             f"{' (replaced the auto entry)' if row['replaced'] else ''}{extra}")
 
 
+def _tool_register(arguments: dict[str, Any]) -> str:
+    from wakey import pinning
+
+    project = str(arguments.get("project") or "").strip()
+    if not project:
+        return "error: project is required"
+    try:
+        info = pinning.register(project)
+    except pinning.RegistrationError as err:
+        return f"error: registration refused for {project}: {err}"
+    text = (f"registered: project={info['project']} session={info['session']}\n"
+            f"workspace: {info['workspace']}\nfile: {info['file']}")
+    if info["replaced"] and info["replaced"] != info["session"]:
+        text += (f"\nreplaced: {info['replaced']} (notice seq {info['notice_seq']})")
+    return text
+
+
 def call_tool(name: str, arguments: dict[str, Any]) -> str:
     feed = _REMOTE_FEED
     if name == "wakey_note":
         # The journal is local by design: it records the laptop turn, not server state.
         return _tool_note(arguments)
+    if name == "wakey_register":
+        # Registration is a laptop-local operation, available with or without remote.
+        return _tool_register(arguments)
     if feed is not None:
         if name == "wakey_submit":
             return _tool_submit(feed, arguments)

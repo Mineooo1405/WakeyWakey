@@ -148,7 +148,7 @@ Top level (all validated by `wakey project validate`, defaults in brackets):
 | `mounts` | `{ro: [], rw: [], rw_by_family: {family: []}}`, each entry `{host, target, mode}` |
 | `resources` | `{cpus, memory, shm}` — `cpus` like `6` or `3.5`, `memory`/`shm` like `48g` or `512m`; `shm` may not exceed `memory`; leave empty when not measured |
 | `gpus` | `{allowed: [0,1,2,3], min_free_mib: 23000, free_polls: 2, max_concurrent: 4}` |
-| `families` | `{name: {timeout_min, output_gb, max_concurrent, checkpoint_at, expect_min, image, progress_regex, total_steps}}` |
+| `families` | `{name: {timeout_min, output_gb, max_concurrent, progress_check_at, expect_min, image, progress_regex, total_steps}}` (`checkpoint_at` is still read as the old name) |
 | `default_family` | family for a job whose name matches no `family_match` entry |
 | `family_match` | `[{pattern, family}]`, first match wins |
 | `images` | `{allow: ["sha256:…"], pull: "never"}` — IDs only, never tags; `never` is the only pull mode |
@@ -158,7 +158,7 @@ Top level (all validated by `wakey project validate`, defaults in brackets):
 | `rules` | per-rule overrides (see the monitor rule list below) |
 | `wake` | `{cap_per_hour: 6}` |
 | `plans` | `{family: approval}` written only by `wakey project approve` |
-| `migration` | `{mode, status_file, plan_file, watcher_pid_file, heartbeat_file, drained_file, queue_log_file, job_log_glob, watcher_pattern, cron_contains}` |
+| `external_watcher` | `{mode, status_file, plan_file, watcher_pid_file, heartbeat_file, drained_file, queue_log_file, job_log_glob, watcher_pattern, cron_contains}` (old `migration` key is still read; saves write the new name) |
 | `monitor` | `{poll: 60, exclude: [], cap_per_rule_per_hour: 3}` |
 
 Family fields:
@@ -168,8 +168,8 @@ Family fields:
 | `timeout_min` | wall-time ceiling, `1..10080` (default 60). Set it to about 2× the measured time, not to one number for the whole project |
 | `output_gb` | output size for the disk estimate (default 5) |
 | `max_concurrent` | how many jobs of this family may run at once (default 1) |
-| `checkpoint_at` | fraction of the run that triggers one mid-job `checkpoint` wake (default 0.25, must be in `(0, 1]`) |
-| `expect_min` | expected wall time; the checkpoint falls back to it when the log shows no step progress |
+| `progress_check_at` | fraction of the run that triggers one mid-job `progress_check` wake (default 0.25; 0 disables it; old `checkpoint_at` is still read) |
+| `expect_min` | expected wall time; a progress check falls back to it when the log shows no step progress |
 | `image` | image ID for this family; must appear in `images.allow` |
 | `progress_regex` | named groups `step`, `loss`, `step_s`, `peak`, `elapsed` — compiled at validate time |
 | `total_steps` | step count; the total printed in the job's own log header wins when present |
@@ -208,7 +208,9 @@ instead of an ID, `env` key outside `env_whitelist`, `plans` naming a family tha
 
 The live file is `/data/michael/wakeywakey/state/projects/dense.json`; the laptop copy is
 `D:\workspace\DenseAnalysis\wakey.project.json` (push it with `wakey project push`). What it
-contains, verbatim in structure:
+contains, verbatim in structure. This is the pre-rename shape: old `migration` and
+`checkpoint_at` are still read; the next save writes `external_watcher` and
+`progress_check_at`:
 
 - `container.prefix = "da_"`, no legacy patterns (old monitors used `--name-regex '^da_'`).
 - `mounts.ro`: `/data/michael/DenseAnalysis:/data/DenseAnalysis`, `/data/michael/logicol:/data/logicol`,
@@ -278,8 +280,8 @@ not match, exits 3 with the reason. CPU-only `smoke` needs no plan.
 
 ## d. Command reference
 
-Copied from `wakey --help` and each subcommand's `--help`. Groups (`daemon`, `docker`, `hook`,
-`playbook`) have no help of their own — they print `unknown … action: --help`; use the leaf command.
+Adapted from `wakey --help` and each subcommand's `--help`. The groups (`daemon`, `docker`,
+`hook`, `playbook`) now have short help pages; leaf commands document their own options.
 
 ### Jobs, laptop
 
@@ -298,9 +300,9 @@ wakey stream [--after N] [--once] [--poll S] [--keepalive S] [--path P] [--clien
 ```
 
 `--expect` and `--mount` are repeatable; `--timeout 0` disables the timeout. `wakey reap` takes no
-arguments (it prints `wakey reap takes no arguments` if given one). `wakey jobs --help` lists jobs:
-`jobs` has no flags. There is **no** `wakey journal note` command — notes are written by the
-`wakey_note` MCP tool.
+arguments; `--help` prints its description. `wakey jobs` has no flags; `--help` does not run the
+listing. `wakey journal note JOB TEXT [--seq N]` (or `--text TEXT`) writes the same note as the
+`wakey_note` MCP tool, attributed to `$env:DSH_SESSION_ID`.
 
 ### Remote
 
@@ -460,7 +462,7 @@ queue change the user has not approved.
 | `nan_loss` | loss became NaN | report the step and loss trend; stop that config |
 | `exception` | a Python exception | report the traceback head |
 | `unknown_failure` | non-zero exit, no pattern matched | read the tail, then report; propose a new rule if it repeats |
-| `checkpoint` | the run passed `checkpoint_at` (e.g. 10%) | report percent, step, loss trend, ETA; do not stop the job |
+| `progress_check` | the run passed `progress_check_at` (e.g. 10%) | report percent, step, loss trend, ETA; do not stop the job (old persisted `checkpoint` events still render) |
 | `stall` | the container's mapped GPUs at 0 % and no new log line | report; check the card and the log before touching anything |
 | `queue_empty` | no matching container for `empty_min` | report; queue the next plan only if the user already approved it |
 | `watcher_dead` | watcher pid gone, heartbeat old, and not a drained exit | report; do not restart the watcher yourself |
@@ -499,7 +501,7 @@ After the work moves to a new session, pin the project to it:
 `wakey pin <project> <new session id>`; `wakey pin --remove <project>` clears the pin.
 
 ## Jobs
-- Name: `<prefix><family>_<tag>_s<seed>`; family decides timeout, checkpoint and output size.
+- Name: `<prefix><family>_<tag>_s<seed>`; family decides timeout, progress check and output size.
 - Submit through the queue only (`wakey submit --cmd-file …`), never with an ssh launcher loop.
 - Declare `--expect "<artefact glob>"` and `--expect-min <minutes measured from a smoke>`.
 - GPU jobs need an approved plan (family + config hash + seeds + card-hours); the user runs
@@ -511,7 +513,7 @@ After the work moves to a new session, pin the project to it:
 - `oom`, `cuda_error`, `nan_loss`, `shape_mismatch`, `import_error`, `missing_file`,
   `hf_offline_cache_miss`, `exception`, `unknown_failure`: report the digest lines; fix only what
   the playbook for that label allows.
-- `checkpoint`: report progress and ETA; do not stop the job.
+- `progress_check`: report progress and ETA; do not stop the job.
 - `stall`, `queue_empty`, `watcher_dead`, `daemon_dead`, `lost`, `timeout`: report; change nothing.
 
 ## Shared server

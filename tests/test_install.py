@@ -171,6 +171,40 @@ def test_doctor_passes_for_an_installed_profile(tmp_path, monkeypatch, capsys):
     assert "FAIL" not in out
 
 
+def test_doctor_summary_counts_remote_failures(tmp_path, monkeypatch, capsys):
+    from wakey import remote_install
+
+    profile = _fake_profile(tmp_path, monkeypatch)
+    _run(capsys, "install", "--profile", str(profile))
+    _write_started_log(tmp_path / "wakey-home", _installed_at(tmp_path) + 30)
+    monkeypatch.setattr(remote_install, "doctor_remotes",
+                        lambda stats=None: ["remote lab: FAIL unreachable"])
+    capsys.readouterr()
+    code, out = _run(capsys, "doctor", "--profile", str(profile))
+    assert code == 1, out
+    # The clean fixture has one local warning: the stream has no events yet.
+    assert "doctor: 1 failure(s), 1 warning(s)" in out
+
+
+def test_doctor_summary_counts_remote_pyz_warning(tmp_path, monkeypatch, capsys):
+    from wakey import remote_install
+
+    profile = _fake_profile(tmp_path, monkeypatch)
+    _run(capsys, "install", "--profile", str(profile))
+    _write_started_log(tmp_path / "wakey-home", _installed_at(tmp_path) + 30)
+
+    def stale(stats=None):
+        stats["warnings"] += 1
+        print("remote lab: WARN server pyz differs")
+        return []
+
+    monkeypatch.setattr(remote_install, "doctor_remotes", stale)
+    capsys.readouterr()
+    code, out = _run(capsys, "doctor", "--profile", str(profile))
+    assert code == 0, out
+    assert "doctor: 0 failure(s), 2 warning(s)" in out
+
+
 def test_doctor_warns_when_a_plan_was_approved_from_an_agent_session(tmp_path, monkeypatch,
                                                                     capsys):
     profile = _fake_profile(tmp_path, monkeypatch)

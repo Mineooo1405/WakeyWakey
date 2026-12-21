@@ -155,10 +155,15 @@ def cmd_mcp(argv: list[str]) -> int:
 
 
 def cmd_daemon(argv: list[str]) -> int:
+    usage = ("usage: wakey daemon run --project P [--shadow | --mode smoke-only] | "
+             "wakey daemon status")
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print(usage)
+        print("  run     run the project daemon (shadow or approved smoke-only)")
+        print("  status  show recent daemon heartbeats")
+        return 0
     if not argv:
-        print("usage: wakey daemon run --project P [--shadow | --mode smoke-only] | "
-              "wakey daemon status",
-              file=sys.stderr)
+        print(usage, file=sys.stderr)
         return 2
     action, rest = argv[0], argv[1:]
     from wakey import daemon as daemon_mod
@@ -173,7 +178,7 @@ def cmd_daemon(argv: list[str]) -> int:
         parser.add_argument("--poll", type=float, default=None)
         parser.add_argument("--id", default="", help="daemon id (assigned by the launcher)")
         parser.add_argument("--rules", default="",
-                            help="refused: the rules come from the project config")
+                            help=argparse.SUPPRESS)
         parser.add_argument("--once", action="store_true", help="run one tick and print it")
         args = parser.parse_args(rest)
         mode = args.mode or ("shadow" if args.shadow else "")
@@ -251,6 +256,11 @@ def cmd_monitor_status(argv: list[str]) -> int:
 
 
 def cmd_hook(argv: list[str]) -> int:
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print("usage: wakey hook stop --wait S --remote HOST --consumer C "
+              "[--format copilot|exit2]\n\nOnly stop exists; it holds a turn open "
+              "until a monitor event arrives or --wait expires.")
+        return 0
     if not argv or argv[0] != "stop":
         print("usage: wakey hook stop --wait S --remote HOST --consumer C", file=sys.stderr)
         return 2
@@ -412,6 +422,12 @@ def cmd_redeliver(argv: list[str]) -> int:
 
 
 def cmd_playbook(argv: list[str]) -> int:
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print("usage: wakey playbook validate <file>\n"
+              "       wakey playbook dry-run <file> [--event JSON|FILE] [--sample RULE] "
+              "[--attempt N] [--total-attempts N] [--project P]\n\n"
+              "validate checks a playbook file; dry-run renders one sample wake without sending it.")
+        return 0
     if not argv or argv[0] not in ("validate", "dry-run"):
         print("usage: wakey playbook validate <file>\n"
               "       wakey playbook dry-run <file> [--event JSON|FILE] [--sample RULE] "
@@ -512,6 +528,12 @@ def cmd_digest(argv: list[str]) -> int:
 
 
 def cmd_jobs(argv: list[str]) -> int:
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print("usage: wakey jobs\n\nList jobs, status and elapsed time (reaps stale jobs first).")
+        return 0
+    if argv:
+        print("usage: wakey jobs", file=sys.stderr)
+        return 2
     reap.reap_all()
     print(digest_mod.render_jobs())
     return 0
@@ -521,6 +543,26 @@ def cmd_journal(argv: list[str]) -> int:
     """Print one job's journal, or the wake index."""
     from wakey import journal
 
+    if argv and argv[0] == "note":
+        note = argparse.ArgumentParser(prog="wakey journal note")
+        note.add_argument("job", nargs="?")
+        note.add_argument("text", nargs="?")
+        note.add_argument("--text", dest="text_option")
+        note.add_argument("--seq", type=int)
+        args = note.parse_args(argv[1:])
+        text = args.text_option if args.text_option is not None else args.text
+        if not args.job or not str(text or "").strip():
+            note.error("job and TEXT (or --text TEXT) are required")
+        session = os.environ.get(state.ENV_SESSION, "")
+        try:
+            row = journal.note(args.job, text, session=session, seq=args.seq)
+        except journal.JournalError as err:
+            print(f"journal: {err}", file=sys.stderr)
+            return 2
+        print(f"journal: {row['path']}")
+        print(f"job: {args.job} seq={row['seq']} kind={row['kind']}"
+              f"{' (replaced the auto entry)' if row['replaced'] else ''}")
+        return 0
     parser = argparse.ArgumentParser(prog="wakey journal")
     parser.add_argument("job", nargs="?", default="")
     parser.add_argument("--index", action="store_true", help="the one-line-per-wake index")
@@ -538,6 +580,10 @@ def cmd_journal(argv: list[str]) -> int:
 
 
 def cmd_reap(argv: list[str]) -> int:
+    usage = "usage: wakey reap\n\nReap stale local job supervisors and print what was recovered."
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print(usage)
+        return 0
     if argv:
         print("wakey reap takes no arguments", file=sys.stderr)
         return 2
@@ -669,7 +715,8 @@ def cmd_project(argv: list[str]) -> int:
         parser.add_argument("--data-root", default="")
         parser.add_argument("--workdir", default="")
         parser.add_argument("--target", default="")
-        parser.add_argument("--gpus", default="all", help="all, none, or e.g. 2,3")
+        parser.add_argument("--gpus", default="all",
+                            help="all or comma-separated indices, e.g. 2,3 (use --cpu-only for no GPU)")
         parser.add_argument("--images", default="",
                             help="comma-separated image IDs (sha256:… or the 12-hex id)")
         parser.add_argument("--inputs", action="append", default=[])
@@ -811,10 +858,10 @@ def cmd_project(argv: list[str]) -> int:
             "rules": {},
             "wake": {"cap_per_hour": 6},
             "monitor": {"poll": 60, "exclude": [], "cap_per_rule_per_hour": 3},
-            "migration": {"mode": "shadow", "status_file": "", "watcher_pid_file": "",
-                          "cron_contains": "watcher_guard.sh", "plan_file": "",
-                          "heartbeat_file": "", "drained_file": "", "queue_log_file": "",
-                          "watcher_pattern": "", "job_log_glob": ""},
+            "external_watcher": {"mode": "shadow", "status_file": "", "watcher_pid_file": "",
+                                 "cron_contains": "watcher_guard.sh", "plan_file": "",
+                                 "heartbeat_file": "", "drained_file": "", "queue_log_file": "",
+                                 "watcher_pattern": "", "job_log_glob": ""},
         }
         try:
             saved = project.save(target, config)
@@ -1004,7 +1051,8 @@ def cmd_submit(argv: list[str]) -> int:
     parser.add_argument("--remote", default=None, metavar="HOST")
     parser.add_argument("--name", default="")
     parser.add_argument("--cmd-file", default=None)
-    parser.add_argument("--gpus", default="all", help="all, none, or e.g. 2,3")
+    parser.add_argument("--gpus", default="all",
+                        help="all or comma-separated indices, e.g. 2,3 (use --cpu-only for no GPU)")
     parser.add_argument("--cpu-only", action="store_true")
     parser.add_argument("--family", default=None, help="job family from the project file")
     parser.add_argument("--timeout-min", type=int, default=0)
@@ -1170,16 +1218,25 @@ def cmd_doctor(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="wakey doctor")
     _profile_arg(parser)
     args = parser.parse_args(argv)
-    code = installer.doctor(_profile_path(args.profile))
+    counts = {"failures": 0, "warnings": 0}
+    installer.doctor(_profile_path(args.profile), defer_summary=True, stats=counts)
     from wakey import remote_install  # lazy
-    failures = remote_install.doctor_remotes()
-    return code or (1 if failures else 0)
+    failures = remote_install.doctor_remotes(stats=counts)
+    total_failures = counts["failures"] + len(failures)
+    print("")
+    print(f"doctor: {total_failures} failure(s), {counts['warnings']} warning(s)")
+    return 1 if total_failures else 0
 
 
 def cmd_docker(argv: list[str]) -> int:
     """Guarded docker helpers for test containers (server side): run and rm."""
     from wakey import docker  # lazy: only the server runs containers
 
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print("usage: wakey docker run --image IMAGE --name NAME [--mount HOST:TARGET]... "
+              "-- COMMAND...\n       wakey docker rm --name NAME\n\n"
+              "Only guarded test-container run and rm exist; status/logs/stop are not commands.")
+        return 0
     options, command = _split_dash(argv)
     if not options:
         raise SystemExit("usage: wakey docker run|rm ...")
@@ -1554,12 +1611,15 @@ def cmd_remote(argv: list[str]) -> int:
     if action == "monitor":
         parser = argparse.ArgumentParser(prog="wakey remote monitor")
         parser.add_argument("remote")
-        parser.add_argument("--name-regex", default="")
+        parser.add_argument("--name-regex", default="",
+                            help="required to start a monitor; not needed with --status/--finalize")
         parser.add_argument("--exclude", action="append", default=[])
         parser.add_argument("--empty-min", type=float, default=10.0)
         parser.add_argument("--stall-min", type=float, default=30.0)
         parser.add_argument("--poll", type=float, default=60.0)
-        parser.add_argument("--target", default="")
+        parser.add_argument("--target", default="",
+                            help="required to start a monitor (usage: action then host); "
+                                 "not needed with --status/--finalize")
         parser.add_argument("--project", default="")
         parser.add_argument("--rules", default="",
                             help="local rules JSON to upload and use (state/rules/<project>.json)")
@@ -1684,6 +1744,26 @@ def cmd_pin(argv: list[str]) -> int:
     return 0
 
 
+def cmd_register(argv: list[str]) -> int:
+    """Register this session for a project in the project's own workspace."""
+    parser = argparse.ArgumentParser(prog="wakey register")
+    parser.add_argument("--project", required=True, help="project to receive wakes for")
+    parser.add_argument("--session", help="session id (default: DSH_SESSION_ID)")
+    args = parser.parse_args(argv)
+    try:
+        info = pinning.register(args.project, args.session)
+    except pinning.RegistrationError as err:
+        print(f"wakey: refused to register {args.project}: {err}", file=sys.stderr)
+        return 1
+    print(f"registered {info['project']} -> {info['session']}")
+    print(f"workspace: {info['workspace']}")
+    print(f"session file: {info['file']}")
+    print(f"registration index: {info['index']}")
+    if info["replaced"] and info["replaced"] != info["session"]:
+        print(f"notified replaced session {info['replaced']} (seq {info['notice_seq']})")
+    return 0
+
+
 def cmd_held(argv: list[str]) -> int:
     """List the successes the plugin is holding for a project (read-only)."""
     parser = argparse.ArgumentParser(prog="wakey held")
@@ -1801,6 +1881,7 @@ HELP = """usage: wakey <command> [options]
   remote queue list|pause|resume <HOST>                    server queue state
   hook stop --wait S --remote HOST --consumer C [--format copilot|exit2]  Stop hook body
   pin PROJECT SESSION [--force] | pin --remove PROJECT | pin --list   pin a project's wakes to one live dsh session in its workspace
+  register --project PROJECT                               register this live session in the project workspace
   held [PROJECT]                                          held successes in the plugin state
   policy PROJECT [--successes hold|wake] [--max-hold-min N]  per-project wake policy
   playbook validate <file>                                check a playbook file
@@ -1863,6 +1944,7 @@ def main(argv: list[str] | None = None) -> int:
         "queue": cmd_queue,
         "hook": cmd_hook,
         "pin": cmd_pin,
+        "register": cmd_register,
         "held": cmd_held,
         "policy": cmd_policy,
         "event": cmd_event,

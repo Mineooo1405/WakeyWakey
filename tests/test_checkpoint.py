@@ -157,3 +157,26 @@ def test_the_real_p179_step_lines_parse():
     assert summary["total_steps"] == 750
     assert summary["percent"] == pytest.approx(100.0)
     assert summary["eta_s"] == pytest.approx(0.0)
+
+
+def test_standard_wakey_progress_line_needs_no_custom_regex():
+    points = checkpoint.parse_points([
+        "noise",
+        "WAKEY step=25 total=100 loss=1.234",
+        "WAKEY step=75 total=100 loss=nan",
+    ], None)
+    assert [point["step"] for point in points] == [25.0, 75.0]
+    assert [point["total"] for point in points] == [100.0, 100.0]
+    summary = checkpoint.summarise(points, expect_min=10.0)
+    assert summary["percent"] == 75.0
+    assert summary["percent_source"] == "steps"
+    assert summary["total_steps"] == 100.0
+    assert checkpoint.is_bad_loss(summary["loss"])
+    assert checkpoint.should_fire(summary, bad_loss=True) == "nan"
+
+
+def test_standard_wakey_progress_line_fires_progress_check_at_its_threshold():
+    points = checkpoint.parse_points(["WAKEY step=25 total=100 loss=1.5"], None)
+    summary = checkpoint.summarise(points)
+    assert summary["percent"] == 25.0
+    assert checkpoint.should_fire(summary, bad_loss=False, percent=25.0) == "pace"

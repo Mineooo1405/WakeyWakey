@@ -439,8 +439,13 @@ def plan_approvals(path: Path) -> list[dict[str, str]]:
     return rows
 
 
-def doctor(profile: Path) -> int:
-    """Check environment, profile rows, plugin load line and paths."""
+def doctor(profile: Path, *, defer_summary: bool = False,
+           stats: dict[str, int] | None = None) -> int:
+    """Check environment, profile rows, plugin load line and paths.
+
+    ``cmd_doctor`` also probes remotes. It defers the final counts until those
+    probes have run, so the one summary line includes every warning/failure.
+    """
     profile = Path(profile)
     failures = 0
     warnings = 0
@@ -493,9 +498,7 @@ def doctor(profile: Path) -> int:
 
     if not profile.is_dir():
         report("FAIL", "profile", f"{profile} is not a directory")
-        _emit("")
-        _emit(f"doctor: {failures} failure(s), {warnings} warning(s)")
-        return 1
+        return _doctor_finish(failures, warnings, defer_summary, stats)
     package_path = profile / "package.json"
     patch_path = profile / "cordis.patch.yml"
     if not package_path.is_file():
@@ -506,9 +509,7 @@ def doctor(profile: Path) -> int:
         package = _load_json(package_path)
     except (OSError, ValueError) as error:
         report("FAIL", "package", str(error))
-        _emit("")
-        _emit(f"doctor: {failures} failure(s), {warnings} warning(s)")
-        return 1
+        return _doctor_finish(failures, warnings, defer_summary, stats)
 
     deps = package.get("dependencies") or {}
     bundles = ((package.get("dsh") or {}).get("profile") or {}).get("bundles") or []
@@ -603,6 +604,15 @@ def doctor(profile: Path) -> int:
     report("OK" if root.is_dir() else "WARN", "backups",
            f"{root}{'' if root.is_dir() else ' (created by the first install)'}")
 
-    _emit("")
-    _emit(f"doctor: {failures} failure(s), {warnings} warning(s)")
+    return _doctor_finish(failures, warnings, defer_summary, stats)
+
+
+def _doctor_finish(failures: int, warnings: int, defer_summary: bool,
+                   stats: dict[str, int] | None) -> int:
+    if stats is not None:
+        stats["failures"] = failures
+        stats["warnings"] = warnings
+    if not defer_summary:
+        _emit("")
+        _emit(f"doctor: {failures} failure(s), {warnings} warning(s)")
     return 1 if failures else 0

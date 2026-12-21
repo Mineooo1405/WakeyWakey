@@ -632,7 +632,8 @@ class Daemon:
                 continue
             entry = (self.config.get("families") or {}).get(family) or {}
             try:
-                checkpoint_at = float(entry.get("checkpoint_at", 0.25))
+                checkpoint_at = float(entry.get(
+                    "progress_check_at", entry.get("checkpoint_at", 0.25)))
             except (TypeError, ValueError):
                 checkpoint_at = 0.25
             if checkpoint_at <= 0.0:
@@ -670,8 +671,8 @@ class Daemon:
                 continue
             self._mark_checkpointed(job, kind)
             event = {
-                "rule": "checkpoint",
-                "label": "nan_loss" if kind == "nan" else "checkpoint",
+                "rule": "progress_check",
+                "label": "nan_loss" if kind == "nan" else "progress_check",
                 "target": target,
                 "project": self.project,
                 "monitor_id": self.job_id,
@@ -681,17 +682,17 @@ class Daemon:
                     row.get("expect"))},
             }
             if self.shadow or row.get("shadow"):
-                queue.append_log(self.project, "would_checkpoint", job=job,
+                queue.append_log(self.project, "would_progress_check", job=job,
                                  reason=kind, percent=summary.get("percent"),
                                  percent_source=summary.get("percent_source"),
                                  eta_min=(summary.get("eta_s") or 0) / 60.0 or None,
                                  expect_min=expect_min, scan=self.state.ticks + 1,
                                  shadow=True, daemon=self.job_id)
-                self._log_skip(job, f"shadow: would_checkpoint reason={kind}")
+                self._log_skip(job, f"shadow: would_progress_check reason={kind}")
                 continue
             self.emit(event)
-            guard.audit("checkpoint", f"job={job} reason={kind}")
-            queue.append_log(self.project, "checkpoint", job=job, reason=kind,
+            guard.audit("progress_check", f"job={job} reason={kind}")
+            queue.append_log(self.project, "progress_check", job=job, reason=kind,
                              percent=summary.get("percent"), daemon=self.job_id)
             fired.append(event)
         return fired
@@ -768,7 +769,7 @@ class Daemon:
 
     def _log_skip(self, job: str, reason: str) -> None:
         try:
-            queue.append_log(self.project, "checkpoint-skip", job=job, reason=reason,
+            queue.append_log(self.project, "progress_check-skip", job=job, reason=reason,
                              daemon=self.job_id)
         except OSError:  # pragma: no cover - defensive
             pass

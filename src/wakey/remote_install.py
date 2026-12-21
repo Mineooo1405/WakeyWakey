@@ -205,7 +205,7 @@ def uninstall(host: str, *, dry_run: bool, log=print) -> int:
         return 1
 
 
-def doctor_remotes(log=print) -> list[str]:
+def doctor_remotes(log=print, *, stats: dict[str, int] | None = None) -> list[str]:
     """Probe every configured remote; return human-readable failures."""
     failures: list[str] = []
     try:
@@ -254,6 +254,8 @@ def doctor_remotes(log=print) -> list[str]:
             if local_sha and pyz_sha and local_sha != pyz_sha:
                 log(f"remote {name}: WARN server pyz differs from "
                     f"{local_pyz} (run wakey install --remote {name} to update)")
+                if stats is not None:
+                    stats["warnings"] = stats.get("warnings", 0) + 1
         except Exception as exc:  # noqa: BLE001
             line = f"remote {name}: FAIL {exc}"
             log(line)

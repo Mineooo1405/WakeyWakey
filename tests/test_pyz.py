@@ -83,16 +83,21 @@ DRIVER = textwrap.dedent("""
 """)
 
 
-def _build_pyz() -> Path:
-    pyz = REPO / "dist" / "wakey.pyz"
-    subprocess.run([sys.executable, str(REPO / "scripts" / "build_pyz.py")],
+def _build_pyz(tmp_path: Path) -> Path:
+    # Never rebuild over dist/wakey.pyz here: doctor compares that artifact
+    # with the lab copy, and a test run must not make them look different.
+    pyz = tmp_path / "wakey.pyz"
+    work = tmp_path / "build"
+    subprocess.run([sys.executable, str(REPO / "scripts" / "build_pyz.py"),
+                    "--out", str(pyz), "--work", str(work)],
                    cwd=REPO, check=True, capture_output=True, text=True)
     assert pyz.is_file()
     return pyz
 
 
 def test_pyz_accepts_the_exact_laptop_argv(tmp_path):
-    pyz = _build_pyz()
+    pyz = _build_pyz(tmp_path)
+    assert pyz != REPO / "dist" / "wakey.pyz"
     driver = tmp_path / "driver.py"
     driver.write_text(DRIVER, encoding="utf-8")
 
@@ -163,7 +168,7 @@ def test_a_server_run_pins_itself_to_a_copy_of_the_archive(tmp_path):
     """
     import hashlib
 
-    pyz = _build_pyz()
+    pyz = _build_pyz(tmp_path)
     directory = tmp_path / "home"
     directory.mkdir()
     env = {**os.environ, "WAKEY_SERVER": "1", "WAKEY_DIR": str(directory),
@@ -179,3 +184,12 @@ def test_a_server_run_pins_itself_to_a_copy_of_the_archive(tmp_path):
                            capture_output=True, text=True, timeout=120)
     assert again.returncode == 0
     assert sorted(path.name for path in directory.glob("wakey-*.pyz")) == [pinned.name]
+
+
+def test_pyz_tests_leave_dist_untouched(tmp_path):
+    dist = REPO / "dist" / "wakey.pyz"
+    before = dist.read_bytes() if dist.is_file() else None
+    built = _build_pyz(tmp_path)
+    assert built.is_file()
+    after = dist.read_bytes() if dist.is_file() else None
+    assert after == before

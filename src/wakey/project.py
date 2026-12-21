@@ -138,16 +138,19 @@ def _parse_family(name: str, raw: Any) -> dict[str, Any]:
         # than by gpus.max_concurrent.
         "max_concurrent": _as_int(raw.get("max_concurrent", 1),
                                   f"families.{name}.max_concurrent", low=1, high=64),
-        "checkpoint_at": _as_number(raw.get("checkpoint_at", 0.25),
-                                    f"families.{name}.checkpoint_at", low=0.0,
-                                    high=1.0),
+        # The wake is a progress check, not a model checkpoint.  Read the old
+        # field for existing project files and expose both names in memory.
+        "progress_check_at": _as_number(
+            raw.get("progress_check_at", raw.get("checkpoint_at", 0.25)),
+            f"families.{name}.progress_check_at", low=0.0, high=1.0),
     }
     # 0 means "no checkpoint for this family": jobs that print no progress lines
     # (pure encode/rank/BEIR passes) have no percent to wake at, and the clock
     # fallback would only duplicate container_exited.
-    if not 0.0 <= float(family["checkpoint_at"]) <= 1.0:
+    if not 0.0 <= float(family["progress_check_at"]) <= 1.0:
         raise ProjectError(
-            f"families.{name}.checkpoint_at must be 0 (checkpoint off) or in (0, 1]")
+            f"families.{name}.progress_check_at must be 0 (off) or in (0, 1]")
+    family["checkpoint_at"] = family["progress_check_at"]
     expect_min = raw.get("expect_min")
     if expect_min is not None:
         family["expect_min"] = _as_number(expect_min, f"families.{name}.expect_min",
@@ -434,9 +437,12 @@ def normalize(config: Any) -> dict[str, Any]:
         if name not in families:
             raise ProjectError(f"plans.{name} names no family")
 
-    migration = config.get("migration") or {}
+    # This section names external watcher files; accept the original key too.
+    migration = config.get("external_watcher")
+    if migration is None:
+        migration = config.get("migration") or {}
     if not isinstance(migration, dict):
-        raise ProjectError("migration must be an object")
+        raise ProjectError("external_watcher (formerly migration) must be an object")
     mode = str(migration.get("mode", "shadow"))
     if mode not in MODES:
         raise ProjectError(f"migration.mode must be one of {', '.join(MODES)}")
@@ -468,6 +474,7 @@ def normalize(config: Any) -> dict[str, Any]:
                                  DEFAULT_MIGRATION["cron_contains"], "cron_contains"),
     }
     out["migration"]["watchers"] = _parse_watchers(migration, out["migration"])
+    out["external_watcher"] = out["migration"]
 
     monitor_raw = config.get("monitor") or {}
     if not isinstance(monitor_raw, dict):
@@ -557,7 +564,8 @@ def _parse_watchers(migration: dict[str, Any], flat: dict[str, Any]) -> list[dic
 
 def watcher_list(config: dict[str, Any]) -> list[dict[str, Any]]:
     """Every queue watcher of the project, in config order."""
-    return list((config.get("migration") or {}).get("watchers") or [])
+    watchers = config.get("migration") or config.get("external_watcher") or {}
+    return list(watchers.get("watchers") or [])
 
 
 def monitor_rules(config: dict[str, Any], *, poll: float | None = None) -> dict[str, Any]:
@@ -570,7 +578,7 @@ def monitor_rules(config: dict[str, Any], *, poll: float | None = None) -> dict[
     """
     from wakey import rules as rules_mod
 
-    migration = config.get("migration") or {}
+    migration = config.get("migration") or config.get("external_watcher") or {}
     monitor_cfg = config.get("monitor") or {}
     status_file = str(migration.get("status_file") or "")
     job_log_glob = str(migration.get("job_log_glob") or "")
@@ -990,7 +998,15 @@ def load(path: Path | str) -> dict[str, Any]:
 
 def save(path: Path | str, config: dict[str, Any]) -> Path:
     target = Path(path)
-    text = json.dumps(normalize(config), indent=2, sort_keys=False) + "\n"
+    normalized = normalize(config)
+    # ``migration`` is a read-only compatibility alias.  New files use the
+    # accurate canonical name and do not carry two copies of the same section.
+    serialized = {key: value for key, value in normalized.items() if key != "migration"}
+    serialized["families"] = {
+        name: {key: value for key, value in entry.items() if key != "checkpoint_at"}
+        for name, entry in normalized["families"].items()
+    }
+    text = json.dumps(serialized, indent=2, sort_keys=False) + "\n"
     tmp = target.with_name(target.name + ".tmp")
     tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, target)

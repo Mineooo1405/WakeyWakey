@@ -1086,13 +1086,13 @@ def test_checkpoint_records_a_would_checkpoint_at_a_quarter_in_shadow_mode(tmp_p
         "\n".join(step_line(step) for step in (10, 200, 400)) + "\n", encoding="utf-8")
     inst = make_checkpoint(cfg, tmp_path)
     inst.tick()
-    logged = [line for line in log_rows() if line["action"] == "would_checkpoint"]
+    logged = [line for line in log_rows() if line["action"] == "would_progress_check"]
     assert len(logged) == 1
     assert logged[0]["job"] == "dense-e_both_s0" and logged[0]["reason"] == "pace"
     assert logged[0]["percent"] == pytest.approx(26.666, rel=1e-3)
     assert logged[0]["percent_source"] == "steps"
     inst.tick()
-    assert len([line for line in log_rows() if line["action"] == "would_checkpoint"]) == 1
+    assert len([line for line in log_rows() if line["action"] == "would_progress_check"]) == 1
 
 
 def test_checkpoint_wakes_at_once_when_the_loss_is_nan(tmp_path):
@@ -1102,7 +1102,7 @@ def test_checkpoint_wakes_at_once_when_the_loss_is_nan(tmp_path):
     emitted: list[dict] = []
     inst = make_checkpoint(cfg, tmp_path, shadow=False, emitted=emitted)
     inst.tick()
-    events = [event for event in emitted if event.get("rule") == "checkpoint"]
+    events = [event for event in emitted if event.get("rule") == "progress_check"]
     assert len(events) == 1
     assert events[0]["label"] == "nan_loss"
     assert events[0]["job_name"] == "e_both_s0"
@@ -1119,7 +1119,7 @@ def test_checkpoint_skips_smoke_jobs_and_short_expectations(tmp_path):
     for name in ("smoke_x", "e_both_s1"):
         (tmp_path / f"{name}.log").write_text(step_line(1400) + "\n", encoding="utf-8")
     make_checkpoint(cfg, tmp_path).tick()
-    assert [line for line in log_rows() if line["action"] == "would_checkpoint"] == []
+    assert [line for line in log_rows() if line["action"] == "would_progress_check"] == []
 
 
 def test_checkpoint_falls_back_to_the_clock_without_a_progress_regex(tmp_path):
@@ -1128,7 +1128,7 @@ def test_checkpoint_falls_back_to_the_clock_without_a_progress_regex(tmp_path):
     data = {**data, "started_at": daemon._wall_clock() - 1000.0}
     queue.write_row(data)
     make_checkpoint(cfg, tmp_path).tick()
-    logged = [line for line in log_rows() if line["action"] == "would_checkpoint"]
+    logged = [line for line in log_rows() if line["action"] == "would_progress_check"]
     assert len(logged) == 1
     assert logged[0]["percent_source"] == "clock"
     assert logged[0]["reason"] == "pace"
@@ -1149,7 +1149,7 @@ def test_checkpoint_fires_at_the_family_fraction(tmp_path):
         "\n".join(step_line(step) for step in (10, 150, 151)) + "\n", encoding="utf-8")
     emitted: list[dict] = []
     make_checkpoint(cfg, tmp_path, shadow=False, emitted=emitted).tick()
-    events = [event for event in emitted if event.get("rule") == "checkpoint"]
+    events = [event for event in emitted if event.get("rule") == "progress_check"]
     assert len(events) == 1
     assert events[0]["evidence"]["percent"] == pytest.approx(10.07, rel=1e-3)
     assert events[0]["evidence"]["step"] == 151.0
@@ -1504,7 +1504,7 @@ def test_closing_a_row_stores_the_exit_code_and_the_wall_time(tmp_path):
 def test_a_family_with_checkpoint_off_never_wakes_at_a_fraction(tmp_path):
     """checkpoint_at 0 = no progress line to wake at: only container_exited wakes."""
     cfg = checkpoint_config(tmp_path)
-    cfg["families"]["default"]["checkpoint_at"] = 0.0
+    cfg["families"]["default"]["progress_check_at"] = 0.0
     running_row()
     (tmp_path / "e_both_s0.log").write_text(
         "\n".join(step_line(step) for step in (10, 200, 400)) + "\n", encoding="utf-8")
@@ -1512,7 +1512,7 @@ def test_a_family_with_checkpoint_off_never_wakes_at_a_fraction(tmp_path):
     inst = make_checkpoint(cfg, tmp_path, emitted=emitted)
     inst.tick()
     assert emitted == []
-    assert [line for line in log_rows() if line["action"] == "would_checkpoint"] == []
+    assert [line for line in log_rows() if line["action"] == "would_progress_check"] == []
 
 
 # -- v8: container stdout, docker events, two watchers, shared episodes ------
@@ -1547,7 +1547,7 @@ def test_progress_falls_back_to_container_stdout_for_an_adopted_job():
     ])
     inst = make(cfg, docker=docker)
     inst.tick()
-    logged = [line for line in log_rows() if line["action"] == "would_checkpoint"]
+    logged = [line for line in log_rows() if line["action"] == "would_progress_check"]
     assert len(logged) == 1, logged
     assert logged[0]["job"] == "dense-adopted-es750c_s0"
     assert logged[0]["percent"] == pytest.approx(32.0, rel=1e-3)
@@ -1644,10 +1644,10 @@ def test_a_restart_does_not_repeat_a_checkpoint(tmp_path):
                              if (tmp_path / path.rsplit("/", 1)[-1]).is_file() else "")
 
     build("d-first").tick()
-    first = [line for line in log_rows() if line["action"] == "would_checkpoint"]
+    first = [line for line in log_rows() if line["action"] == "would_progress_check"]
     assert len(first) == 1
     build("d-second").tick()
-    second = [line for line in log_rows() if line["action"] == "would_checkpoint"]
+    second = [line for line in log_rows() if line["action"] == "would_progress_check"]
     assert len(second) == 1, "a restarted daemon repeated the same checkpoint"
 
 

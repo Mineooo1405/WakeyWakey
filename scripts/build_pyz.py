@@ -70,8 +70,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-server-guard", action="store_true",
                         help="explicitly disable the server guard (never for the lab)")
     parser.add_argument("--out", default=str(TARGET), help="output zipapp path")
+    parser.add_argument("--work", default=str(BUILD),
+                        help="staging directory (default build/pyz; tests use their temp dir)")
     args = parser.parse_args(argv)
-    target = build(Path(args.out), guard=not args.no_server_guard)
+    target = build(Path(args.out), guard=not args.no_server_guard, work=Path(args.work))
     print(target)
     print(f"  {target.stat().st_size} bytes")
     print(f"  server guard: {'off (explicit --no-server-guard)' if args.no_server_guard else 'on'}")

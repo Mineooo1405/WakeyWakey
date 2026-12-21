@@ -40,7 +40,7 @@ laptop                                    lab (optional, over ssh)
 | daemon, shadow mode (decisions only) | running on the lab since 2026-12-14 16:34Z, replacing the smoke-only daemon | 2026-12-12 … 12-14 shadow logs, `tests/test_daemon.py` |
 | daemon, smoke-only (launches family `smoke`) | working | 3 smoke jobs launched, woke and removed 2026-12-14 05:05–05:09Z (events #132–#134), `tests/test_daemon.py` |
 | daemon, live (GPU jobs, plan gate) | planned | no launch path for GPU families yet |
-| mid-job `checkpoint` rule | working (tested, no live wake yet) | `tests/test_checkpoint.py`, replay of recorded logs |
+| mid-job `progress_check` rule (old `checkpoint` name still read) | working (tested, no live wake yet) | `tests/test_checkpoint.py`, replay of recorded logs |
 | journal, MCP tools, playbooks | working | `tests/test_journal.py`, `tests/test_mcp*.py`, `tests/test_playbook.py` |
 | delivery to a non-dsh agent (MCP + Stop hook) | working, measured | `docs/copilot-delivery-results.md` |
 | local job survives the app closing | no (by design) | one `lost` wake on the next start |

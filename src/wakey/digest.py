@@ -434,7 +434,7 @@ def _monitor_headline(event: dict[str, Any]) -> str:
     if rule == "results_ready":
         globs = ", ".join(_one_line(g, 80) for g in (evidence.get("globs") or []))
         return f"[wakey] results_ready: {evidence.get('count')} new file(s) under {globs}"
-    if rule == "checkpoint":
+    if rule in ("progress_check", "checkpoint"):  # old persisted events still render
         data = evidence or {}
         job = _one_line(data.get("job") or event.get("job_name") or "", 60)
         if str(event.get("label") or "") == "nan_loss":
@@ -464,7 +464,7 @@ def _monitor_headline(event: dict[str, Any]) -> str:
         source = ""
         if data.get("percent_source") == "clock":
             source = " [from expect_min]"
-        return (f"[wakey] checkpoint {job or '?'}: {share}{steps}{loss}{eta}"
+        return (f"[wakey] progress_check {job or '?'}: {share}{steps}{loss}{eta}"
                 f"{estimate}{source}")
     return f"[wakey] {rule}: {_one_line(event.get('label') or '')}".rstrip()
 

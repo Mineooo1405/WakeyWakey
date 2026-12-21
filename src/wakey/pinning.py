@@ -10,15 +10,23 @@ from __future__ import annotations
 
 import os
 import time
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import state
-from .util import pid_alive, read_json
+from . import events, state
+from .util import pid_alive, read_json, write_json
 
 PLUGIN_STATE_FILE = "wakey-plugin-state.json"
 LIVE_SNAPSHOT_MAX_AGE_S = 15.0
 WORKSPACE_TARGET_PREFIX = "workspace:"
+REGISTRATIONS_FILE = "registrations.json"
+REGISTRATION_FILE = ".wakey/session.json"
+
+
+class RegistrationError(RuntimeError):
+    """A registration was refused; nothing was written."""
 
 
 def normalize_workspace(path: Any) -> str:
@@ -140,3 +148,124 @@ def check_pin(project: str, session: str, *, force: bool = False,
         return True, f"session {session} is live at project workspace {workspace}"
     return True, (f"--force: skipped liveness/workspace checks for {session}"
                   + (f" (recorded cwd {cwd})" if cwd else ""))
+
+
+def _registration_paths(home: Path, workspace: str) -> tuple[Path, Path]:
+    root = Path(home)
+    return root / REGISTRATIONS_FILE, Path(workspace) / REGISTRATION_FILE
+
+
+def previous_session(project: str, *, home: Path | None = None) -> str:
+    """The current project owner before a self-registration replaces it."""
+    root = Path(home) if home is not None else state.home()
+    try:
+        raw_pins = read_json(root / "session-pins.json", {}) or {}
+        pin = decode_pin(raw_pins.get(project)) if isinstance(raw_pins, dict) else None
+    except (OSError, ValueError):
+        pin = None
+    try:
+        raw_index = read_json(root / REGISTRATIONS_FILE, {}) or {}
+        entry = raw_index.get(project) if isinstance(raw_index, dict) else None
+        workspace = entry.get("workspace") if isinstance(entry, dict) else None
+        if not isinstance(workspace, str) or not workspace.strip():
+            try:
+                raw_state = read_json(root / PLUGIN_STATE_FILE, {}) or {}
+                known = raw_state.get("workspaces") if isinstance(raw_state, dict) else None
+                workspace = known.get(project) if isinstance(known, dict) else None
+            except (OSError, ValueError):
+                workspace = None
+        if isinstance(workspace, str) and workspace.strip():
+            raw = read_json(Path(workspace) / REGISTRATION_FILE, {}) or {}
+            if (isinstance(raw, dict) and raw.get("project") == project
+                    and isinstance(raw.get("session"), str) and raw["session"].strip()):
+                return raw["session"].strip()
+    except (OSError, ValueError):
+        pass
+    if pin and pin.get("session"):
+        return str(pin["session"])
+    try:
+        raw_state = read_json(root / PLUGIN_STATE_FILE, {}) or {}
+        routes = raw_state.get("routes") if isinstance(raw_state, dict) else None
+        route = routes.get(project) if isinstance(routes, dict) else None
+        if isinstance(route, dict) and isinstance(route.get("session"), str):
+            return route["session"].strip()
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
+@contextmanager
+def _state_home(home: Path | None):
+    if home is None:
+        yield
+        return
+    old = os.environ.get(state.ENV_HOME)
+    os.environ[state.ENV_HOME] = str(home)
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop(state.ENV_HOME, None)
+        else:
+            os.environ[state.ENV_HOME] = old
+
+
+def register(project: str, session: str | None = None, *,
+             data: dict[str, Any] | None = None, now: float | None = None,
+             home: Path | None = None) -> dict[str, Any]:
+    """Register this live session for *project* in its own workspace.
+
+    The workspace and session come from the plugin's fresh live snapshot; the
+    caller's current directory is not trusted.  A replacement writes an
+    explicit notice for the previous session, but project wakes are routed by
+    the new registration alone.
+    """
+    root = Path(home) if home is not None else state.home()
+    project = str(project or "").strip()
+    session = str(session if session is not None else os.environ.get(state.ENV_SESSION, "")).strip()
+    if not project:
+        raise RegistrationError("project is required")
+    if not session:
+        raise RegistrationError(f"session is required (set {state.ENV_SESSION} or pass --session)")
+    if data is None:
+        try:
+            loaded = read_json(root / PLUGIN_STATE_FILE, {}) or {}
+            data = loaded if isinstance(loaded, dict) else {}
+        except (OSError, ValueError) as err:
+            raise RegistrationError(f"cannot read plugin live snapshot: {err}") from err
+    ok, reason = check_pin(project, session, data=data, now=now, home=root)
+    if not ok:
+        raise RegistrationError(reason)
+    workspace = recorded_workspace(project, data)
+    if not workspace or not Path(workspace).is_dir():
+        raise RegistrationError(f"project {project} workspace {workspace!r} is not a directory")
+    try:
+        index_path, session_path = _registration_paths(root, workspace)
+        try:
+            index = read_json(index_path, {}) or {}
+        except (OSError, ValueError):
+            index = {}
+        if not isinstance(index, dict):
+            index = {}
+        replaced = previous_session(project, home=root)
+        stamp = datetime.fromtimestamp(time.time() if now is None else now,
+                                       timezone.utc).isoformat()
+        write_json(session_path, {"project": project, "session": session,
+                                  "workspace": workspace, "registered_at": stamp})
+        index[project] = {"session": session, "workspace": workspace, "registered_at": stamp}
+        write_json(index_path, index)
+    except OSError as err:
+        raise RegistrationError(f"cannot write registration: {err}") from err
+    notice = None
+    if replaced and replaced != session:
+        digest = (f"[wakey] session_replaced: project {project} is now registered to {session}; "
+                  f"session {replaced} is retired. Do not handle project wakes from this session.")
+        with _state_home(root if home is not None else None):
+            notice = events.append_stream(
+                "session", "monitor", rule="session_replaced", label="session_replaced",
+                session=replaced, project=project, target=f"session:{replaced}", digest=digest,
+                replaced_by=session,
+            )
+    return {"project": project, "session": session, "workspace": workspace,
+            "file": str(session_path), "index": str(index_path), "replaced": replaced,
+            "notice_seq": notice.get("seq") if notice else None}

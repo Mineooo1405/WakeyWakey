@@ -760,6 +760,17 @@ export class WakeyBridge {
       && this.state.routes[project] && typeof this.state.routes[project].session === 'string'
       ? this.state.routes[project].session : ''
     if (project) {
+      // Self-registration in <workspace>/.wakey/session.json is authoritative
+      // over the old manual pin. Only another registration can displace it;
+      // when the registered session is offline its events are held.
+      const registration = this._registration(project)
+      if (registration) {
+        if (normalizeWorkspacePath(registration.workspace) !== wanted) return null
+        const registered = this._registeredSession(project, live)
+        if (!registered) return null
+        this._rememberRoute(project, registered, 'registration')
+        return registered
+      }
       const pin = this._loadPins()[project]
       if (pin) {
         const id = this._pinnedSession(project, pin, live, wanted)
@@ -858,6 +869,52 @@ export class WakeyBridge {
       return null // a forced pin cannot override the absence of an agent
     }
     return id
+  }
+
+  /** The self-registration index lives beside the other host state. */
+  _registrationIndex() {
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(this.home, 'registrations.json'), 'utf8'))
+      return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+    } catch {
+      return {}
+    }
+  }
+
+  /**
+   * Read <workspace>/.wakey/session.json. The index only points at the
+   * workspace; the file in that workspace remains the authority.
+   */
+  _registration(project) {
+    const index = this._registrationIndex()[project]
+    let workspace = index && typeof index.workspace === 'string' ? index.workspace : ''
+    if (!workspace && this.state.workspaces && typeof this.state.workspaces[project] === 'string') {
+      workspace = this.state.workspaces[project]
+    }
+    if (!workspace) return null
+    const file = path.join(workspace, '.wakey', 'session.json')
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
+      if (!raw || raw.project !== project || typeof raw.session !== 'string'
+        || !raw.session.trim()) return null
+      return { session: raw.session.trim(), workspace, file }
+    } catch {
+      return null
+    }
+  }
+
+  /** A registration is valid only for the live session in the registering workspace. */
+  _registeredSession(project, live) {
+    const registration = this._registration(project)
+    if (!registration) return null
+    const entry = live.find((session) => session.id === registration.session)
+    if (!entry || typeof entry.cwd !== 'string'
+      || normalizeWorkspacePath(entry.cwd) !== normalizeWorkspacePath(registration.workspace)) {
+      this._logPinHeld(project, registration.session,
+        'registered session is not live in its workspace')
+      return null
+    }
+    return registration.session
   }
 
   _logPinHeld(project, pin, reason = 'session is not live') {
@@ -987,12 +1044,13 @@ export class WakeyBridge {
 
   _sessionForProject(project, rows = []) {
     const sessions = typeof this.listSessions === 'function' ? this.listSessions() : []
-    const live = new Set((Array.isArray(sessions) ? sessions : [])
+    const liveList = (Array.isArray(sessions) ? sessions : [])
       .filter((session) => session && typeof session.id === 'string')
-      .map((session) => session.id))
+    const live = new Set(liveList.map((session) => session.id))
+    const registration = this._registration(project)
+    if (registration) return this._registeredSession(project, liveList) || ''
     const pin = this._loadPins()[project]
     if (pin) {
-      const liveList = Array.isArray(sessions) ? sessions : []
       return this._pinnedSession(project, pin, liveList) || ''
     }
     const route = this.state.routes && this.state.routes[project]
@@ -1267,12 +1325,18 @@ export class WakeyBridge {
       this._ack(session, batch, { jobs: new Set(), notes: [] })
       return
     }
-    // A failure wake also carries the successes held for that project.
+    // A real failure wake also carries the successes held for that project,
+    // but only when this session owns the project route. A redelivery to a
+    // retired session is not a project wake and must never release the hold.
     const heldTables = []
-    const batchProjects = new Set(batch
+    const batchProjects = new Set(batch.filter((event) => String(event.rule || '') !== 'redeliver'
+      && String(event.rule || '') !== 'session_replaced')
       .map((event) => (typeof event.project === 'string' ? event.project : ''))
       .filter(Boolean))
     for (const project of batchProjects) {
+      const waiting = Array.isArray(this.state.held[project]) ? this.state.held[project] : []
+      if (waiting.length === 0) continue
+      if (this._sessionForProject(project, waiting) !== session) continue
       const rows = this._releaseHeldRows(project)
       if (rows.length === 0) continue
       const table = this._renderHeldTable(rows)
@@ -1429,7 +1493,14 @@ export class WakeyBridge {
       parts.push([...jobless]
         .map((name) => `For job-less wakes: call wakey_note with job="${name}".`).join('\n'))
     }
-    return { text: parts.join('\n\n'), jobs, notes, attempts: attemptsUsed,
+    let text = parts.join('\n\n')
+    // Put the recipient before the trailing instruction. Prefixes and closing
+    // instructions stay byte-for-byte compatible for existing agents/tests.
+    const closing = text.lastIndexOf('\n\n')
+    text = closing >= 0
+      ? `${text.slice(0, closing)}\n\nto: ${session}${text.slice(closing)}`
+      : `${text}\n\nto: ${session}`
+    return { text, jobs, notes, attempts: attemptsUsed,
       attemptsTotal: totalsUsed, delivered: blocks.length }
   }
 
@@ -1441,7 +1512,9 @@ export class WakeyBridge {
     this.state.delivered = this.state.delivered.slice(-DELIVERED_KEEP)
     for (const event of batch) {
       const project = typeof event.project === 'string' ? event.project : ''
-      if (project) this._rememberRoute(project, session, 'delivered')
+      if (project && !['redeliver', 'session_replaced'].includes(String(event.rule || ''))) {
+        this._rememberRoute(project, session, 'delivered')
+      }
     }
     const now = this.now()
     for (const key of composed.attempts || []) {

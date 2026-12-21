@@ -23,6 +23,8 @@ TREND_POINTS = 10
 FIRST_WAKE_PERCENT = 25.0
 MIN_EXPECT_MIN = 30.0
 PROGRESS_GROUPS = ("step", "loss", "step_s", "peak", "elapsed", "total")
+STANDARD_PROGRESS_RE = re.compile(
+    r"\bWAKEY\s+step=(?P<step>\d+)\s+total=(?P<total>\d+)\s+loss=(?P<loss>[^\s]+)")
 
 # "… steps=1500", "schedule steps 1500", "steps: 750". A header may print the
 # *schedule* length while the job stops early (es750c: schedule 1500, stop-at
@@ -103,6 +105,8 @@ def _number(value: str | None) -> float | None:
 
 def parse_points(lines: Iterable[str], pattern: "re.Pattern[str] | None") -> list[dict[str, Any]]:
     """Every matching log line becomes a point; the last MAX_POINTS are kept."""
+    if pattern is None:
+        pattern = STANDARD_PROGRESS_RE
     if pattern is None:
         return []
     points: list[dict[str, Any]] = []

@@ -48,12 +48,14 @@ def test_defaults_fill_the_whole_file():
     assert config["disk"] == {"min_free_gb": 50.0, "headroom": 1.5}
     assert config["families"] == {"default": {"timeout_min": 60, "output_gb": 5.0,
                                               "max_concurrent": 1,
+                                              "progress_check_at": 0.25,
                                               "checkpoint_at": 0.25}}
     assert config["default_family"] == "default"
     assert config["family_match"] == []
     assert config["plans"] == {}
     assert config["migration"]["mode"] == "shadow"
     assert config["migration"]["cron_contains"] == "watcher_guard.sh"
+    assert config["external_watcher"] == config["migration"]
     assert config["container"]["legacy_patterns"] == []
 
 
@@ -205,7 +207,8 @@ def test_a_family_carries_its_own_checkpoint_fraction_and_expected_wall_time():
         "both": {"timeout_min": 3300, "output_gb": 40, "checkpoint_at": 0.10,
                  "expect_min": 1633},
     }, "default_family": "qf"})
-    assert config["families"]["qf"]["checkpoint_at"] == 0.25   # the default fraction
+    assert config["families"]["qf"]["checkpoint_at"] == 0.25   # legacy alias of the default fraction
+    assert config["families"]["qf"]["progress_check_at"] == 0.25
     assert config["families"]["both"]["checkpoint_at"] == 0.10
     assert config["families"]["both"]["expect_min"] == 1633.0
     # 0 is a real value: "this family has no checkpoint" (no progress lines), so a
@@ -216,7 +219,7 @@ def test_a_family_carries_its_own_checkpoint_fraction_and_expected_wall_time():
     with pytest.raises(project.ProjectError) as caught:
         project.normalize({**DENSE, "families": {
             "qf": {"timeout_min": 120, "output_gb": 10, "checkpoint_at": 1.5}}})
-    assert "checkpoint_at must be" in str(caught.value)
+    assert "progress_check_at must be" in str(caught.value)
 
 
 def test_family_match_names_the_family_of_a_watcher_launched_job():
@@ -565,3 +568,37 @@ def test_source_has_no_hard_coded_container_prefixes():
             if match:
                 offenders.append(f"{path.name}: {literal} at {match.start()}")
     assert offenders == []
+
+
+def test_external_watcher_is_the_new_name_and_legacy_migration_is_still_read(tmp_path):
+    legacy = project.normalize(DENSE)
+    assert legacy["external_watcher"]["mode"] == "shadow"
+    raw = {key: value for key, value in DENSE.items() if key != "migration"}
+    raw["external_watcher"] = {
+        "mode": "shadow", "status_file": "/runlogs/queue_status.tsv",
+        "watcher_pid_file": "/runlogs/watcher.pid",
+    }
+    current = project.normalize(raw)
+    assert current["external_watcher"]["status_file"] == "/runlogs/queue_status.tsv"
+    assert current["external_watcher"] == current["migration"]
+    assert project.watcher_list(current)[0]["watcher_pid_file"] == "/runlogs/watcher.pid"
+    saved = project.save(tmp_path / "wakey.project.json", current)
+    text = saved.read_text(encoding="utf-8")
+    assert '"external_watcher"' in text and '"migration"' not in text
+    loaded = project.load(saved)
+    assert loaded["external_watcher"]["watcher_pid_file"] == "/runlogs/watcher.pid"
+
+
+def test_progress_check_at_is_canonical_and_checkpoint_at_is_still_read(tmp_path):
+    old = project.normalize({**DENSE, "families": {
+        "qf": {"timeout_min": 120, "output_gb": 10, "checkpoint_at": 0.10}}})
+    assert old["families"]["qf"]["progress_check_at"] == 0.10
+    assert old["families"]["qf"]["checkpoint_at"] == 0.10
+    new = project.normalize({**DENSE, "families": {
+        "qf": {"timeout_min": 120, "output_gb": 10, "progress_check_at": 0.40}}})
+    assert new["families"]["qf"]["progress_check_at"] == 0.40
+    saved = project.save(tmp_path / "wakey.project.json", new)
+    text = saved.read_text(encoding="utf-8")
+    assert '"progress_check_at": 0.4' in text and '"checkpoint_at"' not in text
+    loaded = project.load(saved)
+    assert loaded["families"]["qf"]["progress_check_at"] == 0.40

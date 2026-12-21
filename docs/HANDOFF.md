@@ -3,6 +3,15 @@
 Verified read-only on 2026-12-21 12:15 local (Asia/Seoul). Details live in the linked files;
 this page only says where things stand.
 
+**Offline changes after the deployed state below (not deployed):** redelivery no longer
+releases held successes; live-workspace self-registration (`wakey_register` /
+`wakey register --project`) and recipient lines in wakes; pin/live-session guard and killed/
+oom_killed labels (already committed in `e16e380`/`ba12bcf`); canonical `external_watcher`
+and `progress_check`/`progress_check_at` with old keys read; standard `WAKEY step=...` line;
+`wakey journal note`; command help/project-init/doctor summary tickets; pyz tests no longer
+rebuild `dist`; mock-project report-only plan in [mock-project-plan.md](mock-project-plan.md).
+The app restart and DenseAnalysis-dependent deployment are still frozen.
+
 ## Deployed state
 
 - **Lab daemon**: `d20261216-130126-70b8`, pid 12082, mode `shadow` (decisions only, no
@@ -41,17 +50,15 @@ The status table in [README.md](../README.md) is authoritative; one line each:
   replaces the smoke-only daemon since 2026-12-14 16:34Z. GPU job launches by the daemon are
   **planned**, not implemented (no live path; plan gate only in `project validate`).
 - **By design**: a local job does not outlive the app (one `lost` wake on next start).
-- **Not active**: mid-job checkpoints wake only in shadow. `tests/test_pyz.py` rebuilds
-  `dist/wakey.pyz`, so a pytest run makes doctor warn that the server pyz differs until
-  `wakey install --remote lab --upload-only` is run.
+- **Not active**: mid-job progress checks wake only in shadow. The pyz test rebuild ticket is
+  fixed offline: tests build under their `tmp_path` and leave `dist/wakey.pyz` untouched.
 
 ## Open tickets and pending decisions
 
 - [known-issues.md](known-issues.md): (1) PowerShell strips quotes in `python -c` — agent-side,
   write script files; (2) plugin lock files accumulate (`wakey-plugin.lock.*`) — harmless, no
-  cleaner yet (`wakey gc-locks` later via `tools\recycle.ps1`); (3) 10 `--help` mismatches
-  (list in the file); (4) freeze cleanup tickets: `test_pyz.py` rebuilds dist in place; doctor
-  does not count the remote pyz WARN in its summary.
+  cleaner yet (`wakey gc-locks` later via `tools\recycle.ps1`). The `--help`, journal-note,
+  pyz-test-rebuild and doctor-summary tickets are fixed offline (pending deployment).
 - Decisions: [2026-12-14](decisions/2026-12-14.md) (plan-order shadow rows, `wakey_note` for
   remote jobs, phase 3b smoke-only dispatch + mount validation, family `es750c`, row status
   `unknown`, restart-gap reconcile/cursor), [2026-12-15](decisions/2026-12-15.md) (14 misrouted
