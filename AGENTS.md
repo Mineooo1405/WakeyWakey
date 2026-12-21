@@ -10,6 +10,31 @@ this repository. They are not style advice.
 - A wake that reaches this WakeyWakey session by mistake: report its seq and do
   nothing else. Do not deliver, redeliver, note, or act on it; wait for the user.
 
+## Project-agent wake registration
+
+These rules apply when this agent is working in another WakeyWakey-managed project
+workspace (for example DenseAnalysis), not only in this repository.
+
+- At the start of a session in a managed project, register your **own** session for
+  exactly that project: call `wakey_register(project="<project>")` (or run
+  `wakey register --project <project>`). The call must come from the live session
+  whose `DSH_SESSION_ID` and cwd match the project workspace. Never register a
+  different session and never copy another session id from the user prompt.
+- Registration is live-session based. Only the newest registered live session in
+  the project workspace owns the project wakes; an older registration is retired.
+  If a retired session is reopened, it must register again before acting.
+- Every wake includes `to: <session id>`. Act only when that id is your own live
+  session id and the registration still names you for the project. If a wake is
+  addressed to another session, conflicts with your registration, or says
+  `session_replaced`, do not handle it: report its seq and wait for the user.
+- Do not hand-edit `.wakey/session.json` or the pin file to bypass a refused
+  registration. A refusal means the plugin's live snapshot and workspace checks
+  did not match; report the reason. `--force` is only for explicit user-directed
+  pin overrides and never permits pinning the WakeyWakey session elsewhere.
+- Project wakes remain owned by the current registration even while that session
+  is offline: its events are held, not reassigned to another live session.
+  Redelivery to an old session does not transfer ownership or release holds.
+
 ## Why these rules exist
 
 On 2026-12-09, between ~14:37 and ~14:42, most of `C:\Users\Minh` was deleted while a

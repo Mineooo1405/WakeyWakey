@@ -420,7 +420,7 @@ lists what is currently held.
 
 ## e. MCP tools for the agent
 
-Seven tools, served by `wakey mcp` (stdio). Locally they read `.wakey/`; with
+Eight tools, served by `wakey mcp` (stdio). Locally they read `.wakey/`; with
 `wakey mcp --remote lab --consumer <name>` they read the server stream over ssh with a per-consumer
 cursor in `.wakey/mcp-cursors.json`.
 
@@ -433,9 +433,17 @@ cursor in `.wakey/mcp-cursors.json`.
 | `wakey_status` | `job_id`, `chain`, `project` | `wakey_status(project="dense")` |
 | `wakey_cancel` | `job_id` (required), `reason`, `project` | `wakey_cancel(job_id="dense-20261214-0436-e809", reason="queued by mistake")` |
 | `wakey_note` | `job` (required), `text` (required), `seq` | `wakey_note(job="es750_s0", text="exit 0 at 375 steps; loss 2.44; next: encode 375 checkpoint")` |
+| `wakey_register` | `project` (required) | `wakey_register(project="dense")` |
 
 `wakey_submit` defaults to `dry_run: true` — pass `false` only after the user approved the submit.
 A submit without an approved plan for a GPU family is refused with exit 3.
+
+`wakey_register(project=...)` (CLI: `wakey register --project PROJECT`) registers the calling
+live DSH session from the plugin's fresh snapshot, provided its id and cwd match the project
+workspace. It writes `<workspace>/.wakey/session.json`, makes that session the project's only
+recipient, and notifies the replaced session (`session_replaced`). Offline registrants keep
+their wakes held. Every delivered wake ends with `to: <session id>`; a session must act only on
+wakes addressed to its own live id and current registration.
 
 ### The loop
 
