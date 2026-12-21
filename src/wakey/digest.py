@@ -149,11 +149,12 @@ _EXCEPTION_RE = re.compile(
 # Playbooks match on these labels, never on the rule name; anything unlisted is
 # report-only.  Order matters: the first pattern that hits wins.
 FAILURE_LABELS = ("import_error", "missing_file", "hf_offline_cache_miss", "oom",
-                  "cuda_error", "shape_mismatch", "nan_loss", "exception",
-                  "unknown_failure")
+                  "oom_killed", "killed", "cuda_error", "shape_mismatch", "nan_loss",
+                  "exception", "unknown_failure")
 FAILURE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("oom", re.compile(r"(cuda out of memory|outofmemoryerror|\bout of memory\b|"
-                       r"\bkilled\b|memoryerror)", re.I)),
+                       r"memoryerror)", re.I)),
+    ("killed", re.compile(r"\bkilled\b", re.I)),
     ("hf_offline_cache_miss", re.compile(
         r"(localentrynotfounderror|offline mode is enabled|hf_hub_offline|"
         r"(huggingface|couldn'?t connect|could not connect).*(offline|cache|connect))", re.I)),
@@ -183,7 +184,8 @@ def classify_failure(lines: list[Any] | None) -> str:
 
 
 
-def failure_label(exit_code: Any, lines: list[Any] | None) -> str:
+def failure_label(exit_code: Any, lines: list[Any] | None, *,
+                  oom_killed: bool = False) -> str:
     """Label for a finished run; a clean exit is ``completed`` and is never classified.
 
     Only a non-zero (or unknown) exit may carry a failure label: an exit-0 log
@@ -196,7 +198,13 @@ def failure_label(exit_code: Any, lines: list[Any] | None) -> str:
         code = None
     if code == 0:
         return "completed"
+    if oom_killed:
+        return "oom_killed"
     label = classify_failure(lines)
+    if label == "unknown_failure" and code == 137:
+        # 128 + SIGKILL.  Docker's OOMKilled flag is the only evidence that
+        # separates an OOM kill from any other SIGKILL; without it say killed.
+        return "killed"
     if code is None and label == "unknown_failure":
         # No exit code and no failure pattern: the outcome is unknown, not a
         # failure.  ``unknown_failure`` would tell the agent (and playbooks) a

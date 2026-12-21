@@ -612,6 +612,30 @@ def test_container_exited_reports_nonzero_exit_code() -> None:
     mon.tick()
     assert len(emitted) == 1
     assert emitted[0]["evidence"]["exit_code"] == 137
+    assert emitted[0]["label"] == "killed"
+    assert "[killed]:" in emitted[0]["digest"].splitlines()[0]
+
+
+def test_container_exited_uses_docker_oomkilled_flag() -> None:
+    docker = FakeDocker()
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(docker, clock, emitted)
+    docker.names = ["da_run"]
+    docker.inspect["da_run"] = inspect_line()
+    clock.now = BASE
+    mon.tick()
+    docker.names = []
+    docker.inspect["da_run"] = inspect_line(
+        running=False, status="exited", exit_code=137, oom=True,
+        finished=started_at(BASE + 60.0))
+    clock.now = BASE + 60.0
+    mon.tick()
+    exited = [event for event in emitted if event.get("rule") == "container_exited"]
+    assert len(exited) == 1
+    assert exited[0]["label"] == "oom_killed"
+    assert exited[0]["evidence"]["oom_killed"] is True
+    assert "[oom_killed]:" in exited[0]["digest"].splitlines()[0]
 
 
 def test_container_exited_classifies_the_failure_from_the_scan() -> None:

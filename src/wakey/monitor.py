@@ -201,11 +201,12 @@ def resolve_finished(container: str, job: str, *,
 
     def _out(exit_code: int | None, state: str, source: str, *, label: str | None = None,
              exit_source: str = "", note: str = "", used_scan: list[str] | None = None,
-             time_utc: str = "", duration_s: float | None = None) -> dict[str, Any]:
+             time_utc: str = "", duration_s: float | None = None,
+             oom_killed: bool = False) -> dict[str, Any]:
         used = list(base_scan if used_scan is None else used_scan)
         return {"exit_code": exit_code, "state": state,
                 "label": label if label is not None
-                else digest.failure_label(exit_code, used),
+                else digest.failure_label(exit_code, used, oom_killed=oom_killed),
                 "source": source, "exit_source": exit_source, "scan": used,
                 "note": note, "status_time_utc": time_utc, "duration_s": duration_s}
 
@@ -223,12 +224,14 @@ def resolve_finished(container: str, job: str, *,
                         note=str(evidence.get("note") or ""),
                         used_scan=list(event.get("log_scan") or base_scan),
                         time_utc=str(evidence.get("status_time_utc") or ""),
-                        duration_s=_as_float(evidence.get("duration_s")))
+                        duration_s=_as_float(evidence.get("duration_s")),
+                        oom_killed=evidence.get("oom_killed") is True)
 
     if info is not None:
         code = _as_int(info.get("exit_code"))
         if code is not None:
-            return _out(code, str(info.get("status") or "exited"), "docker inspect")
+            return _out(code, str(info.get("status") or "exited"), "docker inspect",
+                        oom_killed=info.get("oom_killed") is True)
 
     if die_code is not None:
         return _out(int(die_code), "exited", _source("docker events die"),
@@ -1774,6 +1777,8 @@ class Monitor:
                         "started_at": info.get("started_at"),
                         "finished_at": info.get("finished_at"),
                         "source": resolved["source"]}
+            if info.get("oom_killed"):
+                evidence["oom_killed"] = True
             if resolved["exit_source"]:
                 evidence["exit_source"] = resolved["exit_source"]
             if resolved["note"]:

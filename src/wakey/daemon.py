@@ -913,7 +913,8 @@ class Daemon:
                 exit_code = None
             resolved = monitor.resolve_finished(
                 name, str(row.get("name") or ""),
-                info={"exit_code": exit_code, "status": "exited"})
+                info={"exit_code": exit_code, "status": "exited",
+                      "oom_killed": state_now.get("OOMKilled") is True})
             self._close_row(row, now, resolved["exit_code"], resolved["state"],
                             resolved["source"], name, emit=True,
                             label=resolved["label"])

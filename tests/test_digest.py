@@ -222,6 +222,7 @@ def test_classify_failure_labels_the_key_lines() -> None:
         "missing_file": ["FileNotFoundError: /data/corpus.tsv"],
         "hf_offline_cache_miss": ["LocalEntryNotFoundError: offline mode is enabled"],
         "oom": ["torch.cuda.OutOfMemoryError: CUDA out of memory"],
+        "killed": ["Killed"],
         "cuda_error": ["CUDA error: device-side assert triggered"],
         "shape_mismatch": ["AssertionError: size mismatch: expected 1024, got 768"],
         "nan_loss": ["step 400 loss nan, aborting"],
@@ -261,6 +262,15 @@ def test_failure_label_without_an_exit_code_is_unknown_not_a_failure() -> None:
     assert digest_mod.failure_label(None, ["Traceback (most recent call last):"]) == "exception"
     assert digest_mod.failure_label(1, []) == "unknown_failure"
     assert digest_mod.failure_label(0, ["Traceback (most recent call last):"]) == "completed"
+    # SIGKILL is identifiable from the exit code; Docker's OOMKilled flag is
+    # the only source allowed to promote it to oom_killed.
+    assert digest_mod.failure_label(137, []) == "killed"
+    assert digest_mod.failure_label(137, ["Killed"]) == "killed"
+    assert digest_mod.failure_label(137, ["Traceback (most recent call last):"]) == "exception"
+    assert digest_mod.failure_label(137, [], oom_killed=True) == "oom_killed"
+    assert digest_mod.failure_label(137, ["Traceback (most recent call last):"],
+                                    oom_killed=True) == "oom_killed"
+    assert digest_mod.failure_label(0, [], oom_killed=True) == "completed"
 
 
 def test_clip_lines_keeps_the_newest_lines_within_the_byte_cap() -> None:

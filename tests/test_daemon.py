@@ -1462,6 +1462,27 @@ def test_a_launched_smoke_exit_publishes_one_container_exited(tmp_path):
     assert shell.removed == ["da_smoke_c"]
 
 
+def test_a_launched_smoke_oom_is_labelled_from_docker_state(tmp_path):
+    cfg = config()
+    events: list[dict] = []
+    shell = SmokeShell()
+    inst = daemon.Daemon("dense", cfg, {"rules": {}, "poll": 60}, job_id="d-test",
+                         runner=FakeDocker(), shell=shell, read_text=lambda path: None,
+                         emit=events.append, clock=daemon._wall_clock,
+                         sleep=lambda seconds: None, mode="smoke-only")
+    item = queue_row("smoke_c", submitted_at="2026-12-14T04:36:02Z")
+    inst._launch(item, 1_790_000_000.0)
+    shell.containers["da_smoke_c"] = {
+        "Running": False, "ExitCode": 137, "OOMKilled": True,
+    }
+    inst._close_launched(1_790_000_060.0)
+    exited = [event for event in events if event.get("rule") == "container_exited"]
+    assert len(exited) == 1
+    assert exited[0]["label"] == "oom_killed"
+    assert "[oom_killed]:" in exited[0]["digest"].splitlines()[0]
+    assert queue.read_row("dense", item["job_id"])["status"] == "failed"
+
+
 def test_closing_a_row_stores_the_exit_code_and_the_wall_time(tmp_path):
     """After the container is removed the row is the only record of the outcome."""
     cfg = config()
@@ -1794,7 +1815,7 @@ def test_a_pending_unknown_is_corrected_from_a_die_event_a_tick_later(tmp_path):
     corrections = [e for e in sent if (e.get("evidence") or {}).get("correction")]
     assert len(corrections) == 1
     assert corrections[0]["evidence"]["exit_code"] == 137
-    assert corrections[0]["label"] == "unknown_failure"
+    assert corrections[0]["label"] == "killed"
     row_after = queue.all_rows("dense")[0]
     assert row_after["status"] == "failed"
     assert row_after["exit_code"] == 137
