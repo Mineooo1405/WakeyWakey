@@ -796,6 +796,106 @@ test('pin: removing the pin lets routing fall back; session: targets ignore the 
   }
 })
 
+test('pin guard: a pin in another cwd is refused and held, then delivered once it matches', async () => {
+  const home = tmpHome()
+  const pinned = new FakeAgent()
+  const other = new FakeAgent()
+  const agents = new Map([['session-pinned', pinned], ['session-other', other]])
+  const sessions = [
+    { id: 'session-pinned', cwd: 'D:\\workspace\\OtherProject' },
+    { id: 'session-other', cwd: 'D:\\workspace\\DenseAnalysis' },
+  ]
+  fs.writeFileSync(path.join(home, 'session-pins.json'),
+    JSON.stringify({ dense: 'session-pinned' }))
+  const logs = []
+  const bridge = makeBridge(home, agents, {
+    listSessions: () => sessions, log: (message) => logs.push(message),
+  })
+  bridge.start()
+  try {
+    bridge.ingest({ id: 'r:guard:1', remote: 'lab', seq: 1, type: 'monitor', project: 'dense',
+      target: 'workspace:D:\\workspace\\DenseAnalysis', label: 'stall', job: 'g1' })
+    bridge.pump()
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    assert.equal(pinned.received.length, 0)
+    assert.equal(other.received.length, 0, 'a refused pin does not fall back to another session')
+    assert.equal(bridge.state.workspacePending.length, 1)
+    assert.ok(logs.some((line) => line.includes('pinned to session-pinned refused:')
+      && line.includes('does not match project workspace')), `reason logged: ${logs.join(' | ')}`)
+    const saved = JSON.parse(fs.readFileSync(path.join(home, 'wakey-plugin-state.json'), 'utf8'))
+    assert.deepEqual(saved.liveSessions, sessions)
+    assert.deepEqual(saved.workspaces, { dense: 'D:\\workspace\\DenseAnalysis' })
+    assert.equal(saved.pluginPid, process.pid)
+    assert.equal(typeof saved.liveSessionsAt, 'number')
+    sessions[0].cwd = 'D:\\workspace\\DenseAnalysis'
+    bridge.pump()
+    await waitFor(() => pinned.received.length === 1)
+    assert.match(textOf(pinned.received[0].message), /g1/)
+    assert.equal(other.received.length, 0)
+    assert.equal(bridge.state.workspacePending.length, 0)
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('pin guard: --force overrides a live cwd mismatch and a not-live pin', async () => {
+  const home = tmpHome()
+  const pinned = new FakeAgent()
+  const other = new FakeAgent()
+  const agents = new Map([['session-pinned', pinned], ['session-other', other]])
+  const sessions = [{ id: 'session-other', cwd: 'D:\\workspace\\DenseAnalysis' }]
+  fs.writeFileSync(path.join(home, 'session-pins.json'),
+    JSON.stringify({ dense: { session: 'session-pinned', force: true } }))
+  const logs = []
+  const bridge = makeBridge(home, agents, {
+    listSessions: () => sessions, log: (message) => logs.push(message),
+  })
+  bridge.start()
+  try {
+    bridge.ingest({ id: 'r:guard:2', remote: 'lab', seq: 2, type: 'monitor', project: 'dense',
+      target: 'workspace:D:\\workspace\\DenseAnalysis', label: 'stall', job: 'g2' })
+    bridge.pump()
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    assert.equal(pinned.received.length, 0)
+    assert.equal(other.received.length, 0)
+    assert.ok(logs.some((line) => line.includes('forced pin is waiting for the session to become live')))
+    sessions.push({ id: 'session-pinned', cwd: 'D:\\workspace\\OtherProject' })
+    bridge.pump()
+    await waitFor(() => pinned.received.length === 1)
+    assert.match(textOf(pinned.received[0].message), /g2/)
+    assert.equal(other.received.length, 0)
+    assert.ok(logs.some((line) => line.includes('reason=pin (forced)')))
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('pin guard: the WakeyWakey workspace session is never pinned for another project, even forced', async () => {
+  const home = tmpHome()
+  const own = new FakeAgent()
+  const agents = new Map([['session-wakey', own]])
+  const sessions = [{ id: 'session-wakey', cwd: path.dirname(home) }]
+  fs.writeFileSync(path.join(home, 'session-pins.json'),
+    JSON.stringify({ dense: { session: 'session-wakey', force: true } }))
+  const logs = []
+  const bridge = makeBridge(home, agents, {
+    listSessions: () => sessions, log: (message) => logs.push(message),
+  })
+  bridge.start()
+  try {
+    bridge.ingest({ id: 'r:guard:3', remote: 'lab', seq: 3, type: 'monitor', project: 'dense',
+      target: 'workspace:D:\\workspace\\DenseAnalysis', label: 'stall', job: 'g3' })
+    bridge.pump()
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    assert.equal(own.received.length, 0)
+    assert.equal(bridge.state.workspacePending.length, 1)
+    assert.ok(logs.some((line) => line.includes('WakeyWakey session belongs to this workspace; '
+      + 'it can never be pinned for another project')), `own-session reason: ${logs.join(' | ')}`)
+  } finally {
+    bridge.stop()
+  }
+})
+
 test('session backstop caps wakes even when every job is new', async () => {
   const home = tmpHome()
   const agent = new FakeAgent()

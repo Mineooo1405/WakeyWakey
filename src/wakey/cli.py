@@ -10,8 +10,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from wakey import (__version__, digest as digest_mod, guard, installer, mcp_server, reap,
-                   state, stream as stream_mod, supervisor)
+from wakey import (__version__, digest as digest_mod, guard, installer, mcp_server, pinning,
+                   reap, state, stream as stream_mod, supervisor)
 from wakey.util import pid_state, read_json, write_json
 
 
@@ -1633,6 +1633,8 @@ def cmd_pin(argv: list[str]) -> int:
     parser.add_argument("session", nargs="?")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--remove", action="store_true")
+    parser.add_argument("--force", action="store_true",
+                        help="save without liveness/cwd validation (never the WakeyWakey session)")
     args = parser.parse_args(argv)
     path = state.home() / "session-pins.json"
     try:
@@ -1643,8 +1645,13 @@ def cmd_pin(argv: list[str]) -> int:
     if not isinstance(pins, dict):
         pins = {}
     if args.list or (not args.project and not args.remove):
-        for project, session_id in sorted(pins.items()):
-            print(f"{project}: {session_id}")
+        for project, raw in sorted(pins.items()):
+            entry = pinning.decode_pin(raw)
+            if entry is None:
+                print(f"{project}: {raw}")
+            else:
+                print(f"{project}: {entry['session']}"
+                      + (" (forced)" if entry["force"] else ""))
         print(f"pins file: {path}")
         return 0
     if args.remove:
@@ -1661,9 +1668,18 @@ def cmd_pin(argv: list[str]) -> int:
         print("wakey: pin needs PROJECT SESSION (or --remove PROJECT / --list)",
               file=sys.stderr)
         return 2
-    pins[args.project] = args.session
+    ok, reason = pinning.check_pin(args.project, args.session, force=args.force)
+    if not ok:
+        print(f"wakey: refused to pin {args.project} -> {args.session}: {reason}",
+              file=sys.stderr)
+        if not args.force:
+            print("wakey: --force skips liveness/cwd checks, but never allows pinning "
+                  "the WakeyWakey session for another project", file=sys.stderr)
+        return 1
+    pins[args.project] = pinning.encode_pin(args.session, args.force)
     write_json(path, pins)
-    print(f"pinned {args.project} -> {args.session}")
+    print(f"pinned {args.project} -> {args.session}" + (" (forced)" if args.force else ""))
+    print(reason)
     print(f"pins file: {path}")
     return 0
 
@@ -1784,7 +1800,7 @@ HELP = """usage: wakey <command> [options]
   remote cancel <HOST> JOB_ID [--reason TEXT]              cancel a server job
   remote queue list|pause|resume <HOST>                    server queue state
   hook stop --wait S --remote HOST --consumer C [--format copilot|exit2]  Stop hook body
-  pin PROJECT SESSION | pin --remove PROJECT | pin --list   pin a project's wakes to one dsh session
+  pin PROJECT SESSION [--force] | pin --remove PROJECT | pin --list   pin a project's wakes to one live dsh session in its workspace
   held [PROJECT]                                          held successes in the plugin state
   policy PROJECT [--successes hold|wake] [--max-hold-min N]  per-project wake policy
   playbook validate <file>                                check a playbook file

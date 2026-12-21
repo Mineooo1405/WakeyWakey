@@ -3,6 +3,13 @@
 These rules apply to every agent, shell command, script, and test run that touches
 this repository. They are not style advice.
 
+## Session pins (learned 2026-12-21)
+
+- When the user gives a session id, pin **exactly that id**. Never pin this
+  WakeyWakey session (or `$env:DSH_SESSION_ID`) for another project.
+- A wake that reaches this WakeyWakey session by mistake: report its seq and do
+  nothing else. Do not deliver, redeliver, note, or act on it; wait for the user.
+
 ## Why these rules exist
 
 On 2026-12-09, between ~14:37 and ~14:42, most of `C:\Users\Minh` was deleted while a
@@ -163,4 +170,3 @@ every command sent over ssh and to every line of server-side wakey code.
   `migration.watcher_pid_file` names a live watcher whose args match, and while
   `migration.cron_contains` appears in `crontab -l`. A second daemon is refused by the existing
   one-per-project guard. Cutover is recorded in `audit.log` (`action=queue-owner`).
-

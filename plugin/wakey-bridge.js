@@ -482,7 +482,8 @@ export class WakeyBridge {
   _fresh() {
     return { offset: 0, pending: {}, wakes: {}, capped: {}, sessionWakes: {}, sessionCapped: {},
       delivered: [], orphans: 0, noId: 0, workspacePending: [], attempts: {}, attemptTotals: {},
-      daemonAlerts: {}, journalPending: [], routes: {}, held: {} }
+      daemonAlerts: {}, journalPending: [], routes: {}, held: {}, liveSessions: [],
+      liveSessionsAt: 0, pluginPid: 0, knownSessions: {}, workspaces: {} }
   }
 
   loadState() {
@@ -510,6 +511,13 @@ export class WakeyBridge {
           ? raw.routes : {},
         held: raw.held && typeof raw.held === 'object' && !Array.isArray(raw.held)
           ? raw.held : {},
+        liveSessions: Array.isArray(raw.liveSessions) ? raw.liveSessions : [],
+        liveSessionsAt: Number(raw.liveSessionsAt) || 0,
+        pluginPid: Number(raw.pluginPid) || 0,
+        knownSessions: raw.knownSessions && typeof raw.knownSessions === 'object'
+          && !Array.isArray(raw.knownSessions) ? raw.knownSessions : {},
+        workspaces: raw.workspaces && typeof raw.workspaces === 'object'
+          && !Array.isArray(raw.workspaces) ? raw.workspaces : {},
       }
     } catch {
       this.state = this._fresh()
@@ -543,6 +551,7 @@ export class WakeyBridge {
         return
       }
       this.loadState()
+      this._noteLiveSessions()
       this._readNewEvents()
       this._drainInbox()
       this._retryWorkspacePending()
@@ -556,6 +565,30 @@ export class WakeyBridge {
       this.pumping = false
     }
     this._scheduleFlushes()
+  }
+
+  /** Publish the live-session snapshot `wakey pin` validates before saving. */
+  _noteLiveSessions() {
+    let live = []
+    try {
+      const listed = typeof this.listSessions === 'function' ? this.listSessions() : []
+      if (Array.isArray(listed)) {
+        for (const session of listed) {
+          if (!session || typeof session.id !== 'string' || !session.id.trim()) continue
+          const id = session.id.trim()
+          const cwd = typeof session.cwd === 'string' ? session.cwd.trim() : ''
+          live.push({ id, cwd })
+          if (cwd) this.state.knownSessions[id] = cwd
+        }
+      }
+    } catch {
+      // A provider that cannot enumerate sessions leaves an empty snapshot; the
+      // CLI then refuses unforced pins rather than trusting a stale list.
+      live = []
+    }
+    this.state.liveSessions = live
+    this.state.liveSessionsAt = this.now()
+    this.state.pluginPid = process.pid
   }
 
   _readNewEvents() {
@@ -722,18 +755,17 @@ export class WakeyBridge {
       ? sessions.filter((session) => session && typeof session.id === 'string') : []
     const liveIds = new Set(live.map((session) => session.id))
     const project = typeof event.project === 'string' ? event.project : ''
+    if (project) this.state.workspaces[project] = value.slice(WORKSPACE_TARGET_PREFIX.length).trim()
     const previous = project && this.state.routes
       && this.state.routes[project] && typeof this.state.routes[project].session === 'string'
       ? this.state.routes[project].session : ''
     if (project) {
       const pin = this._loadPins()[project]
       if (pin) {
-        if (!liveIds.has(pin)) {
-          this._logPinHeld(project, pin)
-          return null // hold until the pinned session is live
-        }
-        this._rememberRoute(project, pin, 'pin')
-        return pin
+        const id = this._pinnedSession(project, pin, live, wanted)
+        if (!id) return null
+        this._rememberRoute(project, id, pin.force ? 'pin (forced)' : 'pin')
+        return id
       }
       if (previous && liveIds.has(previous)) {
         const entry = live.find((session) => session.id === previous)
@@ -769,9 +801,13 @@ export class WakeyBridge {
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
       const pins = {}
       for (const [project, value] of Object.entries(raw)) {
-        if (typeof project === 'string' && typeof value === 'string' && value.trim()) {
-          pins[project] = value.trim()
-        }
+        if (typeof project !== 'string') continue
+        const entry = typeof value === 'string'
+          ? { session: value.trim(), force: false }
+          : value && typeof value === 'object' && typeof value.session === 'string'
+            ? { session: value.session.trim(), force: value.force === true }
+            : null
+        if (entry && entry.session) pins[project] = entry
       }
       return pins
     } catch {
@@ -779,13 +815,58 @@ export class WakeyBridge {
     }
   }
 
-  _logPinHeld(project, pin) {
+  /** One validation for every pin consumer (event routing and held release). */
+  _pinnedSession(project, pin, live, wanted = null) {
+    const id = pin.session
+    const entry = live.find((session) => session.id === id)
+    const entryCwd = entry && typeof entry.cwd === 'string' ? entry.cwd.trim() : ''
+    const knownCwd = typeof this.state.knownSessions[id] === 'string'
+      ? this.state.knownSessions[id] : ''
+    const cwd = entryCwd || knownCwd
+    const workspaceRaw = wanted !== null ? wanted
+      : (this.state.workspaces && typeof this.state.workspaces[project] === 'string'
+        ? this.state.workspaces[project] : '')
+    const workspace = normalizeWorkspacePath(workspaceRaw)
+    const protectedWorkspace = normalizeWorkspacePath(path.dirname(this.home))
+    const isOwnWorkspace = Boolean(cwd) && normalizeWorkspacePath(cwd) === protectedWorkspace
+    const sameWorkspace = Boolean(cwd) && normalizeWorkspacePath(cwd) === workspace
+    if (isOwnWorkspace && workspace !== protectedWorkspace) {
+      this._logPinHeld(project, id, 'WakeyWakey session belongs to this workspace; '
+        + 'it can never be pinned for another project')
+      return null
+    }
+    if (!pin.force) {
+      if (!entry) {
+        this._logPinHeld(project, id, 'session is not live')
+        return null // hold until the pinned session is live
+      }
+      if (!cwd) {
+        this._logPinHeld(project, id, 'live session cwd is unknown')
+        return null
+      }
+      if (!workspace) {
+        this._logPinHeld(project, id, `project ${project} has no recorded workspace`)
+        return null
+      }
+      if (!sameWorkspace) {
+        this._logPinHeld(project, id,
+          `session cwd ${cwd} does not match project workspace ${workspaceRaw}`)
+        return null
+      }
+    } else if (!entry) {
+      this._logPinHeld(project, id, 'forced pin is waiting for the session to become live')
+      return null // a forced pin cannot override the absence of an agent
+    }
+    return id
+  }
+
+  _logPinHeld(project, pin, reason = 'session is not live') {
     this.heldPinLog = this.heldPinLog || new Map()
-    const key = `${project}|${pin}`
+    const key = `${project}|${pin}|${reason}`
     const now = this.now()
     if (now - (this.heldPinLog.get(key) ?? -Infinity) < 60_000) return
     this.heldPinLog.set(key, now)
-    this._log(`route: project=${project} pinned to ${pin} (not live); event held`)
+    this._log(`route: project=${project} pinned to ${pin} refused: ${reason}; event held`)
   }
 
   _rememberRoute(project, session, reason = '') {
@@ -910,7 +991,10 @@ export class WakeyBridge {
       .filter((session) => session && typeof session.id === 'string')
       .map((session) => session.id))
     const pin = this._loadPins()[project]
-    if (pin) return live.has(pin) ? pin : ''
+    if (pin) {
+      const liveList = Array.isArray(sessions) ? sessions : []
+      return this._pinnedSession(project, pin, liveList) || ''
+    }
     const route = this.state.routes && this.state.routes[project]
     if (route && typeof route.session === 'string' && live.has(route.session)) return route.session
     for (let index = rows.length - 1; index >= 0; index -= 1) {
