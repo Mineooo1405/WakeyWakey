@@ -143,3 +143,64 @@ def test_health_cli_ok_then_problem_exit_codes(wakey_home, capsys):
 
 def test_health_is_in_help():
     assert "health" in cli.HELP
+
+
+def test_health_is_starting_until_the_first_keepalive_for_at_most_two_minutes():
+    # A snapshot inherited from the old plugin process must not make a fresh
+    # epoch look either OK or broken during its grace window.
+    data = _healthy()
+    data["health"].update(startedAt=NOW - 1_000, lastKeepaliveAt=0)
+    report = health.assess(data, _pins(), _remotes(), now_ms=NOW)
+    line = report.line()
+    assert report.ok and report.starting
+    assert line.startswith("STARTING ")
+    assert "daemon=starting" in line
+    assert "daemon=dense:alive" not in line
+    assert "no heartbeat snapshot" not in line
+
+    # Exactly two minutes is still inside the bounded grace window.
+    data["health"]["startedAt"] = NOW - 120_000
+    report = health.assess(data, _pins(), _remotes(), now_ms=NOW)
+    assert report.ok and report.starting
+    assert report.line().startswith("STARTING ")
+
+    data["health"]["startedAt"] = NOW - 120_001
+    report = health.assess(data, _pins(), _remotes(), now_ms=NOW)
+    assert not report.ok and not report.starting
+    assert report.line().startswith("PROBLEM ")
+    assert "daemon: no keepalive within 2m startup grace" in report.line()
+    assert "daemon=starting" not in report.line()
+
+
+def test_health_after_the_first_keepalive_reports_the_current_snapshot():
+    empty = _healthy()
+    empty["health"].update(startedAt=NOW - 2_000, lastKeepaliveAt=NOW - 500,
+                           daemons={})
+    report = health.assess(empty, _pins(), _remotes(), now_ms=NOW)
+    assert not report.ok and not report.starting
+    assert report.line().startswith("PROBLEM ")
+    assert "daemon=none" in report.line()
+    assert "daemon: no heartbeat snapshot" in report.line()
+
+    current = _healthy()
+    current["health"].update(startedAt=NOW - 2_000, lastKeepaliveAt=NOW - 500)
+    report = health.assess(current, _pins(), _remotes(), now_ms=NOW)
+    assert report.ok and not report.starting
+    assert report.line().startswith("OK ")
+    assert "daemon=dense:alive,tick_age=5.0s" in report.line()
+
+
+def test_health_cli_starting_is_one_line_and_not_a_problem(wakey_home, capsys):
+    home = state.home()
+    home.mkdir(parents=True, exist_ok=True)
+    now = time.time() * 1000.0
+    data = _healthy(now)
+    data["health"].update(startedAt=now - 1_000, lastKeepaliveAt=0)
+    (home / "wakey-plugin-state.json").write_text(json.dumps(data), encoding="utf-8")
+    (home / "session-pins.json").write_text(json.dumps(_pins()), encoding="utf-8")
+    (home / "remotes.json").write_text(json.dumps(_remotes()), encoding="utf-8")
+    assert cli.main(["health"]) == 0
+    out = capsys.readouterr().out.strip()
+    assert out.startswith("STARTING ")
+    assert "PROBLEM" not in out
+    assert len(out.splitlines()) == 1

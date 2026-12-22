@@ -454,6 +454,9 @@ export class WakeyBridge {
     this.logFile = logFile
     this.log = log
     this.now = now
+    this.healthEpochStarted = false
+    this.healthStartedAt = 0
+    this.healthLastKeepaliveAt = 0
     this.afterFollowup = afterFollowup
     this.setTimer = setTimer
     this.clearTimer = clearTimer
@@ -497,7 +500,7 @@ export class WakeyBridge {
       daemonAlerts: {}, journalPending: [], routes: {}, held: {}, liveSessions: [],
       liveSessionsAt: 0, pluginPid: 0, knownSessions: {}, workspaces: {},
       lastDeliveryAt: 0,
-      health: { updatedAt: 0, streams: {}, daemons: {}, episodes: {} } }
+      health: { updatedAt: 0, startedAt: 0, lastKeepaliveAt: 0, streams: {}, daemons: {}, episodes: {} } }
   }
 
   loadState() {
@@ -540,6 +543,8 @@ export class WakeyBridge {
             ? value : {})
           return {
             updatedAt: Number(health.updatedAt) || 0,
+            startedAt: Number(health.startedAt) || 0,
+            lastKeepaliveAt: Number(health.lastKeepaliveAt) || 0,
             streams: objectOrEmpty(health.streams),
             daemons: objectOrEmpty(health.daemons),
             episodes: objectOrEmpty(health.episodes),
@@ -560,8 +565,11 @@ export class WakeyBridge {
 
   /** Refresh runtime stream telemetry; daemon telemetry is stamped by keepalives. */
   _refreshHealth(now = this.now()) {
+    this._beginHealthEpoch(now)
     const health = this.state.health
     health.updatedAt = now
+    health.startedAt = this.healthStartedAt
+    health.lastKeepaliveAt = this.healthLastKeepaliveAt
     if (!this.getStreamHealth) return
     let current = {}
     try {
@@ -582,6 +590,21 @@ export class WakeyBridge {
       }
     }
     health.streams = streams
+  }
+
+  /**
+   * Start a fresh daemon-observation epoch for this bridge process. A daemon
+   * snapshot inherited from the previous process must not make health look OK,
+   * and the CLI may report STARTING only until this process's first keepalive.
+   */
+  _beginHealthEpoch(now) {
+    if (this.healthEpochStarted) return
+    this.healthEpochStarted = true
+    this.healthStartedAt = now
+    this.healthLastKeepaliveAt = 0
+    const health = this.state.health
+    health.startedAt = now
+    health.lastKeepaliveAt = 0
   }
 
   /**
@@ -1222,7 +1245,6 @@ export class WakeyBridge {
    */
   observeKeepalive(remote, event) {
     const daemons = Array.isArray(event && event.daemons) ? event.daemons : []
-    if (daemons.length === 0) return
     // The newest incarnation per project is the only one that can be dead. An
     // older entry in the same payload is either a planned stop that already
     // wrote status=stopped, or an incarnation a newer one has replaced; waking
@@ -1246,6 +1268,9 @@ export class WakeyBridge {
       if (!lock) return
       this.loadState()
       const now = this.now()
+      this._beginHealthEpoch(now)
+      if (this.healthLastKeepaliveAt === 0) this.state.health.daemons = {}
+      this.healthLastKeepaliveAt = now
       for (const daemon of newest.values()) {
         const age = Number(daemon.age_s)
         if (!Number.isFinite(age)) continue

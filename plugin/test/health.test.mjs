@@ -339,6 +339,50 @@ test('held-release delivery log prints the held rows\' seq numbers', async () =>
   }
 })
 
+test('a bridge epoch starts before its first keepalive and empty keepalives count', () => {
+  const home = tmpHome()
+  let now = NOW
+  writeState(home, {
+    health: {
+      updatedAt: now - 500,
+      daemons: { dense: {
+        project: 'dense', pid_alive: true, status: 'running',
+        last_tick_at: now - 1000, seen_at: now - 500,
+      } },
+      streams: {}, episodes: {},
+    },
+  })
+  const bridge = new WakeyBridge({ home, getAgent: () => undefined, now: () => now })
+  bridge.pump()
+  assert.equal(bridge.state.health.startedAt, NOW)
+  assert.equal(bridge.state.health.lastKeepaliveAt, 0)
+  assert.ok(bridge.state.health.daemons.dense, 'old telemetry remains available to episode alerts')
+
+  now += 3000
+  bridge.observeKeepalive('lab', { type: 'keepalive', daemons: [] })
+  assert.equal(bridge.state.health.lastKeepaliveAt, NOW + 3000)
+  assert.deepEqual(bridge.state.health.daemons, {}, 'an empty keepalive replaces the old snapshot')
+  assert.equal(readState(home).health.lastKeepaliveAt, NOW + 3000)
+
+  now += 3000
+  bridge.observeKeepalive('lab', {
+    type: 'keepalive',
+    daemons: [{ project: 'dense', id: 'd-new', pid: 42, pid_alive: true,
+      status: 'running', mode: 'shadow', shadow: true, poll_s: 5, age_s: 1 }],
+  })
+  assert.equal(bridge.state.health.lastKeepaliveAt, NOW + 6000)
+  assert.equal(bridge.state.health.daemons.dense.id, 'd-new')
+  assert.equal(bridge.state.health.daemons.dense.last_tick_at, NOW + 5000)
+
+  now += 2000
+  const restarted = new WakeyBridge({ home, getAgent: () => undefined, now: () => now })
+  restarted.pump()
+  assert.equal(restarted.state.health.startedAt, NOW + 8000)
+  assert.equal(restarted.state.health.lastKeepaliveAt, 0)
+  bridge.stop()
+  restarted.stop()
+})
+
 test('Windows toast xml escapes text and the script hides all PowerShell quoting in base64', () => {
   const note = { title: 'Wakey & <health>', body: '"daemon" \'stale\'' }
   const xml = toastXml(note)

@@ -33,11 +33,15 @@ logs one `wakey-dsh: FATAL ...` line and does not start — there is no fallback
 
 The plugin also saves local health telemetry (`lastDeliveryAt` and a `health` snapshot) for
 `wakey health`: daemon liveness/last tick, real stream data age (reconnect attempts do not count),
-live sessions, pins and the oldest pending/held wake. On Windows it shows a notification to the
-user — never an agent wake — once when a daemon tick or stream is stale for more than 10 minutes,
-or when a pinned session is offline with wakes waiting. When the condition clears it shows one
-recovery notification. Episode state is persisted, so restarting the plugin during an episode
-does not repeat it. Dry-run never sends a toast and never advances `lastDeliveryAt`.
+live sessions, pins and the oldest pending/held wake. Each bridge process stamps `startedAt` and
+`lastKeepaliveAt` in `health`; the first keepalive (even with an empty daemon list) replaces the
+previous process's daemon snapshot. `wakey health` prints `STARTING` for at most two minutes
+before that first keepalive, then treats its absence as a problem. On Windows it shows a
+notification to the user — never an agent wake — once when a daemon tick or stream is stale for
+more than 10 minutes, or when a pinned session is offline with wakes waiting. When the condition
+clears it shows one recovery notification. Episode state is persisted, so restarting the plugin
+during an episode does not repeat it. Dry-run never sends a toast and never advances
+`lastDeliveryAt`.
 
 ## Config (plugin row `config`)
 

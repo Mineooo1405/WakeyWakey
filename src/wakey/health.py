@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 STALE_AFTER_S = 10 * 60.0
+STARTUP_GRACE_S = 2 * 60.0
 _PLUGIN_STATE = "wakey-plugin-state.json"
 _DELIVERY_LOG_LINE = re.compile(
     r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)\s+(?:followup|steer):\s"
@@ -20,11 +21,12 @@ class HealthReport:
     ok: bool
     problems: tuple[str, ...]
     metrics: tuple[str, ...]
+    starting: bool = False
 
     def line(self) -> str:
         body = " ".join(self.metrics)
         if self.ok:
-            return f"OK {body}"
+            return f"{'STARTING' if self.starting else 'OK'} {body}"
         return f"PROBLEM {'; '.join(self.problems)} | {body}"
 
 
@@ -117,6 +119,7 @@ def assess(
     health = _mapping(data.get("health"))
     problems: list[str] = []
     metrics: list[str] = []
+    starting = False
 
     updated = _ms(health.get("updatedAt"))
     if updated is None:
@@ -129,22 +132,34 @@ def assess(
             problems.append(f"plugin: telemetry is {format_age(plugin_age)} old (>10m)")
 
     daemons = _mapping(health.get("daemons"))
-    if not daemons:
+    started = _ms(health.get("startedAt"))
+    first_keepalive = _ms(health.get("lastKeepaliveAt"))
+    awaiting_first_keepalive = started is not None and first_keepalive is None
+    if awaiting_first_keepalive:
+        startup_age = max(0.0, (stamp - started) / 1000.0)
+        if startup_age <= STARTUP_GRACE_S:
+            starting = True
+            metrics.append("daemon=starting")
+        else:
+            metrics.append("daemon=none")
+            problems.append("daemon: no keepalive within 2m startup grace")
+    elif not daemons:
         metrics.append("daemon=none")
         problems.append("daemon: no heartbeat snapshot")
-    for project, raw in sorted(daemons.items()):
-        row = _mapping(raw)
-        last_tick = _ms(row.get("last_tick_at"))
-        age = max(0.0, (stamp - last_tick) / 1000.0) if last_tick is not None else None
-        alive = row.get("pid_alive") is True and str(row.get("status") or "") != "stopped"
-        state = "alive" if alive else ("stopped" if str(row.get("status") or "") == "stopped" else "dead")
-        metrics.append(f"daemon={project}:{state},tick_age={format_age(age)}")
-        if not alive:
-            problems.append(f"daemon {project}: not alive")
-        if age is None:
-            problems.append(f"daemon {project}: last tick age is unknown")
-        elif age > STALE_AFTER_S:
-            problems.append(f"daemon {project}: tick is stale ({format_age(age)} > 10m)")
+    else:
+        for project, raw in sorted(daemons.items()):
+            row = _mapping(raw)
+            last_tick = _ms(row.get("last_tick_at"))
+            age = max(0.0, (stamp - last_tick) / 1000.0) if last_tick is not None else None
+            alive = row.get("pid_alive") is True and str(row.get("status") or "") != "stopped"
+            state = "alive" if alive else ("stopped" if str(row.get("status") or "") == "stopped" else "dead")
+            metrics.append(f"daemon={project}:{state},tick_age={format_age(age)}")
+            if not alive:
+                problems.append(f"daemon {project}: not alive")
+            if age is None:
+                problems.append(f"daemon {project}: last tick age is unknown")
+            elif age > STALE_AFTER_S:
+                problems.append(f"daemon {project}: tick is stale ({format_age(age)} > 10m)")
 
     streams = _mapping(health.get("streams"))
     expected = set(remotes_map)
@@ -233,7 +248,8 @@ def assess(
     else:
         metrics.append(f"last_delivery={_iso_ms(delivered)},age={format_age(max(0.0, (stamp - delivered) / 1000.0))}")
 
-    return HealthReport(not problems, tuple(problems), tuple(metrics))
+    return HealthReport(ok=not problems, problems=tuple(problems), metrics=tuple(metrics),
+                        starting=starting and not problems)
 
 
 def assess_home(home: Path, *, now_ms: float | None = None) -> HealthReport:

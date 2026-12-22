@@ -418,14 +418,17 @@ Per-project config: `<WAKEY_HOME>/projects/<project>.json`
 lists what is currently held.
 
 `wakey health` is a local, read-only summary of the plugin's saved telemetry. It prints one
-line starting `OK` (exit 0), or `PROBLEM` with the reasons and measurements (exit 1): plugin
-telemetry age, each daemon's liveness and last-tick age, each remote stream's connection and
-last-data age, pinned-session liveness/workspace, pending and held counts with the oldest
-pending-or-held age, and the last actual delivery time. On Windows the updated plugin also
-shows a local toast once when a daemon tick or stream has been stale for more than 10 minutes,
-or when wakes wait on an offline pinned session; it shows one recovery toast when the
-condition clears. These notifications go to the user, not to an agent; dry runs never send
-agent wakes or update the last-delivery time.
+line starting `OK` (exit 0), `STARTING` (exit 0), or `PROBLEM` with the reasons and
+measurements (exit 1): plugin telemetry age, each daemon's liveness and last-tick age, each
+remote stream's connection and last-data age, pinned-session liveness/workspace, pending and
+held counts with the oldest pending-or-held age, and the last actual delivery time. A fresh
+plugin process reports `STARTING daemon=starting ...` until its first keepalive (including a
+keepalive with no daemons); that startup grace expires after 2 minutes, when an absent
+keepalive is a `PROBLEM`. Other checks still report real problems during the grace window. On
+Windows the updated plugin also shows a local toast once when a daemon tick or stream has been
+stale for more than 10 minutes, or when wakes wait on an offline pinned session; it shows one
+recovery toast when the condition clears. These notifications go to the user, not to an
+agent; dry runs never send agent wakes or update the last-delivery time.
 
 ---
 
