@@ -447,17 +447,22 @@ cursor in `.wakey/mcp-cursors.json`.
 | `wakey_status` | `job_id`, `chain`, `project` | `wakey_status(project="dense")` |
 | `wakey_cancel` | `job_id` (required), `reason`, `project` | `wakey_cancel(job_id="dense-20261214-0436-e809", reason="queued by mistake")` |
 | `wakey_note` | `job` (required), `text` (required), `seq` | `wakey_note(job="es750_s0", text="exit 0 at 375 steps; loss 2.44; next: encode 375 checkpoint")` |
-| `wakey_register` | `project` (required) | `wakey_register(project="dense")` |
+| `wakey_register` | `project` (required), `session` (required; pass `$env:DSH_SESSION_ID`) | `wakey_register(project="dense", session=$env:DSH_SESSION_ID)` |
 
 `wakey_submit` defaults to `dry_run: true` — pass `false` only after the user approved the submit.
 A submit without an approved plan for a GPU family is refused with exit 3.
 
-`wakey_register(project=...)` (CLI: `wakey register --project PROJECT`) registers the calling
-live DSH session from the plugin's fresh snapshot, provided its id and cwd match the project
-workspace. It writes `<workspace>/.wakey/session.json`, makes that session the project's only
-recipient, and notifies the replaced session (`session_replaced`). Offline registrants keep
-their wakes held. Every delivered wake ends with `to: <session id>`; a session must act only on
-wakes addressed to its own live id and current registration.
+The default registration is the CLI form, run in the agent's own shell:
+`wakey register --project PROJECT`. It reads that shell's `$env:DSH_SESSION_ID` and registers
+the live DSH session from the plugin's fresh snapshot, provided its id and cwd match the
+project workspace. If the CLI is unavailable, the MCP fallback is
+`wakey_register(project="PROJECT", session=$env:DSH_SESSION_ID)`. Both MCP arguments are
+required: pass the id explicitly because the MCP server may not inherit the agent shell's
+environment. A missing `session` is refused and names that MCP parameter. Registration writes
+`<workspace>/.wakey/session.json`, makes that session the project's only recipient, and
+notifies the replaced session (`session_replaced`). Offline registrants keep their wakes held.
+Every delivered wake ends with `to: <session id>`; a session must act only on wakes addressed
+to its own live id and current registration.
 
 ### The loop
 
@@ -517,10 +522,15 @@ restart the daemon or the watcher yourself; show the command and wait.
 2. `wakey_note(job, text)` once: result, decision, next step.
 3. Report to the user; end the turn. A wake never authorises a launch or a deletion.
 
-## Session handoff
-Project wakes are sticky: they keep going to the session that took the project's last wake.
-After the work moves to a new session, pin the project to it:
-`wakey pin <project> <new session id>`; `wakey pin --remove <project>` clears the pin.
+## Session registration
+At session start, in your own shell run `wakey register --project <project>`. This CLI form is
+the default: it reads `$env:DSH_SESSION_ID` from that shell and registers this live session for
+the project workspace. Only if the CLI is unavailable, use the MCP fallback:
+`wakey_register(project="<project>", session=$env:DSH_SESSION_ID)`. Pass `session` explicitly;
+it is required because the MCP server may not inherit the shell's environment. Register only
+your own id. Only the newest registered live session owns project wakes; an older registration
+is retired, and a reopened retired session must register again. Every wake includes
+`to: <session id>`; act only on wakes addressed to your own live registered id.
 
 ## Jobs
 - Name: `<prefix><family>_<tag>_s<seed>`; family decides timeout, progress check and output size.
@@ -561,9 +571,12 @@ restart either; show the command and wait.
 ## Every wake
 Digest first, then `wakey_note`, then report and end the turn.
 
-## Session handoff
-After a handoff to a new session: `wakey pin dense <new session id>` (clears with
-`wakey pin --remove dense`).
+## Session registration
+At session start, in your own shell run `wakey register --project dense` (CLI default; reads
+that shell's `$env:DSH_SESSION_ID`). If the CLI is unavailable, the MCP fallback is
+`wakey_register(project="dense", session=$env:DSH_SESSION_ID)`; pass `session` explicitly
+because the MCP server may not inherit the environment. Register only your own id; act only on
+wakes whose `to:` matches your own live registered session.
 
 ## Jobs
 `da_<family>_<tag>_s<seed>` (e.g. `da_es750_qfT_s0`); family `qf` 120 min, `both` 3300 min,

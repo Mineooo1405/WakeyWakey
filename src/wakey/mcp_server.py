@@ -148,7 +148,8 @@ TOOLS: list[dict[str, Any]] = [
         "name": "wakey_register",
         "description": (
             "Register this live DSH session for a project. The plugin's fresh "
-            "live-session snapshot must show this session (DSH_SESSION_ID) in the "
+            "live-session snapshot must show the required session argument "
+            "(pass $env:DSH_SESSION_ID) in the "
             "project's recorded workspace. Writes <workspace>/.wakey/session.json "
             "and makes this session the only recipient of project wakes; a replaced "
             "session is notified that it is retired."
@@ -157,8 +158,13 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "project": {"type": "string", "description": "project name"},
+                "session": {
+                    "type": "string",
+                    "description": ("live DSH session id; pass $env:DSH_SESSION_ID "
+                                    "from your own shell"),
+                },
             },
-            "required": ["project"],
+            "required": ["project", "session"],
             "additionalProperties": False,
         },
     },
@@ -532,9 +538,13 @@ def _tool_register(arguments: dict[str, Any]) -> str:
 
     project = str(arguments.get("project") or "").strip()
     if not project:
-        return "error: project is required"
+        return "error: missing required 'project' parameter for wakey_register"
+    session = str(arguments.get("session") or "").strip()
+    if not session:
+        return ("error: missing required 'session' MCP parameter for wakey_register; "
+                "pass $env:DSH_SESSION_ID as the session argument")
     try:
-        info = pinning.register(project)
+        info = pinning.register(project, session)
     except pinning.RegistrationError as err:
         return f"error: registration refused for {project}: {err}"
     text = (f"registered: project={info['project']} session={info['session']}\n"

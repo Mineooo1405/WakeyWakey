@@ -240,6 +240,7 @@ test('a workspace wake waiting on an offline pin toasts only the user, then reco
   const home = tmpHome()
   let now = NOW
   const pin = 'session-pin'
+  const workspace = path.join(home, 'DenseAnalysis')
   fs.writeFileSync(path.join(home, 'session-pins.json'), JSON.stringify({ dense: pin }))
   writeState(home, {
     health: {
@@ -250,7 +251,7 @@ test('a workspace wake waiting on an offline pin toasts only the user, then reco
     liveSessions: [],
     workspacePending: [{
       id: 'm1', seq: 9, project: 'dense', ts: new Date(now).toISOString(),
-      target: 'workspace:D:\\workspace\\DenseAnalysis',
+      target: `workspace:${workspace}`,
     }],
     pending: {}, held: {},
   })
@@ -268,7 +269,7 @@ test('a workspace wake waiting on an offline pin toasts only the user, then reco
   assert.equal(bridge.state.workspacePending.length, 1)
   bridge.pump()
   assert.equal(notices.length, 1)
-  live = [{ id: pin, cwd: 'D:\\workspace\\DenseAnalysis' }]
+  live = [{ id: pin, cwd: workspace }]
   now += 1000
   bridge.pump()
   assert.equal(notices.length, 2)

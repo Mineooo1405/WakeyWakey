@@ -16,10 +16,13 @@ These rules apply when this agent is working in another WakeyWakey-managed proje
 workspace (for example DenseAnalysis), not only in this repository.
 
 - At the start of a session in a managed project, register your **own** session for
-  exactly that project: call `wakey_register(project="<project>")` (or run
-  `wakey register --project <project>`). The call must come from the live session
-  whose `DSH_SESSION_ID` and cwd match the project workspace. Never register a
-  different session and never copy another session id from the user prompt.
+  exactly that project. The default is to run `wakey register --project <project>`
+  in the agent's own shell: the CLI reads `$env:DSH_SESSION_ID` from that shell.
+  The MCP fallback is `wakey_register(project="<project>", session=$env:DSH_SESSION_ID)`;
+  `session` is a required argument because the MCP server may not inherit the
+  shell's environment. Registration must come from the live session whose
+  `DSH_SESSION_ID` and cwd match the project workspace. Never register a different
+  session and never copy another session id from the user prompt.
 - Registration is live-session based. Only the newest registered live session in
   the project workspace owns the project wakes; an older registration is retired.
   If a retired session is reopened, it must register again before acting.

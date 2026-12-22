@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import time
 
 from wakey import cli, mcp_server, state
 from wakey.util import write_json
 
 from test_pin import _seed_plugin
+from test_mcp import _call, _initialize, _recv, _send
 
 
 def _dense(tmp_path, wakey_home, sessions):
@@ -95,18 +98,93 @@ def test_two_sessions_register_and_the_replaced_session_gets_only_a_notice(
     assert state.home() == wakey_home
 
 
-def test_register_mcp_tool_is_local_validated_and_uses_the_session_env(
+def test_register_mcp_tool_requires_explicit_session_and_never_uses_the_env(
         wakey_home, tmp_path, monkeypatch):
     dense = _dense(tmp_path, wakey_home, [
         {"id": "session-a", "cwd": str(tmp_path / "DenseAnalysis")},
     ])
-    assert any(tool["name"] == "wakey_register" for tool in mcp_server.TOOLS)
+    tool = next(tool for tool in mcp_server.TOOLS if tool["name"] == "wakey_register")
+    schema = tool["inputSchema"]
+    assert set(schema["required"]) == {"project", "session"}
+    assert set(schema["properties"]) == {"project", "session"}
+    assert "$env:DSH_SESSION_ID" in schema["properties"]["session"]["description"]
+    assert "$env:DSH_SESSION_ID" in tool["description"]
+    assert schema["additionalProperties"] is False
+
+    session_file = state.home().parent / "DenseAnalysis" / ".wakey" / "session.json"
     monkeypatch.setenv(state.ENV_SESSION, "session-ghost")
     refused = mcp_server.call_tool("wakey_register", {"project": "dense"})
-    assert refused.startswith("error: registration refused") and "not live" in refused
-    assert not (state.home().parent / "DenseAnalysis" / ".wakey" / "session.json").exists()
+    assert refused.startswith("error: missing required 'session' MCP parameter")
+    assert "$env:DSH_SESSION_ID" in refused
+    assert "--session" not in refused and "CLI" not in refused
+    assert not session_file.exists()
+    assert not (state.home() / "registrations.json").exists()
+
+    # An explicit wrong id is still validated; the process environment is not a fallback.
     monkeypatch.setenv(state.ENV_SESSION, "session-a")
-    accepted = mcp_server.call_tool("wakey_register", {"project": "dense"})
+    refused = mcp_server.call_tool("wakey_register", {"project": "dense", "session": "session-ghost"})
+    assert refused.startswith("error: registration refused") and "not live" in refused
+    assert not session_file.exists()
+
+    monkeypatch.delenv(state.ENV_SESSION, raising=False)
+    accepted = mcp_server.call_tool("wakey_register", {"project": "dense", "session": "session-a"})
     assert "registered: project=dense session=session-a" in accepted
-    assert _read(state.home().parent / "DenseAnalysis" / ".wakey" / "session.json")["workspace"] == dense
+    assert _read(session_file)["workspace"] == dense
     assert os.path.isfile(state.home() / "registrations.json")
+
+
+def test_register_over_real_mcp_stdio_requires_session_with_no_env(
+        wakey_home, tmp_path):
+    dense = _dense(tmp_path, wakey_home, [
+        {"id": "session-a", "cwd": str(tmp_path / "DenseAnalysis")},
+    ])
+    session_file = state.home().parent / "DenseAnalysis" / ".wakey" / "session.json"
+    env = os.environ.copy()
+    env.pop(state.ENV_SESSION, None)
+    assert state.ENV_SESSION not in env
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "wakey", "mcp"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        bufsize=1,
+        env=env,
+    )
+    try:
+        _initialize(proc)
+        _send(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        tools = {tool["name"]: tool for tool in _recv(proc)["result"]["tools"]}
+        schema = tools["wakey_register"]["inputSchema"]
+        assert set(schema["required"]) == {"project", "session"}
+        assert "$env:DSH_SESSION_ID" in schema["properties"]["session"]["description"]
+
+        # The exact broken call from the transcript: project only, no session.
+        missing = _call(proc, 3, "wakey_register", {"project": "dense"})
+        text = missing["result"]["content"][0]["text"]
+        assert "missing required 'session' MCP parameter" in text
+        assert "$env:DSH_SESSION_ID" in text
+        assert "--session" not in text
+        assert not session_file.exists()
+        assert not (state.home() / "registrations.json").exists()
+
+        # With the same unset env, the explicit argument succeeds over stdio.
+        accepted = _call(proc, 4, "wakey_register",
+                         {"project": "dense", "session": "session-a"})
+        text = accepted["result"]["content"][0]["text"]
+        assert accepted["result"]["isError"] is not True
+        assert "registered: project=dense session=session-a" in text
+        registered = _read(session_file)
+        assert registered["project"] == "dense"
+        assert registered["session"] == "session-a"
+        assert registered["workspace"] == dense
+        assert isinstance(registered["registered_at"], str) and registered["registered_at"]
+    finally:
+        if proc.stdin:
+            proc.stdin.close()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)

@@ -801,9 +801,10 @@ test('pin guard: a pin in another cwd is refused and held, then delivered once i
   const pinned = new FakeAgent()
   const other = new FakeAgent()
   const agents = new Map([['session-pinned', pinned], ['session-other', other]])
+  const workspace = path.join(home, 'DenseAnalysis')
   const sessions = [
     { id: 'session-pinned', cwd: 'D:\\workspace\\OtherProject' },
-    { id: 'session-other', cwd: 'D:\\workspace\\DenseAnalysis' },
+    { id: 'session-other', cwd: workspace },
   ]
   fs.writeFileSync(path.join(home, 'session-pins.json'),
     JSON.stringify({ dense: 'session-pinned' }))
@@ -814,7 +815,7 @@ test('pin guard: a pin in another cwd is refused and held, then delivered once i
   bridge.start()
   try {
     bridge.ingest({ id: 'r:guard:1', remote: 'lab', seq: 1, type: 'monitor', project: 'dense',
-      target: 'workspace:D:\\workspace\\DenseAnalysis', label: 'stall', job: 'g1' })
+      target: `workspace:${workspace}`, label: 'stall', job: 'g1' })
     bridge.pump()
     await new Promise((resolve) => setTimeout(resolve, 80))
     assert.equal(pinned.received.length, 0)
@@ -824,10 +825,10 @@ test('pin guard: a pin in another cwd is refused and held, then delivered once i
       && line.includes('does not match project workspace')), `reason logged: ${logs.join(' | ')}`)
     const saved = JSON.parse(fs.readFileSync(path.join(home, 'wakey-plugin-state.json'), 'utf8'))
     assert.deepEqual(saved.liveSessions, sessions)
-    assert.deepEqual(saved.workspaces, { dense: 'D:\\workspace\\DenseAnalysis' })
+    assert.deepEqual(saved.workspaces, { dense: workspace })
     assert.equal(saved.pluginPid, process.pid)
     assert.equal(typeof saved.liveSessionsAt, 'number')
-    sessions[0].cwd = 'D:\\workspace\\DenseAnalysis'
+    sessions[0].cwd = workspace
     bridge.pump()
     await waitFor(() => pinned.received.length === 1)
     assert.match(textOf(pinned.received[0].message), /g1/)
@@ -843,7 +844,8 @@ test('pin guard: --force overrides a live cwd mismatch and a not-live pin', asyn
   const pinned = new FakeAgent()
   const other = new FakeAgent()
   const agents = new Map([['session-pinned', pinned], ['session-other', other]])
-  const sessions = [{ id: 'session-other', cwd: 'D:\\workspace\\DenseAnalysis' }]
+  const workspace = path.join(home, 'DenseAnalysis')
+  const sessions = [{ id: 'session-other', cwd: workspace }]
   fs.writeFileSync(path.join(home, 'session-pins.json'),
     JSON.stringify({ dense: { session: 'session-pinned', force: true } }))
   const logs = []
@@ -853,7 +855,7 @@ test('pin guard: --force overrides a live cwd mismatch and a not-live pin', asyn
   bridge.start()
   try {
     bridge.ingest({ id: 'r:guard:2', remote: 'lab', seq: 2, type: 'monitor', project: 'dense',
-      target: 'workspace:D:\\workspace\\DenseAnalysis', label: 'stall', job: 'g2' })
+      target: `workspace:${workspace}`, label: 'stall', job: 'g2' })
     bridge.pump()
     await new Promise((resolve) => setTimeout(resolve, 80))
     assert.equal(pinned.received.length, 0)
@@ -874,6 +876,7 @@ test('pin guard: the WakeyWakey workspace session is never pinned for another pr
   const home = tmpHome()
   const own = new FakeAgent()
   const agents = new Map([['session-wakey', own]])
+  const workspace = path.join(home, 'DenseAnalysis')
   const sessions = [{ id: 'session-wakey', cwd: path.dirname(home) }]
   fs.writeFileSync(path.join(home, 'session-pins.json'),
     JSON.stringify({ dense: { session: 'session-wakey', force: true } }))
@@ -884,7 +887,7 @@ test('pin guard: the WakeyWakey workspace session is never pinned for another pr
   bridge.start()
   try {
     bridge.ingest({ id: 'r:guard:3', remote: 'lab', seq: 3, type: 'monitor', project: 'dense',
-      target: 'workspace:D:\\workspace\\DenseAnalysis', label: 'stall', job: 'g3' })
+      target: `workspace:${workspace}`, label: 'stall', job: 'g3' })
     bridge.pump()
     await new Promise((resolve) => setTimeout(resolve, 80))
     assert.equal(own.received.length, 0)
@@ -1309,7 +1312,7 @@ test('redelivery to another session never releases held successes or moves the p
   const home = tmpHome()
   const owner = new FakeAgent()
   const other = new FakeAgent()
-  const workspace = 'D:\\workspace\\DenseAnalysis'
+  const workspace = path.join(home, 'DenseAnalysis')
   const sessions = [{ id: 'session-owner', cwd: workspace }, { id: 'session-other', cwd: workspace }]
   fs.writeFileSync(path.join(home, 'session-pins.json'), JSON.stringify({ dense: 'session-owner' }))
   const bridge = makeBridge(home, new Map([['session-owner', owner], ['session-other', other]]), {
