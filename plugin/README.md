@@ -31,6 +31,14 @@ Hosts over the same `WAKEY_HOME` cannot double-deliver.
 (`DSH_INSTALL_DIR`, then `resources/app.asar/dsh/node_modules`). If it cannot be resolved the plugin
 logs one `wakey-dsh: FATAL ...` line and does not start — there is no fallback message shape.
 
+The plugin also saves local health telemetry (`lastDeliveryAt` and a `health` snapshot) for
+`wakey health`: daemon liveness/last tick, real stream data age (reconnect attempts do not count),
+live sessions, pins and the oldest pending/held wake. On Windows it shows a notification to the
+user — never an agent wake — once when a daemon tick or stream is stale for more than 10 minutes,
+or when a pinned session is offline with wakes waiting. When the condition clears it shows one
+recovery notification. Episode state is persisted, so restarting the plugin during an episode
+does not repeat it. Dry-run never sends a toast and never advances `lastDeliveryAt`.
+
 ## Config (plugin row `config`)
 
 | key | default | meaning |
@@ -73,6 +81,9 @@ line means the plugin refused to start (no fallback shape).
 - `capped` — jobs whose cap note was sent;
 - `delivered` — last 200 event ids (replay guard);
 - `orphans` — events without a session (job launched outside dsh).
+- `workspacePending` / `pending` / `held` — wake queues and held successes counted by `wakey health`;
+- `lastDeliveryAt` — epoch ms of the last real followup/steer (not dry-run or held release log only);
+- `health` — plugin/daemon/stream snapshot and active notification episodes.
 
 ## dsh internals this depends on (may change between versions)
 

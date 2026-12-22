@@ -12,6 +12,8 @@
     "wakey-bridge.js",
     "journal.js",
     "remotes.js",
+    "health.js",
+    "notify.js",
     "cordis.patch.yml",
     "README.md",
     "test"

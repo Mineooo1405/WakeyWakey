@@ -52,6 +52,7 @@ uv sync                                             # python 3.10+, standard lib
 wakey install                                       # dsh plugin + MCP row (backs up profile files)
 wakey install --remote lab                          # optional: server pieces to an ssh alias
 wakey doctor                                        # env, rows, plugin, remote health
+wakey health                                        # one line: OK, or the laptop/plugin problem
 # then restart the dsh app so the plugin loads
 
 wakey run --name train --expect 'ckpt/*.pt' -- python train.py

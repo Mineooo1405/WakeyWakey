@@ -18,6 +18,7 @@ import { pathToFileURL } from 'node:url'
 
 import { WakeyBridge, logLine } from './wakey-bridge.js'
 import { RemoteStreams } from './remotes.js'
+import { showWindowsToast } from './notify.js'
 
 export const name = 'wakey-dsh'
 export const inject = ['agents', 'sessions']
@@ -73,6 +74,8 @@ export function apply(ctx, config = {}) {
     getAgent: (sessionId) => ctx.agents.get(sessionId),
     listSessions: () => ctx.sessions.list()
       .map((session) => ({ id: session.id, cwd: session.header && session.header.cwd })),
+    getStreamHealth: () => streams ? streams.health() : {},
+    notify: (note) => showWindowsToast(note),
     wakeOnSuccess: config.wakeOnSuccess !== false,
     coalesceSeconds: config.coalesceSeconds ?? DEFAULT_COALESCE_SECONDS,
     capPerHour: config.capPerHour ?? DEFAULT_CAP_PER_HOUR,

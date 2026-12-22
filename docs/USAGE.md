@@ -384,6 +384,7 @@ wakey playbook dry-run <file> [--event JSON|FILE] [--sample RULE] [--attempt N]
 wakey mcp [--remote HOST] [--consumer C]
 wakey hook stop [--wait S] --remote HOST --consumer C [--format {copilot,exit2}]
 wakey held [PROJECT]                                  list held successes
+wakey health                                          one-line daemon/stream/pin/queue health
 wakey policy PROJECT [--successes {hold,wake}] [--max-hold-min N]  per-project wake policy
 wakey install [--profile DIR] [--dry-run] [--remote HOST] [--upload-only]
 wakey uninstall [--profile DIR] [--dry-run] [--remote HOST]
@@ -415,6 +416,16 @@ Per-project config: `<WAKEY_HOME>/projects/<project>.json`
 `{"wake_policy": {"successes": "hold"|"wake", "max_hold_min": 120}}` (default `hold`, 120).
 `wakey policy PROJECT --successes hold --max-hold-min 120` writes it; `wakey held PROJECT`
 lists what is currently held.
+
+`wakey health` is a local, read-only summary of the plugin's saved telemetry. It prints one
+line starting `OK` (exit 0), or `PROBLEM` with the reasons and measurements (exit 1): plugin
+telemetry age, each daemon's liveness and last-tick age, each remote stream's connection and
+last-data age, pinned-session liveness/workspace, pending and held counts with the oldest
+pending-or-held age, and the last actual delivery time. On Windows the updated plugin also
+shows a local toast once when a daemon tick or stream has been stale for more than 10 minutes,
+or when wakes wait on an offline pinned session; it shows one recovery toast when the
+condition clears. These notifications go to the user, not to an agent; dry runs never send
+agent wakes or update the last-delivery time.
 
 ---
 

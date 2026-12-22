@@ -1796,6 +1796,21 @@ def cmd_held(argv: list[str]) -> int:
     return 0
 
 
+def cmd_health(argv: list[str]) -> int:
+    """Print one local health line: OK, or PROBLEM and the observed metrics."""
+    parser = argparse.ArgumentParser(prog="wakey health")
+    parser.parse_args(argv)
+    from wakey import health as health_mod
+
+    try:
+        report = health_mod.assess_home(state.home())
+    except (OSError, ValueError) as err:
+        print(f"PROBLEM cannot read plugin health state: {_one_line(str(err))}")
+        return 1
+    print(report.line())
+    return 0 if report.ok else 1
+
+
 def cmd_policy(argv: list[str]) -> int:
     """Show or set a project's wake policy (read by the plugin at delivery)."""
     parser = argparse.ArgumentParser(prog="wakey policy")
@@ -1883,6 +1898,7 @@ HELP = """usage: wakey <command> [options]
   pin PROJECT SESSION [--force] | pin --remove PROJECT | pin --list   pin a project's wakes to one live dsh session in its workspace
   register --project PROJECT                               register this live session in the project workspace
   held [PROJECT]                                          held successes in the plugin state
+  health                                                  one-line daemon/stream/pin/queue health from plugin telemetry
   policy PROJECT [--successes hold|wake] [--max-hold-min N]  per-project wake policy
   playbook validate <file>                                check a playbook file
   playbook dry-run <file> [--sample RULE]                 render one sample wake
@@ -1946,6 +1962,7 @@ def main(argv: list[str] | None = None) -> int:
         "pin": cmd_pin,
         "register": cmd_register,
         "held": cmd_held,
+        "health": cmd_health,
         "policy": cmd_policy,
         "event": cmd_event,
         "redeliver": cmd_redeliver,

@@ -10,6 +10,12 @@ oom_killed labels (already committed in `e16e380`/`ba12bcf`); canonical `externa
 and `progress_check`/`progress_check_at` with old keys read; standard `WAKEY step=...` line;
 `wakey journal note`; command help/project-init/doctor summary tickets; pyz tests no longer
 rebuild `dist`; mock-project report-only plan in [mock-project-plan.md](mock-project-plan.md).
+Latest offline addition (not deployed): `wakey health`, persisted plugin health telemetry,
+local Windows notifications for >10 min stale daemon/stream or wakes pending on an offline
+pin (one per episode plus recovery), real-delivery timestamps and held-release `held#seq`
+log labels — see [decisions/2026-12-22.md](decisions/2026-12-22.md). `wakey health` reads
+the old plugin state as `PROBLEM ... no health telemetry` until the app restarts with the
+updated plugin; the restart is still frozen.
 The app restart and DenseAnalysis-dependent deployment are still frozen.
 
 ## Deployed state
@@ -132,6 +138,7 @@ The status table in [README.md](../README.md) is authoritative; one line each:
 .\.venv\Scripts\wakey.exe install --remote lab --upload-only
 .\.venv\Scripts\wakey.exe pin dense <session-id>        # pin --list / pin --remove
 .\.venv\Scripts\wakey.exe held dense ; wakey policy dense --max-hold-min 30
+.\.venv\Scripts\wakey.exe health
 .\.venv\Scripts\wakey.exe journal --tail 20 ; wakey jobs
 .\.venv\Scripts\wakey.exe project show dense
 .\.venv\Scripts\python.exe scripts\build_pyz.py

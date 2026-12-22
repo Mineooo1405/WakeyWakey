@@ -76,6 +76,9 @@ export class RemoteStreams {
     this.attempts = new Map()
     this.connectedAt = new Map()
     this.lastLineAt = new Map()
+    // Time of the last bytes actually received from the server. Reconnect
+    // attempts must not make a dead stream look fresh to health checks.
+    this.lastDataAt = new Map()
     this.stoppedRemotes = new Set()
     this.stopped = false
   }
@@ -87,6 +90,19 @@ export class RemoteStreams {
       // the bridge creates it too; a read-only dir only costs the cursor file
     }
     for (const name of Object.keys(this.remotes)) this.connect(name)
+  }
+
+  /** Runtime stream telemetry persisted by WakeyBridge for `wakey health`. */
+  health() {
+    const out = {}
+    for (const name of Object.keys(this.remotes)) {
+      out[name] = {
+        connected: this.children.has(name) && !this.stopped && !this.stoppedRemotes.has(name),
+        last_line_at: this.lastDataAt.get(name) || 0,
+        last_connected_at: this.connectedAt.get(name) || 0,
+      }
+    }
+    return out
   }
 
   /**
@@ -217,6 +233,7 @@ export class RemoteStreams {
 
   _onData(name, chunk) {
     this.lastLineAt.set(name, this.now())
+    this.lastDataAt.set(name, this.now())
     const buffer = (this.buffers.get(name) || '') + chunk.toString('utf8')
     const lines = buffer.split('\n')
     this.buffers.set(name, lines.pop() ?? '')

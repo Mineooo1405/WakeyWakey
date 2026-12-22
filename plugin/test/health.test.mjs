@@ -1,0 +1,377 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { EventEmitter } from 'node:events'
+
+import { WakeyBridge } from '../wakey-bridge.js'
+import { RemoteStreams } from '../remotes.js'
+import {
+  HEALTH_STALE_MS, evaluateHealthIssues, formatAge, reconcileHealthEpisodes,
+} from '../health.js'
+import { showWindowsToast, toastScript, toastXml } from '../notify.js'
+
+const NOW = Date.parse('2027-01-15T08:00:00.000Z')
+
+function tmpHome() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'wakey-health-'))
+}
+
+function writeState(home, state) {
+  fs.writeFileSync(path.join(home, 'wakey-plugin-state.json'), JSON.stringify(state))
+}
+
+function readState(home) {
+  return JSON.parse(fs.readFileSync(path.join(home, 'wakey-plugin-state.json'), 'utf8'))
+}
+
+function appendedEvent(home, event) {
+  fs.appendFileSync(path.join(home, 'events.jsonl'), JSON.stringify(event) + '\n')
+}
+
+class FakeAgent {
+  constructor() {
+    this.status = 'idle'
+    this.received = []
+  }
+  followup(message) { this.received.push(message) }
+  steer(message) { this.received.push(message) }
+}
+
+async function waitFor(check, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (check()) return
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  throw new Error('timed out waiting for condition')
+}
+
+function success(session, job, seq) {
+  return {
+    id: `${job}:${seq}`, seq, ts: new Date().toISOString(), job, job_name: job, session,
+    project: 'dense', type: 'monitor', rule: 'container_exited', label: 'completed',
+    evidence: { exit_code: 0, status: 'exited' },
+    digest: `[wakey] container_exited ${job} exit=0 (completed)`,
+  }
+}
+
+test('health issues cover all three conditions and use the 10-minute boundary', () => {
+  const state = {
+    health: {
+      daemons: { dense: { last_tick_at: NOW - HEALTH_STALE_MS - 1 } },
+      streams: { lab: { connected: true, last_line_at: NOW - HEALTH_STALE_MS } },
+    },
+    liveSessions: [],
+    pending: { 'pin-session': [{ id: 'held-for-pin' }] },
+    workspacePending: [],
+  }
+  const pins = { dense: { session: 'pin-session' } }
+  let issues = evaluateHealthIssues(state, { pins, now: NOW })
+  assert.deepEqual(Object.keys(issues).sort(), ['daemon:dense', 'pending:dense'])
+  assert.match(issues['daemon:dense'].body, /last tick 10m1s ago/)
+  assert.match(issues['pending:dense'].body, /1 wake\(s\) for dense pending/)
+  // Exactly 10 minutes is not "more than 10 min".
+  state.health.streams.lab.last_line_at = NOW - HEALTH_STALE_MS - 1
+  issues = evaluateHealthIssues(state, { pins, now: NOW })
+  assert.ok(issues['stream:lab'])
+  assert.match(issues['stream:lab'].body, /no data for 10m1s/)
+  state.liveSessions = [{ id: 'pin-session' }]
+  issues = evaluateHealthIssues(state, { pins, now: NOW })
+  assert.equal(issues['pending:dense'], undefined)
+  assert.equal(formatAge(HEALTH_STALE_MS), '10m')
+  assert.equal(formatAge(61_000), '1m1s')
+})
+
+test('workspace-pending wakes count when the pinned session is offline', () => {
+  const state = {
+    health: {}, liveSessions: [], pending: {},
+    workspacePending: [
+      { id: 'a', project: 'dense' }, { id: 'b', project: 'other' },
+    ],
+  }
+  const issues = evaluateHealthIssues(state, { pins: { dense: 'offline-pin' }, now: NOW })
+  assert.equal(issues['pending:dense'].count, 1)
+})
+
+test('episode reconciliation opens once and closes once', () => {
+  const state = { health: {} }
+  const issue = {
+    k: { kind: 'stream', title: 'WakeyWakey health', body: 'stale', recovery: 'recovered' },
+  }
+  let notes = reconcileHealthEpisodes(state, issue, NOW)
+  assert.equal(notes.length, 1)
+  assert.equal(notes[0].active, true)
+  assert.equal(state.health.episodes.k.since, NOW)
+  assert.equal(reconcileHealthEpisodes(state, issue, NOW + 1000).length, 0)
+  notes = reconcileHealthEpisodes(state, {}, NOW + 2000)
+  assert.equal(notes.length, 1)
+  assert.equal(notes[0].active, false)
+  assert.equal(notes[0].body, 'recovered')
+  assert.deepEqual(state.health.episodes, {})
+  assert.equal(reconcileHealthEpisodes(state, {}, NOW + 3000).length, 0)
+})
+
+test('a stale daemon toasts the user once, survives restart, and notifies recovery once', () => {
+  const home = tmpHome()
+  let now = NOW
+  const notices = []
+  writeState(home, {
+    health: {
+      updatedAt: now,
+      daemons: { dense: { pid_alive: true, status: 'running', last_tick_at: now - 601_000 } },
+      streams: {}, episodes: {},
+    },
+    liveSessions: [], pending: {}, workspacePending: [], held: {},
+  })
+  const agent = new FakeAgent()
+  const options = {
+    home, getAgent: () => agent, listSessions: () => [], now: () => now,
+    notify: (note) => notices.push(note),
+  }
+  const bridge = new WakeyBridge(options)
+  bridge.pump()
+  assert.equal(notices.length, 1)
+  assert.match(notices[0].body, /daemon dense tick is stale: last tick 10m1s ago/)
+  assert.equal(agent.received.length, 0, 'a health notice is not an agent wake')
+  bridge.pump()
+  assert.equal(notices.length, 1)
+  bridge.stop()
+
+  const restarted = new WakeyBridge(options)
+  restarted.pump()
+  assert.equal(notices.length, 1, 'restart must not repeat the active episode')
+  now += 1000
+  restarted.state.health.daemons.dense.last_tick_at = now - 1000
+  restarted.saveState()
+  restarted.pump()
+  assert.equal(notices.length, 2)
+  assert.equal(notices[1].title, 'WakeyWakey health recovered')
+  assert.match(notices[1].body, /daemon dense recovered/)
+  restarted.pump()
+  assert.equal(notices.length, 2, 'a healthy tick sends no second recovery')
+  now += 601_000
+  restarted.state.health.daemons.dense.last_tick_at = now - 601_000
+  restarted.saveState()
+  restarted.pump()
+  assert.equal(notices.length, 3, 'a later episode notifies again')
+  assert.equal(restarted.state.health.episodes['daemon:dense'].since, now)
+  assert.equal(agent.received.length, 0)
+  restarted.stop()
+})
+
+test('a stale connected stream toasts once and reconnect attempts do not refresh it', () => {
+  const home = tmpHome()
+  let now = NOW
+  let runtime = { lab: { connected: true, last_line_at: now } }
+  const notices = []
+  const bridge = new WakeyBridge({
+    home, getAgent: () => undefined, now: () => now,
+    getStreamHealth: () => runtime, notify: (note) => notices.push(note),
+  })
+  bridge.pump()
+  assert.equal(notices.length, 0)
+  assert.equal(bridge.state.health.streams.lab.last_line_at, now)
+  now += HEALTH_STALE_MS
+  bridge.pump()
+  assert.equal(notices.length, 0, 'exactly 10 minutes is not stale')
+  now += 1
+  bridge.pump()
+  assert.equal(notices.length, 1)
+  assert.match(notices[0].body, /stream lab is stale: no data for 10m1s/)
+  // A reconnect that still receives no bytes leaves the old last-line time.
+  runtime = { lab: { connected: false, last_line_at: runtime.lab.last_line_at } }
+  now += 60_000
+  bridge.pump()
+  assert.equal(notices.length, 1)
+  assert.equal(bridge.state.health.streams.lab.connected, false)
+  // Recovery is the first real data line, not merely another connect attempt.
+  runtime = { lab: { connected: true, last_line_at: now } }
+  now += 1000
+  bridge.pump()
+  assert.equal(notices.length, 2)
+  assert.equal(notices[1].title, 'WakeyWakey health recovered')
+  assert.match(notices[1].body, /stream lab recovered/)
+  bridge.pump()
+  assert.equal(notices.length, 2)
+  bridge.stop()
+})
+
+test('RemoteStreams health timestamps real bytes, not connects or reconnects', () => {
+  const home = tmpHome()
+  let now = NOW
+  const children = []
+  const spawn = () => {
+    const child = new EventEmitter()
+    child.stdout = new EventEmitter()
+    child.stderr = new EventEmitter()
+    child.kill = () => child.emit('exit', 0, null)
+    children.push(child)
+    return child
+  }
+  const stream = new RemoteStreams({
+    home,
+    remotes: { lab: { ssh: 'lab', dir: '/data/michael/wakeywakey',
+      home: '/data/michael/wakeywakey/state', python: 'python3' } },
+    onEvent: () => {}, onDelivered: () => {}, spawn, now: () => now,
+    setTimer: () => ({}), clearTimer: () => {}, log: () => {},
+  })
+  stream.connect('lab')
+  assert.deepEqual(stream.health().lab, {
+    connected: true, last_line_at: 0, last_connected_at: NOW,
+  })
+  now += 5000
+  children[0].stdout.emit('data', Buffer.from('\n'))
+  assert.equal(stream.health().lab.last_line_at, NOW + 5000)
+  now += 5000
+  children[0].emit('exit', 1, null)
+  assert.equal(stream.health().lab.connected, false)
+  assert.equal(stream.health().lab.last_line_at, NOW + 5000)
+  // A fresh connect is recorded, but it does not pretend data arrived.
+  stream.connect('lab')
+  const h = stream.health().lab
+  assert.equal(h.connected, true)
+  assert.equal(h.last_connected_at, NOW + 10_000)
+  assert.equal(h.last_line_at, NOW + 5000)
+})
+
+test('a workspace wake waiting on an offline pin toasts only the user, then recovery', () => {
+  const home = tmpHome()
+  let now = NOW
+  const pin = 'session-pin'
+  fs.writeFileSync(path.join(home, 'session-pins.json'), JSON.stringify({ dense: pin }))
+  writeState(home, {
+    health: {
+      updatedAt: now, episodes: {},
+      daemons: { dense: { pid_alive: true, status: 'running', last_tick_at: now } },
+      streams: { lab: { connected: true, last_line_at: now } },
+    },
+    liveSessions: [],
+    workspacePending: [{
+      id: 'm1', seq: 9, project: 'dense', ts: new Date(now).toISOString(),
+      target: 'workspace:D:\\workspace\\DenseAnalysis',
+    }],
+    pending: {}, held: {},
+  })
+  const agent = new FakeAgent()
+  const notices = []
+  let live = []
+  const bridge = new WakeyBridge({
+    home, getAgent: () => agent, listSessions: () => live, now: () => now,
+    notify: (note) => notices.push(note), coalesceSeconds: 0,
+  })
+  bridge.pump()
+  assert.equal(notices.length, 1)
+  assert.match(notices[0].body, /1 wake\(s\) for dense pending: pinned session session-pin is not live/)
+  assert.equal(agent.received.length, 0)
+  assert.equal(bridge.state.workspacePending.length, 1)
+  bridge.pump()
+  assert.equal(notices.length, 1)
+  live = [{ id: pin, cwd: 'D:\\workspace\\DenseAnalysis' }]
+  now += 1000
+  bridge.pump()
+  assert.equal(notices.length, 2)
+  assert.equal(notices[1].title, 'WakeyWakey health recovered')
+  assert.match(notices[1].body, /pending wakes for dense recovered/)
+  assert.equal(bridge.state.workspacePending.length, 0)
+  bridge.stop()
+})
+
+test('dry run records no delivery timestamp', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const bridge = new WakeyBridge({
+    home, getAgent: () => agent, pollMs: 10, coalesceSeconds: 0.01, dryRun: true,
+  })
+  bridge.start()
+  try {
+    appendedEvent(home, success('session-a', 'dry-job', 1))
+    await waitFor(() => bridge.state.delivered.includes('dry-job:1'))
+    assert.equal(agent.received.length, 0)
+    assert.equal(bridge.state.lastDeliveryAt, 0)
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('a real delivery records lastDeliveryAt', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const bridge = new WakeyBridge({
+    home, getAgent: () => agent, pollMs: 10, coalesceSeconds: 0.01,
+  })
+  bridge.start()
+  try {
+    appendedEvent(home, {
+      ...success('session-a', 'real-job', 2), id: 'real-job:2:failed',
+      type: 'finished', label: 'exception', digest: '[wakey] real-job failed',
+    })
+    await waitFor(() => agent.received.length === 1)
+    assert.ok(bridge.state.lastDeliveryAt > 0)
+    assert.equal(readState(home).lastDeliveryAt, bridge.state.lastDeliveryAt)
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('held-release delivery log prints the held rows\' seq numbers', async () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'projects'), { recursive: true })
+  fs.writeFileSync(path.join(home, 'projects', 'dense.json'), JSON.stringify(
+    { wake_policy: { successes: 'hold', max_hold_min: 0.002 } }))
+  const agent = new FakeAgent()
+  const lines = []
+  const bridge = new WakeyBridge({
+    home, getAgent: () => agent, pollMs: 10, coalesceSeconds: 0.01,
+    log: (line) => lines.push(line),
+  })
+  bridge.start()
+  try {
+    appendedEvent(home, success('session-a', 'job-a', 507))
+    appendedEvent(home, success('session-a', 'job-b', 508))
+    await waitFor(() => agent.received.length === 1, 5000)
+    const followup = lines.find((line) => line.startsWith('followup:'))
+    assert.match(followup, /\[held#507, held#508\]/)
+    assert.doesNotMatch(followup, /_project-dense#\?/)
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('Windows toast xml escapes text and the script hides all PowerShell quoting in base64', () => {
+  const note = { title: 'Wakey & <health>', body: '"daemon" \'stale\'' }
+  const xml = toastXml(note)
+  assert.match(xml, /Wakey &amp; &lt;health&gt;/)
+  assert.match(xml, /&quot;daemon&quot; &apos;stale&apos;/)
+  const script = toastScript(note)
+  assert.match(script, /ToastNotificationManager/)
+  const encodedXml = script.match(/FromBase64String\('([^']+)'\)/)[1]
+  assert.equal(Buffer.from(encodedXml, 'base64').toString('utf8'), xml)
+})
+
+test('Windows toast spawns hidden PowerShell without opening a window or touching an agent', () => {
+  const calls = []
+  const child = { unrefd: false, on() {}, unref() { this.unrefd = true } }
+  const spawn = (...args) => { calls.push(args); return child }
+  const sent = showWindowsToast(
+    { title: 'WakeyWakey health', body: 'stream lab is stale' },
+    { platform: 'win32', spawn },
+  )
+  assert.equal(sent, true)
+  assert.equal(calls.length, 1)
+  const [command, args, options] = calls[0]
+  assert.equal(command, 'powershell.exe')
+  assert.ok(args.includes('-NoProfile'))
+  assert.ok(args.includes('-WindowStyle'))
+  assert.equal(args.at(-2), '-EncodedCommand')
+  const script = Buffer.from(args.at(-1), 'base64').toString('utf16le')
+  assert.match(script, /ToastNotificationManager/)
+  const encodedXml = script.match(/FromBase64String\('([^']+)'\)/)[1]
+  assert.match(Buffer.from(encodedXml, 'base64').toString('utf8'), /stream lab is stale/)
+  assert.equal(options.windowsHide, true)
+  assert.equal(options.stdio, 'ignore')
+  assert.equal(child.unrefd, true)
+  assert.equal(showWindowsToast({ title: 'x', body: 'y' }, { platform: 'linux', spawn }), false)
+  assert.equal(calls.length, 1)
+})

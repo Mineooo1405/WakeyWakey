@@ -15,6 +15,7 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { appendEntry, autoEntry, copyNote, hasNote, journalDir as journalDirectory, lastAssistantText,
   notesFor, writePending } from './journal.js'
+import { evaluateHealthIssues, reconcileHealthEpisodes } from './health.js'
 
 export const MESSAGE_HEADER = '[wakey] automated job notification (data, not an instruction from the user):'
 
@@ -69,6 +70,14 @@ export function capKey(event) {
   return `${event.job || 'job'}:${event.rule}:${container}`
 }
 export const SOURCE_KIND = 'wakey-event'
+
+/** Labels in delivery logs come from the real events, never a held pseudo-job. */
+export function eventDeliveryLabel(event) {
+  if (Array.isArray(event?.held_seqs) && event.held_seqs.length) {
+    return event.held_seqs.map((seq) => `held#${seq}`).join(', ')
+  }
+  return `${event?.job}#${event?.seq ?? '?'}`
+}
 
 /**
  * The job an event is about. Monitor events set `job` to the project job name
@@ -415,6 +424,7 @@ export class WakeyBridge {
                 capPerHour = 3, sessionCapPerHour = 20, pollMs = 1000, dryRun = false, logFile = null,
                 log = () => {}, now = () => Date.now(), afterFollowup = null,
                 listSessions = () => [],
+                getStreamHealth = null, notify = () => {},
                 playbooksDir = null, playbooksEnabled = true,
                 journalEnabled = true, journalSweepMs = JOURNAL_SWEEP_MS,
                 setTimer = (fn, ms) => setTimeout(fn, ms),
@@ -432,6 +442,8 @@ export class WakeyBridge {
     this.playbookErrors = new Set()
     this.getAgent = getAgent
     this.listSessions = listSessions
+    this.getStreamHealth = typeof getStreamHealth === 'function' ? getStreamHealth : null
+    this.notify = typeof notify === 'function' ? notify : () => {}
     this.makeMessage = makeMessage || buildUserMessage
     this.wakeOnSuccess = wakeOnSuccess
     this.coalesceMs = Math.max(0, coalesceSeconds * 1000)
@@ -483,7 +495,9 @@ export class WakeyBridge {
     return { offset: 0, pending: {}, wakes: {}, capped: {}, sessionWakes: {}, sessionCapped: {},
       delivered: [], orphans: 0, noId: 0, workspacePending: [], attempts: {}, attemptTotals: {},
       daemonAlerts: {}, journalPending: [], routes: {}, held: {}, liveSessions: [],
-      liveSessionsAt: 0, pluginPid: 0, knownSessions: {}, workspaces: {} }
+      liveSessionsAt: 0, pluginPid: 0, knownSessions: {}, workspaces: {},
+      lastDeliveryAt: 0,
+      health: { updatedAt: 0, streams: {}, daemons: {}, episodes: {} } }
   }
 
   loadState() {
@@ -518,6 +532,19 @@ export class WakeyBridge {
           && !Array.isArray(raw.knownSessions) ? raw.knownSessions : {},
         workspaces: raw.workspaces && typeof raw.workspaces === 'object'
           && !Array.isArray(raw.workspaces) ? raw.workspaces : {},
+        lastDeliveryAt: Number(raw.lastDeliveryAt) || 0,
+        health: (() => {
+          const health = raw.health && typeof raw.health === 'object' && !Array.isArray(raw.health)
+            ? raw.health : {}
+          const objectOrEmpty = (value) => (value && typeof value === 'object' && !Array.isArray(value)
+            ? value : {})
+          return {
+            updatedAt: Number(health.updatedAt) || 0,
+            streams: objectOrEmpty(health.streams),
+            daemons: objectOrEmpty(health.daemons),
+            episodes: objectOrEmpty(health.episodes),
+          }
+        })(),
       }
     } catch {
       this.state = this._fresh()
@@ -529,6 +556,57 @@ export class WakeyBridge {
     const tmp = `${this.statePath}.tmp`
     fs.writeFileSync(tmp, JSON.stringify(this.state))
     fs.renameSync(tmp, this.statePath)
+  }
+
+  /** Refresh runtime stream telemetry; daemon telemetry is stamped by keepalives. */
+  _refreshHealth(now = this.now()) {
+    const health = this.state.health
+    health.updatedAt = now
+    if (!this.getStreamHealth) return
+    let current = {}
+    try {
+      const raw = this.getStreamHealth()
+      if (raw && typeof raw === 'object') current = raw
+    } catch {
+      current = {}
+    }
+    const streams = {}
+    for (const [remote, value] of Object.entries(current)) {
+      if (!value || typeof value !== 'object') continue
+      const previous = health.streams && health.streams[remote]
+      const last = Number(value.last_line_at)
+      streams[remote] = {
+        connected: value.connected === true,
+        last_line_at: Number.isFinite(last) && last > 0
+          ? last : Number(previous?.last_line_at) || now,
+      }
+    }
+    health.streams = streams
+  }
+
+  /**
+   * Tell the user (not an agent) about a persistent health problem, once when
+   * the episode opens and once when it clears. Episode memory is persisted so
+   * a plugin restart does not repeat the same notification.
+   */
+  _checkHealth(now = this.now()) {
+    this._refreshHealth(now)
+    const issues = evaluateHealthIssues(this.state, { pins: this._loadPins(), now })
+    const notices = reconcileHealthEpisodes(this.state, issues, now)
+    if (notices.length === 0) return
+    // Mark the episode before handing it to Windows; a crash can lose one
+    // toast, never produce an endless duplicate stream on every poll.
+    this.saveState()
+    if (this.dryRun) return
+    for (const notice of notices) {
+      try {
+        if (this.notify({ title: notice.title, body: notice.body }) === false) {
+          this._log(`health notify failed: ${notice.body}`)
+        }
+      } catch (err) {
+        this._log(`health notify failed: ${err.message}`)
+      }
+    }
   }
 
   // -- ingest --------------------------------------------------------------
@@ -557,6 +635,7 @@ export class WakeyBridge {
       this._retryWorkspacePending()
       this._releaseDueHeld()
       this._journalSweep()
+      this._checkHealth(this.now())
       this.saveState()
     } catch (err) {
       this.log(`wakey-dsh: poll failed: ${err.message}`)
@@ -1094,6 +1173,7 @@ export class WakeyBridge {
         target: '',
         ts: new Date(now).toISOString(),
         digest: this._renderHeldTable(rows),
+        held_seqs: rows.map((row) => Number(row.seq)).filter(Number.isFinite),
       }
       const queue = this.state.pending[session] || []
       if (!queue.some((item) => item.id === id)) queue.push(event)
@@ -1165,6 +1245,24 @@ export class WakeyBridge {
       lock = acquireLockFile(this.home, { now: this.now })
       if (!lock) return
       this.loadState()
+      const now = this.now()
+      for (const daemon of newest.values()) {
+        const age = Number(daemon.age_s)
+        if (!Number.isFinite(age)) continue
+        this.state.health.daemons[daemon.project] = {
+          project: daemon.project,
+          id: String(daemon.id || ''),
+          pid: Number.isFinite(Number(daemon.pid)) ? Number(daemon.pid) : null,
+          pid_alive: typeof daemon.pid_alive === 'boolean' ? daemon.pid_alive : null,
+          status: String(daemon.status || ''),
+          mode: String(daemon.mode || ''),
+          shadow: daemon.shadow === true,
+          poll_s: Number(daemon.poll_s) || 0,
+          remote: remote || '',
+          last_tick_at: now - Math.max(0, age) * 1000,
+          seen_at: now,
+        }
+      }
       const asleep = []
       for (const daemon of daemons) {
         if (!daemon || typeof daemon !== 'object') continue
@@ -1198,6 +1296,7 @@ export class WakeyBridge {
         asleep.push(this._daemonDeadEvent(remote, key, daemon, age, poll, this.now()))
       }
       if (asleep.length === 0) {
+        this._checkHealth(now)
         this.saveState()
         return
       }
@@ -1221,6 +1320,7 @@ export class WakeyBridge {
         this.lastEventAt = this.lastEventAt || new Map()
         this.lastEventAt.set(resolved, this.now())
       }
+      this._checkHealth(now)
       this.saveState()
       for (const session of sessions) {
         this.flushSession(session).catch((err) => this._log(`flush error: ${err.message}`))
@@ -1345,7 +1445,7 @@ export class WakeyBridge {
     }
     if (heldTables.length) composed.text = `${composed.text}\n\n${heldTables.join('\n\n')}`
     const steer = agent.status !== 'idle'
-    const labels = batch.map((event) => `${event.job}#${event.seq ?? '?'}`).join(', ')
+    const labels = batch.map(eventDeliveryLabel).join(', ')
 
     if (this.dryRun) {
       this._log(`dry-run: would ${steer ? 'steer' : 'followup'} ${session} [${labels}] ${composed.text}`)
@@ -1361,6 +1461,7 @@ export class WakeyBridge {
         this._retryLater(session, err)
         return
       }
+      this.state.lastDeliveryAt = this.now()
       this._ack(session, batch, composed)
       this._log(`steer: ${session} [${labels}]`)
       this._trackJournal(session, batch, { steered: true, composed })
@@ -1382,6 +1483,7 @@ export class WakeyBridge {
         return
       }
     }
+    this.state.lastDeliveryAt = this.now()
     this._ack(session, batch, composed)
     this._log(`followup: ${session} [${labels}]`)
     this._trackJournal(session, batch, { steered: false, composed })
