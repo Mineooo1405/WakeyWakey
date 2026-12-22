@@ -81,4 +81,6 @@ cmd: sh -c sleep 120; exit 1
 Windows note: a local job does not outlive the app (tray → Quit kills it); you get one `lost` wake
 on the next start instead of a silent loss. Lab jobs are unaffected.
 
-Tests: `uv run pytest`, `node --test plugin/test/`.
+Tests: `uv run pytest`, `node --test plugin/test/`. Both suites refuse file I/O against live
+project workspaces or this checkout's real `.wakey` state; test fixtures use temporary
+directories only.

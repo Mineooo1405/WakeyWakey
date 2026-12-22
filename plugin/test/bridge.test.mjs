@@ -1,3 +1,4 @@
+import './workspace-guard.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -8,6 +9,10 @@ import { MESSAGE_HEADER, WakeyBridge, acquireLockFile, capKey, releaseLockFile }
 
 function tmpHome() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'wakey-dsh-'))
+}
+
+function tempWorkspace(home) {
+  return path.join(home, 'CD-QueryPredict')
 }
 
 function appendEvent(home, event) {
@@ -556,14 +561,14 @@ test('workspace target goes to the newest live session in that cwd (case/slash-i
   const newAgent = new FakeAgent()
   const agents = new Map([['session-old', oldAgent], ['session-new', newAgent]])
   const sessions = [
-    { id: 'session-old', cwd: 'D:\\workspace\\CD-QueryPredict' },
-    { id: 'session-new', cwd: 'd:/workspace/cd-querypredict/' },
+    { id: 'session-old', cwd: tempWorkspace(home) },
+    { id: 'session-new', cwd: tempWorkspace(home).replace(/\\/g, '/').toLowerCase() + '/' },
   ]
   const bridge = makeBridge(home, agents, { listSessions: () => sessions })
   bridge.start()
   try {
     bridge.ingest({ id: 'r:lab:10', remote: 'lab', seq: 10, type: 'monitor',
-      target: 'workspace:D:\\workspace\\CD-QueryPredict', label: 'stall', job: 'm10' })
+      target: `workspace:${tempWorkspace(home)}`, label: 'stall', job: 'm10' })
     bridge.pump()
     await waitFor(() => newAgent.received.length === 1)
     assert.equal(oldAgent.received.length, 0)
@@ -580,17 +585,17 @@ test('handoff: a workspace event after the new session opens goes to the new ses
   const oldAgent = new FakeAgent()
   const newAgent = new FakeAgent()
   const agents = new Map([['session-old', oldAgent], ['session-new', newAgent]])
-  const sessions = [{ id: 'session-old', cwd: 'D:\\workspace\\CD-QueryPredict' }]
+  const sessions = [{ id: 'session-old', cwd: tempWorkspace(home) }]
   const bridge = makeBridge(home, agents, { listSessions: () => sessions })
   bridge.start()
   try {
     bridge.ingest({ id: 'r:lab:11', remote: 'lab', seq: 11, type: 'monitor',
-      target: 'workspace:D:\\workspace\\CD-QueryPredict', label: 'stall', job: 'm11' })
+      target: `workspace:${tempWorkspace(home)}`, label: 'stall', job: 'm11' })
     bridge.pump()
     await waitFor(() => oldAgent.received.length === 1)
-    sessions.push({ id: 'session-new', cwd: 'D:\\workspace\\CD-QueryPredict' })
+    sessions.push({ id: 'session-new', cwd: tempWorkspace(home) })
     bridge.ingest({ id: 'r:lab:12', remote: 'lab', seq: 12, type: 'monitor',
-      target: 'workspace:D:\\workspace\\CD-QueryPredict', label: 'stall', job: 'm12' })
+      target: `workspace:${tempWorkspace(home)}`, label: 'stall', job: 'm12' })
     bridge.pump()
     await waitFor(() => newAgent.received.length === 1)
     assert.equal(oldAgent.received.length, 1, 'the idle old session gets nothing new')
@@ -611,14 +616,14 @@ test('workspace target with no live session stays pending until one opens there'
   bridge.start()
   try {
     bridge.ingest({ id: 'r:lab:13', remote: 'lab', seq: 13, type: 'monitor',
-      target: 'workspace:D:\\workspace\\CD-QueryPredict', label: 'queue_empty', job: 'm13' })
+      target: `workspace:${tempWorkspace(home)}`, label: 'queue_empty', job: 'm13' })
     bridge.pump()
     await new Promise((resolve) => setTimeout(resolve, 120))
     assert.equal(agent.received.length, 0)
     assert.equal(bridge.state.workspacePending.length, 1, 'event is held, not dropped')
     assert.equal(consumed.filter((event) => event.id === 'r:lab:13').length, 1,
       'the remote cursor may move even while the event is held')
-    sessions.push({ id: 'session-a', cwd: 'D:\\workspace\\CD-QueryPredict' })
+    sessions.push({ id: 'session-a', cwd: tempWorkspace(home) })
     bridge.pump()
     await waitFor(() => agent.received.length === 1)
     assert.equal(bridge.state.workspacePending.length, 0)
@@ -650,18 +655,18 @@ test('sticky: a project wake keeps the session that took the last wake', async (
   const a = new FakeAgent()
   const b = new FakeAgent()
   const agents = new Map([['session-a', a], ['session-b', b]])
-  const sessions = [{ id: 'session-a', cwd: 'D:\\workspace\\CD-QueryPredict' }]
+  const sessions = [{ id: 'session-a', cwd: tempWorkspace(home) }]
   const bridge = makeBridge(home, agents, { listSessions: () => sessions })
   bridge.start()
   try {
     bridge.ingest({ id: 'r:lab:20', remote: 'lab', seq: 20, type: 'monitor', project: 'dense',
-      target: 'workspace:D:\\workspace\\CD-QueryPredict', label: 'stall', job: 'm20' })
+      target: `workspace:${tempWorkspace(home)}`, label: 'stall', job: 'm20' })
     bridge.pump()
     await waitFor(() => a.received.length === 1)
     assert.equal(bridge.state.routes.dense.session, 'session-a')
-    sessions.push({ id: 'session-b', cwd: 'D:\\workspace\\CD-QueryPredict' })
+    sessions.push({ id: 'session-b', cwd: tempWorkspace(home) })
     bridge.ingest({ id: 'r:lab:21', remote: 'lab', seq: 21, type: 'monitor', project: 'dense',
-      target: 'workspace:D:\\workspace\\CD-QueryPredict', label: 'stall', job: 'm21' })
+      target: `workspace:${tempWorkspace(home)}`, label: 'stall', job: 'm21' })
     bridge.pump()
     await waitFor(() => a.received.length === 2)
     assert.equal(b.received.length, 0, 'the newer live session does not steal a sticky route')
@@ -676,7 +681,7 @@ test('sticky: the route moves to the newest live session when the sticky one is 
   const a = new FakeAgent()
   const b = new FakeAgent()
   const agents = new Map([['session-a', a], ['session-b', b]])
-  const sessions = [{ id: 'session-a', cwd: 'D:\\workspace\\CD-QueryPredict' }]
+  const sessions = [{ id: 'session-a', cwd: tempWorkspace(home) }]
   const logs = []
   const bridge = makeBridge(home, agents, {
     listSessions: () => sessions, log: (message) => logs.push(message),
@@ -684,14 +689,14 @@ test('sticky: the route moves to the newest live session when the sticky one is 
   bridge.start()
   try {
     bridge.ingest({ id: 'r:lab:22', remote: 'lab', seq: 22, type: 'monitor', project: 'dense',
-      target: 'workspace:D:\\workspace\\CD-QueryPredict', label: 'stall', job: 'm22' })
+      target: `workspace:${tempWorkspace(home)}`, label: 'stall', job: 'm22' })
     bridge.pump()
     await waitFor(() => a.received.length === 1)
     sessions.splice(0, 1)
     agents.delete('session-a')
-    sessions.push({ id: 'session-b', cwd: 'D:\\workspace\\CD-QueryPredict' })
+    sessions.push({ id: 'session-b', cwd: tempWorkspace(home) })
     bridge.ingest({ id: 'r:lab:23', remote: 'lab', seq: 23, type: 'monitor', project: 'dense',
-      target: 'workspace:D:\\workspace\\CD-QueryPredict', label: 'stall', job: 'm23' })
+      target: `workspace:${tempWorkspace(home)}`, label: 'stall', job: 'm23' })
     bridge.pump()
     await waitFor(() => b.received.length === 1)
     assert.match(textOf(b.received[0].message), /m23/)
@@ -709,8 +714,8 @@ test('pin: session-pins.json overrides sticky and newest-live routing', async ()
   const pinned = new FakeAgent()
   const agents = new Map([['session-a', a], ['session-pinned', pinned]])
   const sessions = [
-    { id: 'session-a', cwd: 'D:\\workspace\\CD-QueryPredict' },
-    { id: 'session-pinned', cwd: 'D:\\workspace\\CD-QueryPredict' },
+    { id: 'session-a', cwd: tempWorkspace(home) },
+    { id: 'session-pinned', cwd: tempWorkspace(home) },
   ]
   fs.writeFileSync(path.join(home, 'session-pins.json'),
     JSON.stringify({ dense: 'session-pinned' }))
@@ -721,7 +726,7 @@ test('pin: session-pins.json overrides sticky and newest-live routing', async ()
   bridge.start()
   try {
     bridge.ingest({ id: 'r:lab:24', remote: 'lab', seq: 24, type: 'monitor', project: 'dense',
-      target: 'workspace:D:\\workspace\\CD-QueryPredict', label: 'stall', job: 'm24' })
+      target: `workspace:${tempWorkspace(home)}`, label: 'stall', job: 'm24' })
     bridge.pump()
     await waitFor(() => pinned.received.length === 1)
     assert.equal(a.received.length, 0)
@@ -736,20 +741,20 @@ test('pin: a pin to a session that is not live holds the event, then delivers to
   const a = new FakeAgent()
   const pinned = new FakeAgent()
   const agents = new Map([['session-a', a], ['session-pinned', pinned]])
-  const sessions = [{ id: 'session-a', cwd: 'D:\\workspace\\CD-QueryPredict' }]
+  const sessions = [{ id: 'session-a', cwd: tempWorkspace(home) }]
   fs.writeFileSync(path.join(home, 'session-pins.json'),
     JSON.stringify({ dense: 'session-pinned' }))
   const bridge = makeBridge(home, agents, { listSessions: () => sessions })
   bridge.start()
   try {
     bridge.ingest({ id: 'r:lab:25', remote: 'lab', seq: 25, type: 'monitor', project: 'dense',
-      target: 'workspace:D:\\workspace\\CD-QueryPredict', label: 'stall', job: 'm25' })
+      target: `workspace:${tempWorkspace(home)}`, label: 'stall', job: 'm25' })
     bridge.pump()
     await new Promise((resolve) => setTimeout(resolve, 120))
     assert.equal(a.received.length, 0, 'not delivered to another live session while pinned')
     assert.equal(pinned.received.length, 0)
     assert.equal(bridge.state.workspacePending.length, 1)
-    sessions.push({ id: 'session-pinned', cwd: 'D:\\workspace\\CD-QueryPredict' })
+    sessions.push({ id: 'session-pinned', cwd: tempWorkspace(home) })
     bridge.pump()
     await waitFor(() => pinned.received.length === 1)
     assert.match(textOf(pinned.received[0].message), /m25/)
@@ -765,8 +770,8 @@ test('pin: removing the pin lets routing fall back; session: targets ignore the 
   const b = new FakeAgent()
   const agents = new Map([['session-a', a], ['session-b', b]])
   const sessions = [
-    { id: 'session-a', cwd: 'D:\\workspace\\CD-QueryPredict' },
-    { id: 'session-b', cwd: 'D:\\workspace\\CD-QueryPredict' },
+    { id: 'session-a', cwd: tempWorkspace(home) },
+    { id: 'session-b', cwd: tempWorkspace(home) },
   ]
   fs.writeFileSync(path.join(home, 'session-pins.json'), JSON.stringify({ dense: 'session-b' }))
   const bridge = makeBridge(home, agents, { listSessions: () => sessions })
@@ -779,7 +784,7 @@ test('pin: removing the pin lets routing fall back; session: targets ignore the 
     assert.equal(b.received.length, 0, 'explicit session target ignores a pin')
     fs.writeFileSync(path.join(home, 'session-pins.json'), JSON.stringify({}))
     bridge.ingest({ id: 'r:lab:27', remote: 'lab', seq: 27, type: 'monitor', project: 'dense',
-      target: 'workspace:D:\\workspace\\CD-QueryPredict', label: 'stall', job: 'm27' })
+      target: `workspace:${tempWorkspace(home)}`, label: 'stall', job: 'm27' })
     bridge.pump()
     await waitFor(() => a.received.length === 2)
     assert.equal(b.received.length, 0, 'after unpin the sticky session (the one that took the '
@@ -787,7 +792,7 @@ test('pin: removing the pin lets routing fall back; session: targets ignore the 
     sessions.splice(0, 1)
     agents.delete('session-a')
     bridge.ingest({ id: 'r:lab:28', remote: 'lab', seq: 28, type: 'monitor', project: 'dense',
-      target: 'workspace:D:\\workspace\\CD-QueryPredict', label: 'stall', job: 'm28' })
+      target: `workspace:${tempWorkspace(home)}`, label: 'stall', job: 'm28' })
     bridge.pump()
     await waitFor(() => b.received.length === 1)
     assert.equal(bridge.state.routes.dense.session, 'session-b')
@@ -1105,12 +1110,14 @@ test('a stale daemon for a workspace with no live session is held and delivered 
   bridge.start()
   try {
     bridge.observeKeepalive('lab', keepalive([daemon({
-      age_s: 200, target: 'workspace:D:\\workspace\\CD-QueryPredict',
+      age_s: 200, target: `workspace:${tempWorkspace(home)}`,
     })]))
     await new Promise((resolve) => setTimeout(resolve, 120))
     assert.equal(agent.received.length, 0)
     assert.equal(bridge.state.workspacePending.length, 1)
-    sessions.push({ id: 'session-w', cwd: 'd:/workspace/cd-querypredict/' })
+    sessions.push({
+      id: 'session-w', cwd: tempWorkspace(home).replace(/\\/g, '/').toLowerCase() + '/',
+    })
     bridge._retryWorkspacePending()
     await waitFor(() => agent.received.length === 1)
   } finally {

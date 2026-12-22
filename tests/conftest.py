@@ -7,12 +7,14 @@ from that session -- ``pytest --basetemp=<path>`` where the path resolved to the
 user's home directory, which pytest recursively deletes before the run.
 
 The rules that came out of that incident live in ``AGENTS.md``.  This module
-enforces the two that pytest can enforce from the inside:
+enforces the three that pytest can enforce from the inside:
 
 1. ``--basetemp`` is refused outright, and the session temp base must resolve
    inside the OS temp directory (``tempfile.gettempdir()``).
 2. Every test's ``WAKEY_HOME`` must resolve inside that test's ``tmp_path``; when
    it is not set, a safe default inside ``tmp_path`` is provided.
+3. Every test runs behind ``_workspace_guard``: opening, listing, or mutating a
+   live project workspace, or this checkout's real ``.wakey`` directory, fails.
 
 Violations abort the whole session with ``pytest.exit`` instead of failing one
 test and continuing: a later test must never run against an unsafe environment.
@@ -24,6 +26,8 @@ import tempfile
 from pathlib import Path
 
 import pytest
+
+from _workspace_guard import GUARD as WORKSPACE_GUARD
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SYSTEM_TEMP = Path(tempfile.gettempdir()).resolve()
@@ -70,6 +74,23 @@ def pytest_sessionstart(session: pytest.Session) -> None:
         if base == forbidden:
             _abort(f"session temp base resolves to {forbidden}; refusing to run.")
     print(f"{_ABORT_PREFIX}: active, pytest temp base = {base}")
+
+
+@pytest.fixture(autouse=True)
+def _real_workspace_access_guard():
+    """Fail a test before it can open, list, or mutate live project state."""
+    WORKSPACE_GUARD.reset()
+    WORKSPACE_GUARD.activate()
+    try:
+        yield
+    finally:
+        WORKSPACE_GUARD.deactivate()
+        violations = WORKSPACE_GUARD.violations
+        if violations:
+            pytest.fail(
+                "test accessed a forbidden real project path:\n  " + "\n  ".join(violations),
+                pytrace=False,
+            )
 
 
 def _assert_wakey_home(node: pytest.Item, raw: str, tmp_path: Path) -> None:

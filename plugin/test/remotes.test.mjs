@@ -2,6 +2,7 @@
  * Remote stream plumbing, against a fake ssh spawn and a fake clock.
  * No dsh imports: this is the dsh-free half, like wakey-bridge.
  */
+import './workspace-guard.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -351,4 +352,3 @@ test('a keepalive line is forwarded with its daemon heartbeats', () => {
   // a keepalive is not an event and never advances the delivery cursor
   assert.equal(events.length, 0)
 })
-

@@ -1,5 +1,6 @@
 // Journal on the plugin side: format parity, auto entries, replacement by a note,
 // shared notes for a coalesced wake, and the interrupted-turn "no reply" case.
+import './workspace-guard.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
