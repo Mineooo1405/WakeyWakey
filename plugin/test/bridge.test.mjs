@@ -1,9 +1,11 @@
 import './workspace-guard.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import { MESSAGE_HEADER, WakeyBridge, acquireLockFile, capKey, releaseLockFile } from '../wakey-bridge.js'
 
@@ -70,6 +72,26 @@ function makeBridge(home, agents, overrides = {}) {
     ...overrides,
   })
   return bridge
+}
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
+const wakeyPython = process.env.WAKEY_TEST_PYTHON || (process.platform === 'win32'
+  ? path.join(repoRoot, '.venv', 'Scripts', 'python.exe')
+  : path.join(repoRoot, '.venv', 'bin', 'python'))
+const e2eSkip = fs.existsSync(wakeyPython)
+  ? false : `real CLI test needs WAKEY_TEST_PYTHON or ${wakeyPython}`
+
+function runWakeyCli(home, sessionId, args) {
+  const inherited = process.env.PYTHONPATH
+  const env = {
+    ...process.env,
+    WAKEY_HOME: home,
+    DSH_SESSION_ID: sessionId,
+    PYTHONPATH: path.join(repoRoot, 'src') + (inherited ? path.delimiter + inherited : ''),
+  }
+  return execFileSync(wakeyPython, ['-m', 'wakey', ...args], {
+    cwd: repoRoot, env, encoding: 'utf8',
+  })
 }
 
 test('routes an event to its own session only', async () => {
@@ -1355,7 +1377,7 @@ test('redelivery to another session never releases held successes or moves the p
   }
 })
 
-test('a live workspace registration supersedes the pin and every wake states its recipient', async () => {
+test('the canonical registration wins over a stale pin and workspace copy', async () => {
   const home = tmpHome()
   const old = new FakeAgent()
   const current = new FakeAgent()
@@ -1366,7 +1388,7 @@ test('a live workspace registration supersedes the pin and every wake states its
     dense: { workspace, session: 'session-b' },
   }))
   fs.writeFileSync(path.join(workspace, '.wakey', 'session.json'), JSON.stringify({
-    project: 'dense', session: 'session-b', workspace,
+    project: 'dense', session: 'session-a', workspace,
   }))
   const bridge = makeBridge(home, new Map([['session-a', old], ['session-b', current]]), {
     listSessions: () => [{ id: 'session-b', cwd: workspace }],
@@ -1415,6 +1437,106 @@ test('registration churn sends the retired session only its replacement notice',
     assert.equal(old.received.length, 1, 'the reopened/retired session receives no project wake')
     assert.match(textOf(current.received[0].message), /to: session-new/)
     assert.equal(bridge.state.routes.dense.session, 'session-new')
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('real CLI register and pin share one route: B gets the next wake and held successes, then pin returns to A', {
+  skip: e2eSkip,
+}, async () => {
+  const home = tmpHome()
+  const workspace = path.join(home, 'DenseAnalysis')
+  const oldId = 'session-old'
+  const newId = 'session-new'
+  const sessions = [
+    { id: oldId, cwd: workspace },
+    { id: newId, cwd: workspace },
+  ]
+  fs.mkdirSync(workspace, { recursive: true })
+  fs.writeFileSync(path.join(home, 'wakey-plugin-state.json'), JSON.stringify({
+    liveSessions: sessions,
+    liveSessionsAt: Date.now(),
+    pluginPid: process.pid,
+    knownSessions: { [oldId]: workspace, [newId]: workspace },
+    workspaces: { dense: workspace },
+  }))
+  const record = () => JSON.parse(fs.readFileSync(path.join(home, 'registrations.json'), 'utf8')).dense
+  const pins = () => JSON.parse(fs.readFileSync(path.join(home, 'session-pins.json'), 'utf8'))
+  const copy = () => JSON.parse(fs.readFileSync(
+    path.join(workspace, '.wakey', 'session.json'), 'utf8'))
+
+  assert.match(runWakeyCli(home, oldId, ['register', '--project', 'dense']),
+    /registered dense -> session-old/)
+  assert.equal(record().session, oldId)
+  assert.equal(pins().dense, oldId)
+  assert.equal(copy().session, oldId)
+
+  const old = new FakeAgent()
+  const current = new FakeAgent()
+  const bridge = makeBridge(home, new Map([[oldId, old], [newId, current]]), {
+    listSessions: () => sessions,
+  })
+  bridge.start()
+  try {
+    // A completed job is held for A while A is the registered owner.
+    appendEvent(home, successEvent(oldId, 'held-a', { seq: 1001 }))
+    await waitFor(() => savedHeld(home, 'dense').length === 1)
+    assert.equal(old.received.length, 0)
+
+    // A real CLI registration by B replaces A in every compatibility view.
+    assert.match(runWakeyCli(home, newId, ['register', '--project', 'dense']),
+      /registered dense -> session-new/)
+    assert.equal(record().session, newId)
+    assert.equal(record().source, 'register')
+    assert.equal(pins().dense, newId)
+    assert.equal(copy().session, newId)
+    assert.match(runWakeyCli(home, newId, ['pin', '--list']), /dense: session-new/)
+
+    // The replacement notice reaches retired A exactly once; no project wake does.
+    await waitFor(() => old.received.length === 1)
+    assert.match(textOf(old.received[0].message), /to: session-old/)
+    assert.match(textOf(old.received[0].message), /session_replaced/)
+    assert.equal(savedHeld(home, 'dense').length, 1, 'churn does not release held successes')
+
+    // The next project wake and the held success both go to B.
+    bridge.ingest({
+      id: 'next-for-b:1002', seq: 1002, ts: new Date().toISOString(), job: 'next-for-b',
+      project: 'dense', type: 'monitor', rule: 'container_exited',
+      target: `workspace:${workspace}`, status: 'failed',
+      label: 'oom', digest: '[wakey] container_exited da_next_for_b exit=1 [oom]: out of memory',
+    })
+    bridge.pump()
+    await waitFor(() => current.received.length === 1)
+    const toB = textOf(current.received[0].message)
+    assert.match(toB, /to: session-new/)
+    assert.match(toB, /next-for-b/)
+    assert.match(toB, /held successes \(1\):/)
+    assert.match(toB, /held-a#1001/)
+    assert.equal(old.received.length, 1, 'A got only its one retirement message')
+    assert.equal(savedHeld(home, 'dense').length, 0)
+
+    // A manual pin back to A changes the registration record and all mirrors.
+    assert.match(runWakeyCli(home, newId, ['pin', 'dense', oldId]),
+      /pinned dense -> session-old/)
+    assert.equal(record().session, oldId)
+    assert.equal(record().source, 'pin')
+    assert.equal(pins().dense, oldId)
+    assert.equal(copy().session, oldId)
+    assert.match(runWakeyCli(home, newId, ['pin', '--list']), /dense: session-old/)
+
+    bridge.ingest({
+      id: 'back-to-a:1003', seq: 1003, ts: new Date().toISOString(), job: 'back-to-a',
+      project: 'dense', type: 'monitor', rule: 'container_exited',
+      target: `workspace:${workspace}`, status: 'failed',
+      label: 'oom', digest: '[wakey] container_exited da_back_to_a exit=1 [oom]: out of memory',
+    })
+    bridge.pump()
+    await waitFor(() => old.received.length === 2)
+    assert.match(textOf(old.received[1].message), /to: session-old/)
+    assert.match(textOf(old.received[1].message), /back-to-a/)
+    assert.equal(current.received.length, 1)
+    assert.equal(bridge.state.routes.dense.session, oldId)
   } finally {
     bridge.stop()
   }

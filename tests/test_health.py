@@ -204,3 +204,39 @@ def test_health_cli_starting_is_one_line_and_not_a_problem(wakey_home, capsys):
     assert out.startswith("STARTING ")
     assert "PROBLEM" not in out
     assert len(out.splitlines()) == 1
+
+
+def test_health_reports_a_disagreement_between_route_files(wakey_home, tmp_path):
+    """register/pin own registrations.json; stale mirrors must be a PROBLEM."""
+    home = state.home()
+    home.mkdir(parents=True, exist_ok=True)
+    now = time.time() * 1000.0
+    workspace = tmp_path / "DenseAnalysis"
+    copy = workspace / ".wakey" / "session.json"
+    copy.parent.mkdir(parents=True)
+    data = _healthy(now)
+    data["liveSessions"] = [{"id": "session-a", "cwd": str(workspace)}]
+    data["workspaces"] = {"dense": str(workspace)}
+    record = {"project": "dense", "session": "session-a", "workspace": str(workspace)}
+    (home / "wakey-plugin-state.json").write_text(json.dumps(data), encoding="utf-8")
+    (home / "registrations.json").write_text(json.dumps({
+        "dense": {"session": "session-a", "workspace": str(workspace), "source": "register"},
+    }), encoding="utf-8")
+    (home / "session-pins.json").write_text(json.dumps({"dense": "session-old"}), encoding="utf-8")
+    (home / "remotes.json").write_text(json.dumps(_remotes()), encoding="utf-8")
+    copy.write_text(json.dumps(record), encoding="utf-8")
+
+    report = health.assess_home(home, now_ms=now)
+    assert not report.ok
+    line = report.line()
+    assert line.startswith("PROBLEM ")
+    assert "session-pins.json disagrees with canonical session-a" in line
+    assert "pin is session-old" in line
+    assert "\n" not in line
+
+    (home / "session-pins.json").write_text(json.dumps({"dense": "session-a"}), encoding="utf-8")
+    assert health.assess_home(home, now_ms=now).ok
+    copy.write_text(json.dumps({**record, "session": "session-stale"}), encoding="utf-8")
+    report = health.assess_home(home, now_ms=now)
+    assert not report.ok
+    assert ".wakey/session.json disagrees with canonical session-a (differs: session)" in report.line()

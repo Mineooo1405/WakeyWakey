@@ -38,11 +38,22 @@ def test_pin_sets_and_removes_a_project_route(wakey_home, tmp_path):
     assert code == 0
     pins = json.loads(_pins_file().read_text(encoding="utf-8"))
     assert pins == {"dense": "session-20efff3c-889a-4742-81de-bb3fa10330fb"}
+    canonical = json.loads((state.home() / "registrations.json").read_text(encoding="utf-8"))
+    assert canonical["dense"]["session"] == "session-20efff3c-889a-4742-81de-bb3fa10330fb"
+    assert canonical["dense"]["source"] == "pin"
+    assert json.loads((tmp_path / "DenseAnalysis" / ".wakey" / "session.json")
+                      .read_text(encoding="utf-8"))["session"] == canonical["dense"]["session"]
     assert cli.main(["pin", "other", "session-x"]) == 0
     assert set(json.loads(_pins_file().read_text(encoding="utf-8"))) == {"dense", "other"}
     assert cli.main(["pin", "--remove", "dense"]) == 0
     pins = json.loads(_pins_file().read_text(encoding="utf-8"))
     assert pins == {"other": "session-x"}
+    canonical = json.loads((state.home() / "registrations.json").read_text(encoding="utf-8"))
+    assert set(canonical) == {"other"}
+    # The fixture gives both projects one workspace; removing dense must leave
+    # the copy belonging to the still-pinned project untouched.
+    assert json.loads((tmp_path / "DenseAnalysis" / ".wakey" / "session.json")
+                      .read_text(encoding="utf-8"))["project"] == "other"
     # Removing a project that is not pinned is a no-op, not an error.
     assert cli.main(["pin", "--remove", "dense"]) == 0
     assert json.loads(_pins_file().read_text(encoding="utf-8")) == {"other": "session-x"}
@@ -127,10 +138,15 @@ def test_pin_force_overrides_cwd_and_liveness_but_is_recorded(wakey_home, tmp_pa
     capsys.readouterr()
     pins = json.loads(_pins_file().read_text(encoding="utf-8"))
     assert pins == {"dense": {"session": "session-other", "force": True}}
+    canonical = json.loads((state.home() / "registrations.json").read_text(encoding="utf-8"))
+    assert canonical["dense"]["force"] is True
+    assert canonical["dense"]["source"] == "pin"
     assert cli.main(["pin", "dense", "session-ghost", "--force"]) == 0
     capsys.readouterr()
     pins = json.loads(_pins_file().read_text(encoding="utf-8"))
     assert pins == {"dense": {"session": "session-ghost", "force": True}}
+    canonical = json.loads((state.home() / "registrations.json").read_text(encoding="utf-8"))
+    assert canonical["dense"]["session"] == "session-ghost"
     assert cli.main(["pin", "--list"]) == 0
     out = capsys.readouterr().out
     assert "dense: session-ghost (forced)" in out

@@ -193,13 +193,14 @@ def assess(
     for project, raw in sorted(pins_map.items()):
         session = (raw.strip() if isinstance(raw, str)
                    else str(raw.get("session") or "").strip() if isinstance(raw, dict) else "")
+        forced = isinstance(raw, dict) and raw.get("force") is True
         if not session or session not in live:
             metrics.append(f"pin={project}:not-live")
             problems.append(f"pin {project}: {session or '(empty)'} is not live")
             continue
         cwd = live[session].get("cwd")
         workspace = workspaces.get(project)
-        if isinstance(cwd, str) and isinstance(workspace, str) and cwd and workspace \
+        if not forced and isinstance(cwd, str) and isinstance(workspace, str) and cwd and workspace \
                 and _norm_path(cwd) != _norm_path(workspace):
             metrics.append(f"pin={project}:wrong-workspace")
             problems.append(f"pin {project}: cwd {cwd} is not workspace {workspace}")
@@ -254,14 +255,20 @@ def assess(
 
 def assess_home(home: Path, *, now_ms: float | None = None) -> HealthReport:
     from wakey.util import read_json
+    from wakey import pinning
 
     state_path = home / _PLUGIN_STATE
     try:
         data = read_json(state_path, {}) or {}
     except (OSError, ValueError):
         data = {}
-    pins = read_json(home / "session-pins.json", {}) or {}
+    routes = pinning.effective_routes(home, data if isinstance(data, dict) else {})
+    issues = pinning.consistency_issues(home, data if isinstance(data, dict) else {})
     remotes_doc = read_json(home / "remotes.json", {}) or {}
     remotes = remotes_doc.get("remotes") if isinstance(remotes_doc, dict) else {}
     fallback = last_delivery_from_log(home / "wakey-plugin.log")
-    return assess(data, pins, remotes, now_ms=now_ms, last_delivery_fallback=fallback)
+    report = assess(data, routes, remotes, now_ms=now_ms, last_delivery_fallback=fallback)
+    if not issues:
+        return report
+    return HealthReport(ok=False, problems=report.problems + tuple(issues),
+                        metrics=report.metrics, starting=False)

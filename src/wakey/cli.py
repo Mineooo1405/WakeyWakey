@@ -1696,51 +1696,47 @@ def cmd_pin(argv: list[str]) -> int:
     parser.add_argument("--force", action="store_true",
                         help="save without liveness/cwd validation (never the WakeyWakey session)")
     args = parser.parse_args(argv)
-    path = state.home() / "session-pins.json"
+    path = state.home() / pinning.REGISTRATIONS_FILE
     try:
-        pins = read_json(path, {}) or {}
+        routes = pinning.effective_routes(state.home())
     except (OSError, ValueError) as err:
         print(f"wakey: cannot read {path}: {err}", file=sys.stderr)
         return 2
-    if not isinstance(pins, dict):
-        pins = {}
     if args.list or (not args.project and not args.remove):
-        for project, raw in sorted(pins.items()):
-            entry = pinning.decode_pin(raw)
-            if entry is None:
-                print(f"{project}: {raw}")
-            else:
-                print(f"{project}: {entry['session']}"
-                      + (" (forced)" if entry["force"] else ""))
+        for project, entry in sorted(routes.items()):
+            print(f"{project}: {entry['session']}"
+                  + (" (forced)" if entry.get("force") else ""))
         print(f"pins file: {path}")
         return 0
     if args.remove:
         if not args.project:
             print("wakey: pin --remove needs PROJECT", file=sys.stderr)
             return 2
-        removed = pins.pop(args.project, None)
-        write_json(path, pins)
-        print(f"unpinned {args.project}" if removed is not None
-              else f"not pinned: {args.project}")
+        try:
+            info = pinning.remove_route(args.project)
+        except OSError as err:
+            print(f"wakey: cannot write {path}: {err}", file=sys.stderr)
+            return 2
+        print(f"unpinned {args.project}" if info["removed"] else f"not pinned: {args.project}")
         print(f"pins file: {path}")
         return 0
     if not args.session:
         print("wakey: pin needs PROJECT SESSION (or --remove PROJECT / --list)",
               file=sys.stderr)
         return 2
-    ok, reason = pinning.check_pin(args.project, args.session, force=args.force)
-    if not ok:
-        print(f"wakey: refused to pin {args.project} -> {args.session}: {reason}",
+    try:
+        info = pinning.pin(args.project, args.session, force=args.force)
+    except pinning.RegistrationError as err:
+        print(f"wakey: refused to pin {args.project} -> {args.session}: {err}",
               file=sys.stderr)
         if not args.force:
             print("wakey: --force skips liveness/cwd checks, but never allows pinning "
                   "the WakeyWakey session for another project", file=sys.stderr)
         return 1
-    pins[args.project] = pinning.encode_pin(args.session, args.force)
-    write_json(path, pins)
     print(f"pinned {args.project} -> {args.session}" + (" (forced)" if args.force else ""))
-    print(reason)
+    print(info["reason"])
     print(f"pins file: {path}")
+    print(f"session file: {info['file']}")
     return 0
 
 

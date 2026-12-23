@@ -837,10 +837,12 @@ export class WakeyBridge {
    * workspace with no live session resolves to null so the caller can keep the
    * event pending; bare targets are MCP consumers and never resolve here.
    *
-   * For a project event the route is sticky: a pin in `<home>/session-pins.json`
-   * wins; otherwise the session that took this project's last wake keeps it as
-   * long as it is live at that workspace. Only then does the newest live
-   * session win. Every switch is logged (`route: project=… old -> new …`).
+    * For a project event `<home>/registrations.json` is the one ownership
+   * record written by both `wakey register` and `wakey pin`. A legacy
+   * `session-pins.json` entry is read only when no canonical record exists.
+   * Without either, the session that took this project's last wake keeps it
+   * while live at that workspace; only then does the newest live session win.
+   * Every switch is logged (`route: project=… old -> new …`).
    */
   _resolveTarget(target, event = {}) {
     if (typeof target !== 'string') return null
@@ -862,11 +864,16 @@ export class WakeyBridge {
       && this.state.routes[project] && typeof this.state.routes[project].session === 'string'
       ? this.state.routes[project].session : ''
     if (project) {
-      // Self-registration in <workspace>/.wakey/session.json is authoritative
-      // over the old manual pin. Only another registration can displace it;
-      // when the registered session is offline its events are held.
+      // registrations.json is the canonical owner written by register and pin.
+      // session.json is only a readable copy for operators and older plugins.
       const registration = this._registration(project)
       if (registration) {
+        if (registration.force) {
+          const id = this._pinnedSession(project, registration, live, wanted)
+          if (!id) return null
+          this._rememberRoute(project, id, 'pin (forced)')
+          return id
+        }
         if (normalizeWorkspacePath(registration.workspace) !== wanted) return null
         const registered = this._registeredSession(project, live)
         if (!registered) return null
@@ -973,7 +980,7 @@ export class WakeyBridge {
     return id
   }
 
-  /** The self-registration index lives beside the other host state. */
+  /** The unified register/pin ownership record lives beside the host state. */
   _registrationIndex() {
     try {
       const raw = JSON.parse(fs.readFileSync(path.join(this.home, 'registrations.json'), 'utf8'))
@@ -983,25 +990,18 @@ export class WakeyBridge {
     }
   }
 
-  /**
-   * Read <workspace>/.wakey/session.json. The index only points at the
-   * workspace; the file in that workspace remains the authority.
-   */
+  /** Read one ownership record; the workspace session.json is only a copy. */
   _registration(project) {
     const index = this._registrationIndex()[project]
-    let workspace = index && typeof index.workspace === 'string' ? index.workspace : ''
-    if (!workspace && this.state.workspaces && typeof this.state.workspaces[project] === 'string') {
-      workspace = this.state.workspaces[project]
-    }
-    if (!workspace) return null
-    const file = path.join(workspace, '.wakey', 'session.json')
-    try {
-      const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
-      if (!raw || raw.project !== project || typeof raw.session !== 'string'
-        || !raw.session.trim()) return null
-      return { session: raw.session.trim(), workspace, file }
-    } catch {
-      return null
+    if (!index || typeof index !== 'object' || Array.isArray(index)) return null
+    const session = typeof index.session === 'string' ? index.session.trim() : ''
+    const workspace = typeof index.workspace === 'string' ? index.workspace.trim() : ''
+    if (!session) return null
+    return {
+      session,
+      workspace,
+      force: index.force === true,
+      file: path.join(this.home, 'registrations.json'),
     }
   }
 
@@ -1150,7 +1150,12 @@ export class WakeyBridge {
       .filter((session) => session && typeof session.id === 'string')
     const live = new Set(liveList.map((session) => session.id))
     const registration = this._registration(project)
-    if (registration) return this._registeredSession(project, liveList) || ''
+    if (registration) {
+      if (registration.force) {
+        return this._pinnedSession(project, registration, liveList) || ''
+      }
+      return this._registeredSession(project, liveList) || ''
+    }
     const pin = this._loadPins()[project]
     if (pin) {
       return this._pinnedSession(project, pin, liveList) || ''

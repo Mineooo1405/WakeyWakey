@@ -16,13 +16,14 @@ from pathlib import Path
 from typing import Any
 
 from . import events, state
-from .util import pid_alive, read_json, write_json
+from .util import FileLock, pid_alive, read_json, write_json
 
 PLUGIN_STATE_FILE = "wakey-plugin-state.json"
 LIVE_SNAPSHOT_MAX_AGE_S = 15.0
 WORKSPACE_TARGET_PREFIX = "workspace:"
 REGISTRATIONS_FILE = "registrations.json"
 REGISTRATION_FILE = ".wakey/session.json"
+SESSION_PINS_FILE = "session-pins.json"
 
 
 class RegistrationError(RuntimeError):
@@ -56,6 +57,151 @@ def decode_pin(value: Any) -> dict[str, Any] | None:
 
 def encode_pin(session: str, force: bool = False) -> str | dict[str, Any]:
     return {"session": session, "force": True} if force else session
+
+
+def _route(project: str, session: str, workspace: str, *, source: str,
+           force: bool = False, registered_at: str = "") -> dict[str, Any]:
+    return {
+        "project": project,
+        "session": session,
+        "workspace": workspace,
+        "registered_at": registered_at,
+        "source": source,
+        "force": bool(force),
+    }
+
+
+def _canonical_routes(root: Path) -> dict[str, dict[str, Any]]:
+    try:
+        raw = read_json(root / REGISTRATIONS_FILE, {}) or {}
+    except (OSError, ValueError):
+        raw = {}
+    routes: dict[str, dict[str, Any]] = {}
+    if not isinstance(raw, dict):
+        return routes
+    for project, entry in raw.items():
+        if not isinstance(project, str) or not isinstance(entry, dict):
+            continue
+        session = entry.get("session")
+        workspace = entry.get("workspace")
+        if not isinstance(session, str) or not session.strip():
+            continue
+        if not isinstance(workspace, str) or not workspace.strip():
+            continue
+        routes[project] = _route(
+            project, session.strip(), workspace.strip(),
+            source=str(entry.get("source") or "register"),
+            force=entry.get("force") is True,
+            registered_at=str(entry.get("registered_at") or ""),
+        )
+    return routes
+
+
+def effective_routes(home: Path | None = None,
+                     data: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
+    """Return the canonical project ownership records.
+
+    ``registrations.json`` is authoritative.  A ``session-pins.json`` entry for
+    a project with no canonical record is a legacy pin, read during migration
+    until the next register/pin writes the unified record.
+    """
+    root = Path(home) if home is not None else state.home()
+    routes = _canonical_routes(root)
+    if data is None:
+        try:
+            loaded = read_json(root / PLUGIN_STATE_FILE, {}) or {}
+            data = loaded if isinstance(loaded, dict) else {}
+        except (OSError, ValueError):
+            data = {}
+    try:
+        raw_pins = read_json(root / SESSION_PINS_FILE, {}) or {}
+    except (OSError, ValueError):
+        raw_pins = {}
+    if not isinstance(raw_pins, dict):
+        return routes
+    for project, raw in raw_pins.items():
+        if project in routes or not isinstance(project, str):
+            continue
+        pin = decode_pin(raw)
+        if pin is None:
+            continue
+        record = _route(project, pin["session"], recorded_workspace(project, data),
+                        source="pin-legacy", force=pin["force"])
+        record["legacy"] = True
+        routes[project] = record
+    return routes
+
+
+def consistency_issues(home: Path | None = None,
+                       data: dict[str, Any] | None = None) -> list[str]:
+    """Name every disagreement between canonical ownership and its mirrors."""
+    root = Path(home) if home is not None else state.home()
+    if data is None:
+        try:
+            loaded = read_json(root / PLUGIN_STATE_FILE, {}) or {}
+            data = loaded if isinstance(loaded, dict) else {}
+        except (OSError, ValueError):
+            data = {}
+    try:
+        raw_pins = read_json(root / SESSION_PINS_FILE, {}) or {}
+    except (OSError, ValueError):
+        raw_pins = {}
+    if not isinstance(raw_pins, dict):
+        raw_pins = {}
+    issues: list[str] = []
+    canonical = _canonical_routes(root)
+    routes = effective_routes(root, data)
+    for project, route in routes.items():
+        if route.get("legacy"):
+            continue
+        session = str(route.get("session") or "")
+        force = route.get("force") is True
+        pin = decode_pin(raw_pins.get(project))
+        if pin is None or pin["session"] != session or pin["force"] != force:
+            observed = pin["session"] if pin else "(missing or invalid)"
+            if pin and pin["force"] != force:
+                observed += " (forced)" if pin["force"] else " (not forced)"
+            issues.append(
+                f"route {project}: session-pins.json disagrees with canonical "
+                f"{session} (pin is {observed})")
+        workspace = str(route.get("workspace") or "")
+        # Forced pins stay on the legacy pin path in a live pre-upgrade plugin.
+        # Its readable workspace copy is deliberately empty until the plugin is
+        # restarted with direct canonical-record support.
+        if force or not workspace:
+            continue
+        copy_path = Path(workspace) / REGISTRATION_FILE
+        try:
+            copy = read_json(copy_path, {}) or {}
+        except (OSError, ValueError):
+            copy = {}
+        mismatches = []
+        if not isinstance(copy, dict):
+            copy = {}
+        for key, expected in (("project", project), ("session", session),
+                              ("workspace", workspace)):
+            if copy.get(key) != expected:
+                mismatches.append(key)
+        if mismatches:
+            issues.append(
+                f"route {project}: .wakey/session.json disagrees with canonical "
+                f"{session} (differs: {', '.join(mismatches)})")
+    workspaces = data.get("workspaces") if isinstance(data, dict) else None
+    if isinstance(workspaces, dict):
+        for project, workspace in sorted(workspaces.items()):
+            if project in canonical or project in routes \
+                    or not isinstance(workspace, str) or not workspace.strip():
+                continue
+            try:
+                copy = read_json(Path(workspace) / REGISTRATION_FILE, {}) or {}
+            except (OSError, ValueError):
+                copy = {}
+            if isinstance(copy, dict) and isinstance(copy.get("session"), str) \
+                    and copy["session"].strip():
+                issues.append(
+                    f"route {project}: .wakey/session.json names {copy['session']} "
+                    "but registrations.json has no canonical record")
+    return issues
 
 
 def _workspace_from_target(target: Any) -> str:
@@ -159,36 +305,15 @@ def previous_session(project: str, *, home: Path | None = None) -> str:
     """The current project owner before a self-registration replaces it."""
     root = Path(home) if home is not None else state.home()
     try:
-        raw_pins = read_json(root / "session-pins.json", {}) or {}
-        pin = decode_pin(raw_pins.get(project)) if isinstance(raw_pins, dict) else None
-    except (OSError, ValueError):
-        pin = None
-    try:
-        raw_index = read_json(root / REGISTRATIONS_FILE, {}) or {}
-        entry = raw_index.get(project) if isinstance(raw_index, dict) else None
-        workspace = entry.get("workspace") if isinstance(entry, dict) else None
-        if not isinstance(workspace, str) or not workspace.strip():
-            try:
-                raw_state = read_json(root / PLUGIN_STATE_FILE, {}) or {}
-                known = raw_state.get("workspaces") if isinstance(raw_state, dict) else None
-                workspace = known.get(project) if isinstance(known, dict) else None
-            except (OSError, ValueError):
-                workspace = None
-        if isinstance(workspace, str) and workspace.strip():
-            raw = read_json(Path(workspace) / REGISTRATION_FILE, {}) or {}
-            if (isinstance(raw, dict) and raw.get("project") == project
-                    and isinstance(raw.get("session"), str) and raw["session"].strip()):
-                return raw["session"].strip()
-    except (OSError, ValueError):
-        pass
-    if pin and pin.get("session"):
-        return str(pin["session"])
-    try:
         raw_state = read_json(root / PLUGIN_STATE_FILE, {}) or {}
+        data = raw_state if isinstance(raw_state, dict) else {}
+        route = effective_routes(root, data).get(project)
+        if route and route.get("session"):
+            return str(route["session"])
         routes = raw_state.get("routes") if isinstance(raw_state, dict) else None
-        route = routes.get(project) if isinstance(routes, dict) else None
-        if isinstance(route, dict) and isinstance(route.get("session"), str):
-            return route["session"].strip()
+        sticky = routes.get(project) if isinstance(routes, dict) else None
+        if isinstance(sticky, dict) and isinstance(sticky.get("session"), str):
+            return sticky["session"].strip()
     except (OSError, ValueError):
         pass
     return ""
@@ -208,6 +333,142 @@ def _state_home(home: Path | None):
             os.environ.pop(state.ENV_HOME, None)
         else:
             os.environ[state.ENV_HOME] = old
+
+
+def _set_route(project: str, session: str, workspace: str, *, source: str,
+               force: bool = False, now: float | None = None,
+               home: Path | None = None) -> dict[str, Any]:
+    """Write the one ownership record and both compatibility mirrors.
+
+    A normal route also writes the workspace's readable ``session.json`` copy.
+    A forced pin leaves that copy empty: the pre-upgrade running plugin would
+    otherwise treat it as a strict registration and ignore ``force``.  The
+    upgraded plugin reads ``registrations.json`` directly.
+    """
+    root = Path(home) if home is not None else state.home()
+    root.mkdir(parents=True, exist_ok=True)
+    root = root.resolve()
+    index_path = root / REGISTRATIONS_FILE
+    pins_path = root / SESSION_PINS_FILE
+    session_path = Path(workspace) / REGISTRATION_FILE if workspace else None
+    stamp = datetime.fromtimestamp(time.time() if now is None else now,
+                                   timezone.utc).isoformat()
+    with FileLock(root / (REGISTRATIONS_FILE + ".lock")):
+        replaced = previous_session(project, home=root)
+        try:
+            index = read_json(index_path, {}) or {}
+        except (OSError, ValueError):
+            index = {}
+        if not isinstance(index, dict):
+            index = {}
+        try:
+            pins = read_json(pins_path, {}) or {}
+        except (OSError, ValueError):
+            pins = {}
+        if not isinstance(pins, dict):
+            pins = {}
+        record = _route(project, session, workspace, source=source, force=force,
+                        registered_at=stamp)
+        public = {key: value for key, value in record.items() if key != "project"}
+        if force:
+            if session_path is not None and session_path.parent.is_dir():
+                write_json(session_path, {})
+        else:
+            if session_path is None:
+                raise RegistrationError(f"project {project} has no recorded workspace")
+            write_json(session_path, record)
+        index[project] = public
+        write_json(index_path, index)
+        pins[project] = encode_pin(session, force)
+        write_json(pins_path, pins)
+    return {
+        "project": project,
+        "session": session,
+        "workspace": workspace,
+        "registered_at": stamp,
+        "source": source,
+        "force": bool(force),
+        "file": str(session_path) if session_path is not None else "",
+        "index": str(index_path),
+        "pin_file": str(pins_path),
+        "replaced": replaced,
+    }
+
+
+def pin(project: str, session: str, *, force: bool = False,
+        data: dict[str, Any] | None = None, now: float | None = None,
+        home: Path | None = None) -> dict[str, Any]:
+    """Validate and save a manual project owner through the unified writer."""
+    root = Path(home) if home is not None else state.home()
+    project = str(project or "").strip()
+    session = str(session or "").strip()
+    if not project or not session:
+        raise RegistrationError("pin needs PROJECT and SESSION")
+    if data is None:
+        try:
+            loaded = read_json(root / PLUGIN_STATE_FILE, {}) or {}
+            data = loaded if isinstance(loaded, dict) else {}
+        except (OSError, ValueError) as err:
+            raise RegistrationError(f"cannot read plugin live snapshot: {err}") from err
+    ok, reason = check_pin(project, session, force=force, data=data, now=now, home=root)
+    if not ok:
+        raise RegistrationError(reason)
+    workspace = recorded_workspace(project, data)
+    if not force and not workspace:
+        raise RegistrationError(f"project {project} has no recorded workspace")
+    try:
+        info = _set_route(project, session, workspace, source="pin", force=force,
+                          now=now, home=root)
+    except OSError as err:
+        raise RegistrationError(f"cannot write project route: {err}") from err
+    info["reason"] = reason
+    return info
+
+
+def remove_route(project: str, *, home: Path | None = None,
+                 data: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Remove the canonical owner, the pin mirror and the readable copy."""
+    root = Path(home) if home is not None else state.home()
+    root.mkdir(parents=True, exist_ok=True)
+    root = root.resolve()
+    if data is None:
+        try:
+            loaded = read_json(root / PLUGIN_STATE_FILE, {}) or {}
+            data = loaded if isinstance(loaded, dict) else {}
+        except (OSError, ValueError):
+            data = {}
+    index_path = root / REGISTRATIONS_FILE
+    pins_path = root / SESSION_PINS_FILE
+    with FileLock(root / (REGISTRATIONS_FILE + ".lock")):
+        try:
+            index = read_json(index_path, {}) or {}
+        except (OSError, ValueError):
+            index = {}
+        if not isinstance(index, dict):
+            index = {}
+        try:
+            pins = read_json(pins_path, {}) or {}
+        except (OSError, ValueError):
+            pins = {}
+        if not isinstance(pins, dict):
+            pins = {}
+        old = index.pop(project, None)
+        old_pin = pins.pop(project, None)
+        workspace = old.get("workspace") if isinstance(old, dict) else ""
+        if not isinstance(workspace, str) or not workspace:
+            workspace = recorded_workspace(project, data)
+        if workspace:
+            copy_path = Path(workspace) / REGISTRATION_FILE
+            try:
+                copy = read_json(copy_path, {}) or {}
+            except (OSError, ValueError):
+                copy = {}
+            if isinstance(copy, dict) and copy.get("project") == project \
+                    and copy_path.parent.is_dir():
+                write_json(copy_path, {})
+        write_json(index_path, index)
+        write_json(pins_path, pins)
+    return {"removed": old is not None or old_pin is not None, "workspace": workspace}
 
 
 def register(project: str, session: str | None = None, *,
@@ -240,22 +501,11 @@ def register(project: str, session: str | None = None, *,
     if not workspace or not Path(workspace).is_dir():
         raise RegistrationError(f"project {project} workspace {workspace!r} is not a directory")
     try:
-        index_path, session_path = _registration_paths(root, workspace)
-        try:
-            index = read_json(index_path, {}) or {}
-        except (OSError, ValueError):
-            index = {}
-        if not isinstance(index, dict):
-            index = {}
-        replaced = previous_session(project, home=root)
-        stamp = datetime.fromtimestamp(time.time() if now is None else now,
-                                       timezone.utc).isoformat()
-        write_json(session_path, {"project": project, "session": session,
-                                  "workspace": workspace, "registered_at": stamp})
-        index[project] = {"session": session, "workspace": workspace, "registered_at": stamp}
-        write_json(index_path, index)
+        info = _set_route(project, session, workspace, source="register",
+                          now=now, home=root)
     except OSError as err:
         raise RegistrationError(f"cannot write registration: {err}") from err
+    replaced = info["replaced"]
     notice = None
     if replaced and replaced != session:
         digest = (f"[wakey] session_replaced: project {project} is now registered to {session}; "
@@ -266,6 +516,5 @@ def register(project: str, session: str | None = None, *,
                 session=replaced, project=project, target=f"session:{replaced}", digest=digest,
                 replaced_by=session,
             )
-    return {"project": project, "session": session, "workspace": workspace,
-            "file": str(session_path), "index": str(index_path), "replaced": replaced,
+    return {**info, "replaced": replaced,
             "notice_seq": notice.get("seq") if notice else None}

@@ -41,8 +41,9 @@ def test_cli_registers_exactly_the_given_live_session_in_its_workspace(
     index = _read(state.home() / "registrations.json")
     assert index["dense"]["session"] == "session-new"
     assert index["dense"]["workspace"] == dense
+    assert index["dense"]["source"] == "register"
+    assert _read(state.home() / "session-pins.json") == {"dense": "session-new"}
     assert "registered dense -> session-new" in capsys.readouterr().out
-    assert not (state.home() / "session-pins.json").exists(), "registration is not a manual pin"
 
 
 def test_register_refuses_wrong_id_and_another_workspace_without_writing(
@@ -66,7 +67,7 @@ def test_register_refuses_wrong_id_and_another_workspace_without_writing(
 
 
 def test_two_sessions_register_and_the_replaced_session_gets_only_a_notice(
-        wakey_home, tmp_path, monkeypatch):
+        wakey_home, tmp_path, monkeypatch, capsys):
     dense = _dense(tmp_path, wakey_home, [
         {"id": "session-a", "cwd": str(tmp_path / "DenseAnalysis")},
         {"id": "session-b", "cwd": str(tmp_path / "DenseAnalysis")},
@@ -81,6 +82,8 @@ def test_two_sessions_register_and_the_replaced_session_gets_only_a_notice(
     second = _read(session_file)
     assert second["session"] == "session-b"
     assert second["workspace"] == dense
+    assert _read(state.home() / "registrations.json")["dense"]["session"] == "session-b"
+    assert _read(state.home() / "session-pins.json")["dense"] == "session-b"
     events = [json.loads(line) for line in
               (state.home() / "events.jsonl").read_text(encoding="utf-8").splitlines()]
     notices = [event for event in events if event.get("rule") == "session_replaced"]
@@ -96,6 +99,15 @@ def test_two_sessions_register_and_the_replaced_session_gets_only_a_notice(
     assert {"session-a", "session-b"} == {row["id"] for row in
             _read(state.home() / "wakey-plugin-state.json")["liveSessions"]}
     assert state.home() == wakey_home
+
+    # A manual pin goes through the same ownership record and updates every view.
+    assert cli.main(["pin", "dense", "session-a"]) == 0
+    assert _read(state.home() / "registrations.json")["dense"]["session"] == "session-a"
+    assert _read(state.home() / "registrations.json")["dense"]["source"] == "pin"
+    assert _read(state.home() / "session-pins.json") == {"dense": "session-a"}
+    assert _read(session_file)["session"] == "session-a"
+    assert cli.main(["pin", "--list"]) == 0
+    assert "dense: session-a" in capsys.readouterr().out
 
 
 def test_register_mcp_tool_requires_explicit_session_and_never_uses_the_env(
