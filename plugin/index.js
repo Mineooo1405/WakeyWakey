@@ -60,6 +60,8 @@ async function resolveLlm() {
 
 export function apply(ctx, config = {}) {
   const home = config.home || process.env.WAKEY_HOME || path.join(process.cwd(), '.wakey')
+  const hostId = config.hostId
+    || `${os.hostname().replace(/[^A-Za-z0-9_.-]/g, '_')}-${process.pid}-${INSTANCE}`
   const logFile = config.logFile === '' ? null : (config.logFile || path.join(home, 'wakey-plugin.log'))
   const log = (message) => {
     try {
@@ -75,6 +77,8 @@ export function apply(ctx, config = {}) {
     listSessions: () => ctx.sessions.list()
       .map((session) => ({ id: session.id, cwd: session.header && session.header.cwd })),
     getStreamHealth: () => streams ? streams.health() : {},
+    hostId,
+    hostStaleMs: config.hostStaleMs,
     notify: (note) => showWindowsToast(note),
     wakeOnSuccess: config.wakeOnSuccess !== false,
     coalesceSeconds: config.coalesceSeconds ?? DEFAULT_COALESCE_SECONDS,
@@ -115,6 +119,9 @@ export function apply(ctx, config = {}) {
         streams = new RemoteStreams({
           home,
           remotes,
+          hostId,
+          leaseTtlMs: config.streamLeaseTtlMs,
+          electionMs: config.streamElectionMs,
           clientHost: os.hostname(),
           onEvent: (event) => bridge.ingest(event),
           onKeepalive: (remote, event) => bridge.observeKeepalive(remote, event),

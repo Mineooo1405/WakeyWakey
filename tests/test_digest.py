@@ -410,3 +410,45 @@ def test_a_clock_checkpoint_keeps_the_plain_eta():
     assert "train ETA" not in line
     assert "job estimate ~1633 min" in line
     assert "[from expect_min]" in line
+
+
+def _watcher_dead_event(**evidence):
+    base = {
+        "watcher": "runlogs_wa", "pid_file": "/runlogs_wa/watcher.pid", "pid": 777,
+        "alive": False, "heartbeat_age_min": 30.0,
+        "heartbeat_at": "2026-12-14T08:14:08Z", "dead_before_started": False,
+        "plan_jobs": ["wa_a", "wa_b"], "last_job": None,
+    }
+    base.update(evidence)
+    return _monitor_event(rule="watcher_dead", label="watcher_dead", evidence=base)
+
+
+def test_watcher_dead_digest_lists_first_ten_pending_and_the_count():
+    pending = [f"wa_{index:02d}" for index in range(1, 16)]
+    event = _watcher_dead_event(plan_jobs=["wa_finished"] + pending,
+                                pending_jobs=pending[:10], pending_count=15)
+    first = render_monitor_event(event).splitlines()[0]
+    assert first.endswith("; 10 of 15 pending: " + " ".join(pending[:10])
+                          + " (+5 more)"), first
+    assert "wa_finished" not in first
+    for hidden in pending[10:]:
+        assert hidden not in first, first
+
+
+def test_watcher_dead_digest_counts_small_and_empty_pending_lists():
+    event = _watcher_dead_event(plan_jobs=["wa_done", "wa_queued", "wa_running"],
+                                pending_jobs=["wa_queued", "wa_running"],
+                                pending_count=2)
+    first = render_monitor_event(event).splitlines()[0]
+    assert first.endswith("; 2 pending: wa_queued wa_running"), first
+    assert "wa_done" not in first, first
+    event = _watcher_dead_event(plan_jobs=["wa_done_a", "wa_done_b"],
+                                pending_jobs=[], pending_count=0)
+    first = render_monitor_event(event).splitlines()[0]
+    assert first.endswith("; no pending jobs (2 in plan)"), first
+
+
+def test_watcher_dead_digest_renders_old_persisted_event_without_pending_fields():
+    """Events stored before the pending snapshot keep their old plan listing."""
+    first = render_monitor_event(_watcher_dead_event()).splitlines()[0]
+    assert first.endswith("; plan still lists wa_a wa_b"), first

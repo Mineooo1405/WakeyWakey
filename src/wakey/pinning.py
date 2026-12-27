@@ -24,6 +24,7 @@ WORKSPACE_TARGET_PREFIX = "workspace:"
 REGISTRATIONS_FILE = "registrations.json"
 REGISTRATION_FILE = ".wakey/session.json"
 SESSION_PINS_FILE = "session-pins.json"
+HOSTS_DIRNAME = "hosts"
 
 
 class RegistrationError(RuntimeError):
@@ -237,6 +238,75 @@ def recorded_workspace(project: str, data: dict[str, Any]) -> str:
     return ""
 
 
+def _fresh_host_records(home: Path, now_ms: float) -> list[dict[str, Any]] | None:
+    """Read live DSH host heartbeats; ``None`` means this is legacy single-host state."""
+    directory = Path(home) / HOSTS_DIRNAME
+    if not directory.is_dir():
+        return None
+    records: list[dict[str, Any]] = []
+    try:
+        paths = list(directory.glob("*.json"))
+    except OSError:
+        return []
+    for path in paths:
+        if path.name.startswith("."):
+            continue
+        try:
+            record = read_json(path, {}) or {}
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict) or record.get("active") is False:
+            continue
+        host_id = record.get("hostId")
+        heartbeat = record.get("heartbeatAt")
+        if not isinstance(host_id, str) or not host_id:
+            continue
+        if isinstance(heartbeat, bool) or not isinstance(heartbeat, (int, float)):
+            continue
+        age_ms = float(now_ms) - float(heartbeat)
+        if heartbeat <= 0 or age_ms > LIVE_SNAPSHOT_MAX_AGE_S * 1000.0 \
+                or age_ms < -LIVE_SNAPSHOT_MAX_AGE_S * 1000.0:
+            continue
+        if not pid_alive(record.get("pid")):
+            continue
+        live = record.get("liveSessions")
+        if not isinstance(live, list):
+            continue
+        records.append(record)
+    records.sort(key=lambda row: (float(row.get("heartbeatAt", 0)), str(row.get("hostId", ""))))
+    return records
+
+
+def merge_runtime_snapshot(home: Path, data: dict[str, Any], *,
+                           now_ms: float | None = None) -> tuple[dict[str, Any], str]:
+    """Overlay fresh per-host live sessions on the shared compatibility state.
+
+    A pre-multi-host plugin has no ``hosts/`` directory, so the old single
+    snapshot fields remain readable during upgrade. Once any host directory
+    exists, stale/dead records never fall back to an aggregated file alone.
+    """
+    root = Path(home)
+    now = time.time() * 1000.0 if now_ms is None else float(now_ms)
+    records = _fresh_host_records(root, now)
+    if records is None:
+        return data, ""
+    if not records:
+        return {**data, "liveSessions": [], "liveSessionsAt": 0}, \
+            "no fresh Wakey plugin host record (live process and recent heartbeat)"
+    merged: dict[str, dict[str, Any]] = {}
+    for record in records:
+        for row in record.get("liveSessions", []):
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+                continue
+            sid = row["id"].strip()
+            if not sid:
+                continue
+            cwd = row.get("cwd") if isinstance(row.get("cwd"), str) else ""
+            merged[sid] = {"id": sid, **({"cwd": cwd} if cwd else {})}
+    stamp = max(float(row.get("heartbeatAt", 0)) for row in records)
+    return {**data, "liveSessions": list(merged.values()), "liveSessionsAt": stamp}, ""
+
+
 def check_pin(project: str, session: str, *, force: bool = False,
               data: dict[str, Any] | None = None, now: float | None = None,
               home: Path | None = None, workspace: str | None = None) -> tuple[bool, str]:
@@ -254,10 +324,12 @@ def check_pin(project: str, session: str, *, force: bool = False,
     else:
         snapshot_error = ""
     now_ms = (time.time() if now is None else now) * 1000.0
-    raw_live = data.get("liveSessions")
+    root = Path(home) if home is not None else state.home()
+    runtime, hosts_error = merge_runtime_snapshot(root, data, now_ms=now_ms)
+    raw_live = runtime.get("liveSessions")
     live = [item for item in raw_live if isinstance(item, dict)] if isinstance(raw_live, list) else []
     entry = next((item for item in live if item.get("id") == session), None)
-    known = data.get("knownSessions") if isinstance(data.get("knownSessions"), dict) else {}
+    known = runtime.get("knownSessions") if isinstance(runtime.get("knownSessions"), dict) else {}
     entry_cwd = entry.get("cwd") if entry and isinstance(entry.get("cwd"), str) else ""
     cwd = entry_cwd or (known.get(session) if isinstance(known.get(session), str) else "")
     if workspace is None:
@@ -269,8 +341,11 @@ def check_pin(project: str, session: str, *, force: bool = False,
     if own_workspace and normalize_workspace(workspace) != norm_protected:
         return (False, f"session {session} belongs to the WakeyWakey workspace {cwd}; "
                        f"it can never be pinned for another project ({project})")
+    if not snapshot_error and hosts_error:
+        snapshot_error = hosts_error
     if not snapshot_error:
-        stamp = data.get("liveSessionsAt")
+        stamp = runtime.get("liveSessionsAt")
+        legacy = not (root / HOSTS_DIRNAME).is_dir()
         if not isinstance(stamp, (int, float)):
             snapshot_error = "the plugin has not recorded a live-session snapshot"
         elif now_ms - float(stamp) > LIVE_SNAPSHOT_MAX_AGE_S * 1000.0:
@@ -278,7 +353,7 @@ def check_pin(project: str, session: str, *, force: bool = False,
                               f"{(now_ms - float(stamp)) / 1000.0:.1f}s old")
         elif not isinstance(raw_live, list):
             snapshot_error = "the plugin state has no liveSessions list"
-        elif not pid_alive(data.get("pluginPid")):
+        elif legacy and not pid_alive(data.get("pluginPid")):
             snapshot_error = f"Wakey plugin process {data.get('pluginPid')!r} is not running"
     if not force and snapshot_error:
         return False, f"cannot prove session {session} is live: {snapshot_error}"

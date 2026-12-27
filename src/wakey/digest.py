@@ -23,6 +23,7 @@ LINE_MAX = 240
 CMD_MAX = 300
 UNFINISHED_STATUSES = ("starting", "running", "stalled")
 MAX_ARTEFACT_ROWS = 10
+WATCHER_PENDING_SHOWN = 10
 
 
 def whitelisted_env(source: dict[str, str] | None = None) -> dict[str, str]:
@@ -413,8 +414,31 @@ def _monitor_headline(event: dict[str, Any]) -> str:
                     f"{evidence.get('heartbeat_at')}")
             if evidence.get("dead_before_started"):
                 head += " (before this daemon started)"
-            jobs = " ".join(_one_line(job, 60) for job in plan_jobs[:12])
-            head += f"; plan still lists {jobs}"
+            if "pending_jobs" in evidence or "pending_count" in evidence:
+                # New events carry a snapshot of the pending plan jobs only:
+                # the first WATCHER_PENDING_SHOWN names plus the full count.
+                pending = [job for job in (evidence.get("pending_jobs") or [])
+                           if str(job)]
+                try:
+                    total = max(0, int(evidence.get("pending_count", len(pending))))
+                except (TypeError, ValueError):
+                    total = len(pending)
+                shown = pending[:WATCHER_PENDING_SHOWN]
+                if total == 0:
+                    head += f"; no pending jobs ({len(plan_jobs)} in plan)"
+                elif not shown:
+                    head += f"; {total} pending"
+                else:
+                    names = " ".join(_one_line(job, 60) for job in shown)
+                    if total > len(shown):
+                        head += (f"; {len(shown)} of {total} pending: {names}"
+                                 f" (+{total - len(shown)} more)")
+                    else:
+                        head += f"; {total} pending: {names}"
+            else:
+                # Older persisted events only carry the whole plan.
+                jobs = " ".join(_one_line(job, 60) for job in plan_jobs[:12])
+                head += f"; plan still lists {jobs}"
             last = evidence.get("last_job") or {}
             if last:
                 head += (f"; last job {_one_line(str(last.get('job') or '?'), 60)} "

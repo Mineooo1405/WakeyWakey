@@ -37,6 +37,74 @@ export const JOURNAL_SWEEP_MS = 5_000
 export const JOURNAL_KEEP_MS = 24 * 60 * 60 * 1000
 export const JOURNAL_MAX_PENDING = 50
 export const DEFAULT_MAX_HOLD_MIN = 120
+/** Every DSH host running the plugin publishes its own live-session snapshot. */
+export const HOSTS_DIRNAME = 'hosts'
+export const HOST_HEARTBEAT_MAX_AGE_MS = 15_000
+
+export function hostRecordPath(home, hostId) {
+  const safe = String(hostId || 'host').replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 160)
+  return path.join(home, HOSTS_DIRNAME, `${safe}.json`)
+}
+
+function localPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return err && err.code === 'EPERM'
+  }
+}
+
+/**
+ * Read the fresh per-host records. A record is useful only while its process
+ * is alive and its heartbeat is recent; a crashed or closed host never keeps a
+ * session "live" through a stale shared state file.
+ */
+export function readFreshHostRecords(home, { now = Date.now(), maxAgeMs = HOST_HEARTBEAT_MAX_AGE_MS,
+                                             pidAlive = localPidAlive } = {}) {
+  const directory = path.join(home, HOSTS_DIRNAME)
+  let names
+  try {
+    names = fs.readdirSync(directory)
+  } catch {
+    return []
+  }
+  const records = []
+  for (const name of names) {
+    if (!name.endsWith('.json') || name.startsWith('.')) continue
+    let record
+    try {
+      record = JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8'))
+    } catch {
+      continue
+    }
+    if (!record || typeof record !== 'object' || record.active === false) continue
+    if (typeof record.hostId !== 'string' || !record.hostId) continue
+    const heartbeat = Number(record.heartbeatAt)
+    if (!Number.isFinite(heartbeat) || heartbeat <= 0) continue
+    if (now - heartbeat > maxAgeMs || now - heartbeat < -maxAgeMs) continue
+    if (!pidAlive(Number(record.pid))) continue
+    records.push(record)
+  }
+  records.sort((a, b) => Number(a.heartbeatAt) - Number(b.heartbeatAt)
+    || String(a.hostId).localeCompare(String(b.hostId)))
+  return records
+}
+
+function mergeSessionRecords(records) {
+  const sessions = new Map()
+  for (const record of records) {
+    const listed = Array.isArray(record.liveSessions) ? record.liveSessions : []
+    for (const session of listed) {
+      if (!session || typeof session.id !== 'string' || !session.id.trim()) continue
+      const id = session.id.trim()
+      const cwd = typeof session.cwd === 'string' ? session.cwd.trim() : ''
+      sessions.set(id, cwd ? { id, cwd } : { id })
+    }
+  }
+  return [...sessions.values()]
+}
 
 /** Per-project config: <home>/projects/<project>.json
  *  {"wake_policy": {"successes": "hold"|"wake", "max_hold_min": 120}} */
@@ -425,11 +493,15 @@ export class WakeyBridge {
                 log = () => {}, now = () => Date.now(), afterFollowup = null,
                 listSessions = () => [],
                 getStreamHealth = null, notify = () => {},
+                hostId = null, hostStaleMs = HOST_HEARTBEAT_MAX_AGE_MS, pidAlive = localPidAlive,
                 playbooksDir = null, playbooksEnabled = true,
                 journalEnabled = true, journalSweepMs = JOURNAL_SWEEP_MS,
                 setTimer = (fn, ms) => setTimeout(fn, ms),
                 clearTimer = (handle) => clearTimeout(handle) }) {
     this.home = home
+    this.hostId = hostId || `${process.pid}-${randomUUID().slice(0, 8)}`
+    this.hostStaleMs = hostStaleMs
+    this.pidAlive = pidAlive
     this.streamPath = path.join(home, 'events.jsonl')
     this.statePath = path.join(home, STATE_NAME)
     this.playbooksDir = playbooksDir || path.join(home, 'playbooks')
@@ -454,6 +526,7 @@ export class WakeyBridge {
     this.logFile = logFile
     this.log = log
     this.now = now
+    this.hostStartedAt = this.now()
     this.healthEpochStarted = false
     this.healthStartedAt = 0
     this.healthLastKeepaliveAt = 0
@@ -490,6 +563,7 @@ export class WakeyBridge {
     if (this.pollTimer) clearInterval(this.pollTimer)
     for (const timer of this.timers.values()) this.clearTimer(timer)
     this.timers.clear()
+    this._writeHostRecord({ liveSessions: [], active: false })
   }
 
   // -- state ---------------------------------------------------------------
@@ -574,6 +648,10 @@ export class WakeyBridge {
     let current = {}
     try {
       const raw = this.getStreamHealth()
+      // A non-owner has no stream telemetry of its own. Keep the last
+      // owner's snapshot in the shared state so age/unstable checks survive
+      // between heartbeats and across an election.
+      if (raw === null) return
       if (raw && typeof raw === 'object') current = raw
     } catch {
       current = {}
@@ -587,6 +665,10 @@ export class WakeyBridge {
         connected: value.connected === true,
         last_line_at: Number.isFinite(last) && last > 0
           ? last : Number(previous?.last_line_at) || now,
+      }
+      for (const key of ['last_connected_at', 'stable', 'unhealthy', 'reconnects',
+        'unstable_since', 'last_stable_at']) {
+        if (value[key] !== undefined) streams[remote][key] = value[key]
       }
     }
     health.streams = streams
@@ -688,9 +770,38 @@ export class WakeyBridge {
       // CLI then refuses unforced pins rather than trusting a stale list.
       live = []
     }
-    this.state.liveSessions = live
-    this.state.liveSessionsAt = this.now()
+    const now = this.now()
+    this._writeHostRecord({ liveSessions: live, active: true })
+    const records = readFreshHostRecords(this.home, {
+      now, maxAgeMs: this.hostStaleMs, pidAlive: this.pidAlive,
+    }).filter((record) => record.hostId !== this.hostId)
+    // The bridge's own snapshot is authoritative even in fake-clock tests
+    // where now() starts at zero (which is not a valid persisted heartbeat).
+    records.push({ hostId: this.hostId, heartbeatAt: now, liveSessions: live })
+    this.state.liveSessions = mergeSessionRecords(records)
+    this.state.liveSessionsAt = now
     this.state.pluginPid = process.pid
+  }
+
+  _writeHostRecord({ liveSessions, active }) {
+    const file = hostRecordPath(this.home, this.hostId)
+    const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
+    const record = {
+      version: 1,
+      hostId: this.hostId,
+      pid: process.pid,
+      heartbeatAt: active ? this.now() : 0,
+      startedAt: this.hostStartedAt,
+      active: active === true,
+      liveSessions: Array.isArray(liveSessions) ? liveSessions : [],
+    }
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(tmp, JSON.stringify(record))
+      fs.renameSync(tmp, file)
+    } catch (err) {
+      this._log(`host record write failed: ${err.message}`)
+    }
   }
 
   _readNewEvents() {
@@ -855,8 +966,16 @@ export class WakeyBridge {
     const wanted = normalizeWorkspacePath(value.slice(WORKSPACE_TARGET_PREFIX.length))
     if (!wanted) return null
     const sessions = typeof this.listSessions === 'function' ? this.listSessions() : []
-    const live = Array.isArray(sessions)
+    const ownLive = Array.isArray(sessions)
       ? sessions.filter((session) => session && typeof session.id === 'string') : []
+    // A remote event may be ingested by the stream owner, while the session
+    // that owns the project is live in another DSH process. Route using the
+    // fresh union published by every host; getAgent still decides which host
+    // may actually deliver it.
+    const live = mergeSessionRecords([
+      ...(Array.isArray(this.state.liveSessions) ? this.state.liveSessions.map((s) => ({ liveSessions: [s] })) : []),
+      { liveSessions: ownLive },
+    ])
     const liveIds = new Set(live.map((session) => session.id))
     const project = typeof event.project === 'string' ? event.project : ''
     if (project) this.state.workspaces[project] = value.slice(WORKSPACE_TARGET_PREFIX.length).trim()

@@ -103,6 +103,30 @@ def test_health_oldest_age_includes_pending_workspace_pending_and_held():
     assert "oldest_pending_held=4m0s" in report.line()
 
 
+def test_health_reports_unhealthy_only_after_ten_minutes_without_a_stable_stream():
+    data = _healthy()
+    data["health"]["streams"]["lab"] = {
+        "connected": True, "stable": False, "unhealthy": True, "reconnects": 2,
+        "unstable_since": NOW - 300_000, "last_line_at": NOW - 1_000,
+    }
+    early = health.assess(data, _pins(), _remotes(), now_ms=NOW)
+    assert early.ok
+    assert "stream=lab:unhealthy,reconnects=2,unstable_age=5m0s" in early.line()
+
+    data["health"]["streams"]["lab"]["unstable_since"] = NOW - 600_000
+    boundary = health.assess(data, _pins(), _remotes(), now_ms=NOW)
+    assert boundary.ok, "ten minutes is not more than ten minutes"
+    late = health.assess(data, _pins(), _remotes(), now_ms=NOW + 1)
+    assert not late.ok
+    assert "stream lab: no stable stream for 10m0s (>10m)" in late.line()
+
+    data["health"]["streams"]["lab"].update(
+        {"stable": True, "unhealthy": False, "reconnects": 0, "unstable_since": 0})
+    recovered = health.assess(data, _pins(), _remotes(), now_ms=NOW + 2)
+    assert recovered.ok
+    assert "stream=lab:stable,data_age=1.0s" in recovered.line()
+
+
 def test_health_last_delivery_falls_back_to_the_plugin_log(wakey_home):
     state.home().mkdir(parents=True, exist_ok=True)
     log = state.home() / "wakey-plugin.log"

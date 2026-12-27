@@ -1375,7 +1375,34 @@ class Monitor:
 
     def _plan_jobs(self, cfg: dict[str, Any]) -> list[str]:
         key = self._plan_key(cfg)
-        return key.split() if key else []
+        jobs: list[str] = []
+        seen: set[str] = set()
+        for token in (key.split() if key else []):
+            # Same non-job tokens the shadow mirror ignores (daemon._mirror).
+            if token.startswith("#") or token in ("QUEUE_EMPTY", "plan", "default"):
+                continue
+            if token in seen:
+                continue
+            seen.add(token)
+            jobs.append(token)
+        return jobs
+
+    def _pending_plan_jobs(self, cfg: dict[str, Any],
+                           jobs: list[str] | None = None) -> list[str]:
+        """Plan jobs without a terminal recorded status, in plan order.
+
+        Status rows come from the same tables as ``_status_lookup``.  A job
+        with no row yet, or with a non-terminal state (running, ...), is still
+        pending; done/failed/timed_out/cancelled/skipped/unknown are not.
+        """
+        pending: list[str] = []
+        for job in (self._plan_jobs(cfg) if jobs is None else jobs):
+            row = self._status_lookup(job) or {}
+            state_text = str(row.get("state") or "").strip().lower()
+            if state_text in FINISHED_STATES:
+                continue
+            pending.append(job)
+        return pending
 
     def _last_status_row(self, cfg: dict[str, Any]) -> dict[str, Any] | None:
         path = str(cfg.get("status_file") or "")
@@ -1505,6 +1532,8 @@ class Monitor:
             return None
         self.state.watcher_alive[name] = False
         self.state.watcher_armed = False
+        plan_jobs = self._plan_jobs(cfg)
+        pending_jobs = self._pending_plan_jobs(cfg, plan_jobs)
         event = self._emit_rule(
             "watcher_dead", now,
             evidence={"watcher": name, "pid_file": pid_file, "pid": pid, "alive": False,
@@ -1516,7 +1545,9 @@ class Monitor:
                           heartbeat_mtime is not None
                           and self._engine_started() is not None
                           and heartbeat_mtime < self._engine_started()),
-                      "plan_jobs": self._plan_jobs(cfg),
+                      "plan_jobs": plan_jobs,
+                      "pending_jobs": pending_jobs[:digest.WATCHER_PENDING_SHOWN],
+                      "pending_count": len(pending_jobs),
                       "last_job": self._last_status_row(cfg),
                       "max_age_min": cfg.get("max_age_min"),
                       "process_pattern": pattern,

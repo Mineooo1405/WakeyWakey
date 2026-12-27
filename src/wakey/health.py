@@ -173,6 +173,29 @@ def assess(
         if not isinstance(raw, dict):
             continue
         row = raw
+        if row.get("stable") is True:
+            last_line = _ms(row.get("last_line_at"))
+            age = max(0.0, (stamp - last_line) / 1000.0) if last_line is not None else None
+            metrics.append(f"stream={remote}:stable,data_age={format_age(age)}")
+            continue
+        unstable_since = _ms(row.get("unstable_since"))
+        if row.get("stable") is not True and unstable_since is not None:
+            reconnects = row.get("reconnects")
+            repeated = row.get("unhealthy") is True or (
+                isinstance(reconnects, (int, float)) and not isinstance(reconnects, bool)
+                and reconnects >= 2)
+            unstable_age = max(0.0, (stamp - unstable_since) / 1000.0)
+            if repeated:
+                count = int(reconnects) if isinstance(reconnects, (int, float)) \
+                    and not isinstance(reconnects, bool) else "repeated"
+                state = f"unhealthy,reconnects={count}"
+            else:
+                state = "connected" if row.get("connected") is True else "reconnecting"
+            metrics.append(f"stream={remote}:{state},unstable_age={format_age(unstable_age)}")
+            if unstable_age > STALE_AFTER_S:
+                problems.append(
+                    f"stream {remote}: no stable stream for {format_age(unstable_age)} (>10m)")
+            continue
         connected = row.get("connected") is True
         last_line = _ms(row.get("last_line_at"))
         age = max(0.0, (stamp - last_line) / 1000.0) if last_line is not None else None
@@ -262,8 +285,11 @@ def assess_home(home: Path, *, now_ms: float | None = None) -> HealthReport:
         data = read_json(state_path, {}) or {}
     except (OSError, ValueError):
         data = {}
-    routes = pinning.effective_routes(home, data if isinstance(data, dict) else {})
-    issues = pinning.consistency_issues(home, data if isinstance(data, dict) else {})
+    data = data if isinstance(data, dict) else {}
+    data, _hosts_error = pinning.merge_runtime_snapshot(
+        home, data, now_ms=time.time() * 1000.0 if now_ms is None else now_ms)
+    routes = pinning.effective_routes(home, data)
+    issues = pinning.consistency_issues(home, data)
     remotes_doc = read_json(home / "remotes.json", {}) or {}
     remotes = remotes_doc.get("remotes") if isinstance(remotes_doc, dict) else {}
     fallback = last_delivery_from_log(home / "wakey-plugin.log")

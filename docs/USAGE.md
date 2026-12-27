@@ -2,9 +2,9 @@
 
 What wakey does, how to install it, how to set up a project, and how an agent should use it.
 Commands and flags here were checked against the real `--help` output and the code on
-2026-12-27. Where help text is stale, the note says what the code actually accepts. The mock
-protocol lives in [mock-project-plan.md](mock-project-plan.md); it is not part of the normal
-GPU project flow.
+2026-12-28. Where help text is stale, the note says what the code actually accepts. The
+corrected offline mock protocol is [j](#j-mock-project--corrected-offline-plan); it is not part
+of the normal GPU project flow.
 
 Contents
 
@@ -17,6 +17,7 @@ Contents
 - [g. Prompts for the agent](#g-prompts-for-the-agent)
 - [h. Troubleshooting](#h-troubleshooting)
 - [i. Safety rules](#i-safety-rules)
+- [j. Mock project — corrected offline plan](#j-mock-project--corrected-offline-plan)
 
 ---
 
@@ -659,11 +660,19 @@ remote stream's connection and last-data age, pinned-session liveness/workspace,
 held counts with the oldest pending-or-held age, and the last actual delivery time. A fresh
 plugin process reports `STARTING daemon=starting ...` until its first keepalive (including a
 keepalive with no daemons); that startup grace expires after 2 minutes, when an absent
-keepalive is a `PROBLEM`. Other checks still report real problems during the grace window. On
-Windows the updated plugin also shows a local toast once when a daemon tick or stream has been
-stale for more than 10 minutes, or when wakes wait on an offline pinned session; it shows one
-recovery toast when the condition clears. These notifications go to the user, not to an
-agent; dry runs never send agent wakes or update the last-delivery time.
+keepalive is a `PROBLEM`. Other checks still report real problems during the grace window.
+
+A lab stream is healthy only while it has been connected with data for at least 60 seconds;
+healthy resets the reconnect counter. Any disconnect or watchdog restart starts an
+`unstable_since` episode, retained across reconnect attempts even when partial lines arrive.
+Two reconnects make it explicitly unhealthy. A stream with no stable connection for more than
+10 minutes is a `PROBLEM` even if reconnects are still happening. On Windows the plugin shows
+one local toast for that episode (title `WakeyWakey health`; the body names the reconnect
+count and no-stable-stream age when unhealthy), then one recovery toast (title
+`WakeyWakey health recovered`) when a connection is stable again. A daemon tick stale for more
+than 10 minutes and wakes waiting on an offline pinned session use the same
+one-toast-per-episode rule. These notifications go to the user, not to an agent; dry runs never
+send agent wakes or update the last-delivery time.
 
 ---
 
@@ -906,3 +915,444 @@ The smoke-only launcher passes that directory to `docker_argv`. A job may mount 
 read-only payload subtree `/data/michael/wakeywakey/mock/`; the wakey dir, its parents and its
 state are refused. There is no automatic watcher for the mock: only the mock daemon runs, in
 smoke-only mode.
+
+---
+
+## j. Mock project — corrected offline plan
+
+Status: **prepared offline on 2026-12-28; not approved for execution**. Nothing in this section
+has been created on the lab, submitted, deployed, started or restarted. The user's explicit go
+comes first. DenseAnalysis stays on its existing pinned `wakey.pyz`; this plan never prints,
+changes or restarts its daemon, queue, pins, files or cards. This section supersedes
+[mock-project-plan.md](mock-project-plan.md); it is self-contained for the fresh agent.
+
+### j.1 Fixed boundaries
+
+- The fresh agent's live session A and later session B work only in `D:\workspace\wakey-mock`,
+  outside this repository. Each registers its **own** live id from its own shell in that cwd.
+  Neither copies an id from chat and neither is the WakeyWakey session.
+- The only scenario script is [scripts/mock_scenarios.py](../scripts/mock_scenarios.py). On the
+  lab its **one path** is `/data/michael/wakeywakey/mock/mock_scenarios.py`; inside a container
+  it is `/mock/mock_scenarios.py`. All lab files stay under
+  `/data/michael/wakeywakey/mock/`, never host `/tmp`. The mount is the single read-only bind
+  `/data/michael/wakeywakey/mock:/mock:ro`; there is no `mock/code/` directory in this revision.
+  The worker writes only stdout/stderr and does not use `--artifact`.
+- Project `mock`, prefix `mock_`, zero GPUs, zero CUDA, CPU only. Every job is under three
+  minutes. No `--gpus`, no GPU reservation, no model or dataset. Logs remain docker logs; the
+  launcher uses `--pull=never`, no `--rm`, `--cpus 1 --memory 512m` for a smoke row, and labels
+  `wakey.owner=michael`, `wakey.project=mock`, `wakey.job=<job id>`.
+- There is **no mock watcher, host runner loop or monitor on the host**. Rows go through
+  `wakey submit --cpu-only`; the one mock daemon runs
+  `wakey remote daemon lab --project mock --mode smoke-only --poll 10`. Smoke-only launches only
+  `smoke_*` rows of family `smoke`. It still runs the normal project monitor and checkpoint
+  logic: M06 is a real adopted `probe_progress` row whose 25% step drives a real
+  `progress_check` wake, not a synthetic wake. M06 is the only container started directly with
+  `docker run`; the daemon adopts it. Daemon-launched smoke containers use the launcher's
+  disposable container cwd `/tmp`; nothing is written to host `/tmp`.
+- Only the mock daemon is ever started. DenseAnalysis is not touched. A misrouted wake is
+  reported by `seq` only; mock wakes are report-only, never playbook reruns.
+
+### j.2 Files, variables and initialization (fresh agent)
+
+The fresh agent prints every lab-changing command, with resolved paths, for approval before
+running it. Set these literal PowerShell variables in the fresh session:
+
+```powershell
+$w = 'D:\WakeyWakey\.venv\Scripts\wakey.exe'
+$ws = 'D:\workspace\wakey-mock'
+$cfg = "$ws\wakey.project.json"
+$image = 'sha256:444018b91268b305464e953ed17c2a36d0ef10f23f4a621e1f12a922272a73cd'
+$ssh = 'ssh -o BatchMode=yes -o ControlPath=none lab'
+```
+
+`$image` is this already-present immutable CPU image; no image is built or pulled. The script is
+already at the single lab path above (local and lab sha256 are checked before the go). It must
+not be copied to a second path.
+
+Initialize locally (this writes only the new workspace), then replace the generated file's
+contents with **config A** below. `project init` is the writer; do not hand-wave the config:
+print the final file and its sha256, then validate it.
+
+```powershell
+Push-Location $ws
+& $w project init --project mock --container-prefix mock_ --repo $ws --remote lab `
+  --data-root /data/michael --workdir /mock `
+  --target 'workspace:D:\workspace\wakey-mock' --cpu-only --images $image `
+  --mount-ro /data/michael/wakeywakey/mock:/mock `
+  --family smoke:3:0.01 --family probe:4:0.01 --default-family smoke
+Pop-Location
+& $w project validate $cfg
+```
+
+#### Config A — exactly this for phase A
+
+```json
+{
+  "version": 2,
+  "project": "mock",
+  "owner": "michael",
+  "repo": "D:\\workspace\\wakey-mock",
+  "remote": "lab",
+  "target": "workspace:D:\\workspace\\wakey-mock",
+  "data_root": "/data/michael",
+  "workdir": "/mock",
+  "container": {
+    "prefix": "mock_",
+    "legacy_patterns": []
+  },
+  "mounts": {
+    "ro": [
+      {
+        "host": "/data/michael/wakeywakey/mock",
+        "target": "/mock",
+        "mode": "ro"
+      }
+    ],
+    "rw": [],
+    "rw_by_family": {}
+  },
+  "resources": {},
+  "gpus": {
+    "allowed": [],
+    "min_free_mib": 23000,
+    "free_polls": 2,
+    "max_concurrent": 1
+  },
+  "families": {
+    "smoke": {
+      "timeout_min": 3,
+      "output_gb": 0.01,
+      "max_concurrent": 1,
+      "progress_check_at": 0.0,
+      "expect_min": 1.0
+    },
+    "probe": {
+      "timeout_min": 4,
+      "output_gb": 0.01,
+      "max_concurrent": 1,
+      "progress_check_at": 0.25,
+      "expect_min": 31.0,
+      "progress_regex": "WAKEY\\s+step=(?P<step>\\d+)\\s+total=(?P<total>\\d+)\\s+loss=(?P<loss>\\S+)\\s+step_s=(?P<step_s>[0-9.]+)\\s+elapsed=(?P<elapsed>[0-9.]+)",
+      "total_steps": 100
+    }
+  },
+  "default_family": "smoke",
+  "family_match": [
+    {
+      "pattern": "^probe_",
+      "family": "probe"
+    }
+  ],
+  "images": {
+    "allow": [
+      "sha256:444018b91268b305464e953ed17c2a36d0ef10f23f4a621e1f12a922272a73cd"
+    ],
+    "pull": "never"
+  },
+  "inputs": [],
+  "outputs": [],
+  "caches": [],
+  "disk": {
+    "min_free_gb": 50.0,
+    "headroom": 1.5
+  },
+  "env": {},
+  "env_whitelist": [],
+  "rules": {
+    "container_exited": {
+      "enabled": true
+    },
+    "early_error": {
+      "enabled": false
+    },
+    "queue_empty": {
+      "enabled": false,
+      "empty_min": 2.0
+    },
+    "stall": {
+      "enabled": false
+    },
+    "log_silent": {
+      "enabled": true,
+      "silent_min": 0.5
+    },
+    "watcher_dead": {
+      "enabled": false
+    },
+    "eta_exceeded": {
+      "enabled": false
+    },
+    "disk_low": {
+      "enabled": false
+    },
+    "oom_killed": {
+      "enabled": false
+    },
+    "restarting": {
+      "enabled": false
+    },
+    "results_ready": {
+      "enabled": false
+    }
+  },
+  "wake": {
+    "cap_per_hour": 6
+  },
+  "plans": {},
+  "external_watcher": {
+    "mode": "shadow",
+    "status_file": "",
+    "plan_file": "",
+    "watcher_pid_file": "",
+    "heartbeat_file": "",
+    "drained_file": "",
+    "queue_log_file": "",
+    "job_log_glob": "",
+    "watcher_pattern": "",
+    "watcher_glob": "",
+    "watcher_max_age_min": 1440.0,
+    "cron_contains": "",
+    "watchers": []
+  },
+  "monitor": {
+    "poll": 10.0,
+    "exclude": [],
+    "cap_per_rule_per_hour": 3,
+    "target": "workspace:D:\\workspace\\wakey-mock"
+  }
+}
+```
+
+The validated A is `wakey.project.json`. Its normalized fixture sha256 is
+`332e9e331155cb4c5e8f701a45d666b6c100a9a0273e283cd257cb132e35ac0c`. The comparison summary
+must say `gpus: none ... max_concurrent 1`, `probe 4min/0.01GB, smoke 3min/0.01GB`, mounts
+`/data/michael/wakeywakey/mock:/mock:ro`, `monitor: poll 10s`, and `queue_empty=off,
+log_silent=on, early_error=off, eta_exceeded=off, results_ready=off` with `container_exited=on`.
+
+#### Config B — one changed boolean, written once at the single restart
+
+Config B is byte-for-byte config A except for exactly one value in `rules.queue_empty`:
+
+```diff
+-      "enabled": false,
++      "enabled": true,
+```
+
+Its normalized fixture sha256 is
+`a02b85eedb1620b55f9bccdd641f0dd42cf7b1f4f81ed4d30c69403ed9458a7b`. Both configs alone are
+identical: `container_exited:on`, `log_silent:on silent_min=0.5`, `queue_empty:on only in B,
+empty_min=2.0`, and every other rule off. `early_error` is **off in both**. There are no
+per-row config edits and no other pushes. Do not lower `silent_min` or `empty_min`, and do not
+turn on `eta_exceeded` or `results_ready`: M08/M09 are dropped from the live matrix; their
+existing unit coverage remains.
+
+#### Registration and the one daemon (approval before each lab write)
+
+Session A alone, in its own shell with cwd `$ws`:
+
+```powershell
+& $w register --project mock
+& $w policy mock --successes hold --max-hold-min 120
+& $w held mock
+```
+
+Registration must name A's own live session and `D:\workspace\wakey-mock`. Print and obtain
+approval for the following, then record the returned daemon id as `$daemonA`:
+
+```powershell
+& $w project push --remote lab $cfg
+& $w remote daemon lab --project mock --mode smoke-only --poll 10 --dry-run
+& $w remote daemon lab --project mock --mode smoke-only --poll 10
+```
+
+The dry run is read-only and prints the exact server argv/env. Never stop a daemon by a bare
+pid/name belonging to another project; every stop in this plan is
+`remote daemon lab --project mock --stop <that project's id>`.
+
+### j.3 Command files and the twelve live rows
+
+Write each argv as a JSON list under `$ws\cmds\<row>.json`. It is argv, not a shell line. Every
+submit below uses the same validated `$cfg`; `--name` is the exact job name and `--family` is
+shown explicitly. Append `--dry-run` to any one for its read-only preflight. The un-suffixed
+commands are queue writes on the lab and run only after the user's go.
+
+```powershell
+# M01: argv ["python3","/mock/mock_scenarios.py","ok","--steps","8","--step-seconds","1","--linger-seconds","1"]
+& $w submit --project-file $cfg --family smoke --cpu-only --name smoke_m01_ok --cmd-file "$ws\cmds\m01.json"
+# M02: argv ["python3","/mock/mock_scenarios.py","too_fast","--linger-seconds","1"]
+& $w submit --project-file $cfg --family smoke --cpu-only --name smoke_m02_fast --cmd-file "$ws\cmds\m02.json"
+# M03: argv ["python3","/mock/mock_scenarios.py","exception","--linger-seconds","1"]
+& $w submit --project-file $cfg --family smoke --cpu-only --name smoke_m03_exception --cmd-file "$ws\cmds\m03.json"
+# M04: argv ["python3","/mock/mock_scenarios.py","exit137","--linger-seconds","0"]
+& $w submit --project-file $cfg --family smoke --cpu-only --name smoke_m04_exit137 --cmd-file "$ws\cmds\m04.json"
+# M05: argv ["python3","/mock/mock_scenarios.py","nan","--steps","8","--step-seconds","1","--linger-seconds","1"]
+& $w submit --project-file $cfg --family smoke --cpu-only --name smoke_m05_nan --cmd-file "$ws\cmds\m05.json"
+# M06: argv ["python3","/mock/mock_scenarios.py","progress","--steps","100","--step-seconds","1","--linger-seconds","2"]
+& $w submit --project-file $cfg --family probe --cpu-only --name probe_progress --cmd-file "$ws\cmds\m06.json"
+# M07: argv ["python3","/mock/mock_scenarios.py","silent","--quiet-seconds","45"]
+& $w submit --project-file $cfg --family smoke --cpu-only --name smoke_m07_silent --cmd-file "$ws\cmds\m07.json"
+```
+
+M01–M07 all use config A and are owned by session A. Wait for each row's expected wake and
+`held`/status observation before the next submit. M06 needs the direct command below instead
+of waiting for a smoke launch; its queue row is deliberately family `probe`, not launchable
+by smoke-only. After submit, read the returned row id verbatim into `$pgjob` and wait until
+the row appears as `ready`/would-launch. Then print the resolved Docker argv (no secrets) for
+approval and run this **exact** command from the fresh agent's shell:
+
+```powershell
+& $ssh "docker run -d --name mock_probe_progress --pull=never --cpus 1 --memory 512m --label wakey.owner=michael --label wakey.project=mock --label wakey.job=$pgjob --workdir /mock --mount type=bind,source=/data/michael/wakeywakey/mock,target=/mock,readonly --entrypoint python3 $image /mock/mock_scenarios.py progress --steps 100 --step-seconds 1 --linger-seconds 2"
+```
+
+Here `$image` is the immutable digest above and `$pgjob` is the real returned row id. There is
+no `--gpus`, no `--rm`, no writable mount and no second script path. The name is exactly
+`mock_probe_progress` (prefix `mock_` + row name `probe_progress`). The daemon sees the
+labels/name, adopts it into that row, and emits the real progress-check event at step 25
+(about 24–25 s). The daemon itself remains the only smoke-only launcher.
+
+After M07 is terminal and held by A, perform the **handoff**, which changes no project config:
+start live session B in `$ws` and, from B's own shell, run
+`& $w register --project mock`. Check `& $w pin --list` is canonical `session-<B>` and
+`& $w held mock` still lists exactly M01 and M07. Lower the deadline once from B:
+`& $w policy mock --max-hold-min 0.1`. The next plugin tick delivers one jobless `held` wake
+to B with both held rows; immediately restore `& $w policy mock --max-hold-min 120`. This is
+M10, a laptop-policy/routing boundary only. Session A receives only the `session_replaced`
+control notice, not a project wake. The mock daemon from A is still running and unchanged.
+
+#### M14 is the single mock daemon restart — do it at this boundary
+
+With B now the canonical recipient and config A still on the running `$daemonA`, submit M14:
+
+```powershell
+# argv ["python3","/mock/mock_scenarios.py","exception","--linger-seconds","25"]
+& $w submit --project-file $cfg --family smoke --cpu-only --name smoke_m14_restart_fail --cmd-file "$ws\cmds\m14.json"
+```
+
+Wait until its status is `running`, then stop **only** this project's old daemon id:
+
+```powershell
+& $w remote daemon lab --project mock --stop $daemonA
+```
+
+This is a planned stop, not `daemon_dead` and not a job cancel; it does not stop the container.
+Wait with the read-only command below until it prints exited 1; do not start the replacement
+early:
+
+```powershell
+& $ssh "docker inspect -f '{{.State.Status}} exit={{.State.ExitCode}} started={{.State.StartedAt}} finished={{.State.FinishedAt}}' mock_smoke_m14_restart_fail"
+```
+
+Now change only the `rules.queue_empty.enabled` boolean in `$cfg` from false to true (config
+B), validate again, print the diff, and with approval push B once and start the **one**
+replacement. Record its different id as `$daemonB`:
+
+```powershell
+& $w project validate $cfg
+& $w project push --remote lab $cfg
+& $w remote daemon lab --project mock --mode smoke-only --poll 10
+```
+
+`$daemonB` reconciles the already-exited M14 row on its first/reconcile tick and emits one
+`container_exited` / `exception` wake to B. **`early_error` does not also fire:** it is off in
+both configs; A sees only the start line and waiting, is stopped before the traceback, and B
+starts after exit 1 and sees terminal evidence only. `log_silent` does not fire during M14:
+25 s is below `silent_min` 30 s. If M12-friendly work is not submitted promptly after B starts,
+the 120 s `queue_empty` can fire before it; record that as an unexpected extra wake and stop.
+
+After M14's one exception wake, all remaining rows use the already-running `$daemonB` and
+config B. Submit them in this order, keeping every no-container gap below 120 s:
+
+```powershell
+# M12a: argv ["python3","/mock/mock_scenarios.py","ok","--steps","8","--step-seconds","1","--linger-seconds","1"]
+& $w submit --project-file $cfg --family smoke --cpu-only --name smoke_m12_heldok --cmd-file "$ws\cmds\m12a.json"
+# M12b, only after held lists smoke_m12_heldok: argv ["python3","/mock/mock_scenarios.py","exception","--linger-seconds","1"]
+& $w submit --project-file $cfg --family smoke --cpu-only --name smoke_m12_fail --cmd-file "$ws\cmds\m12b.json"
+# M13, only after M12 released its held row: argv ["python3","/mock/mock_scenarios.py","ok","--steps","8","--step-seconds","1","--linger-seconds","1"]
+& $w submit --project-file $cfg --family smoke --cpu-only --name smoke_m13_restart_hold --cmd-file "$ws\cmds\m13.json"
+```
+
+M13's operator now quits/reopens the DSH desktop app while that clean success is held. This is
+operator-only and must finish within 120 s of its terminal time; the fresh agent never kills
+or automates the app. After reopening the same live B, check once that held still lists only
+`smoke_m13_restart_hold`; then from B lower the hold deadline:
+
+```powershell
+& $w policy mock --max-hold-min 0.1
+# expect one held wake to B containing only smoke_m13_restart_hold, then:
+& $w policy mock --max-hold-min 120
+```
+
+Only after that release, submit the last job and then leave the queue alone:
+
+```powershell
+# M11: argv ["python3","/mock/mock_scenarios.py","ok","--steps","8","--step-seconds","1","--linger-seconds","1"]
+& $w submit --project-file $cfg --family smoke --cpu-only --name smoke_m11_drain --cmd-file "$ws\cmds\m11.json"
+```
+
+M11's clean success is held with no active terminal wake. Leave no further containers; after
+120 s with no mock container, config B's one `queue_empty` fires and releases M11 in that same
+jobless drain wake. M11 must be the last job so that this drain has already fired before M15.
+
+#### M15 — operator Wi-Fi interruption, last
+
+After M11's drain: no job running or queued, `held mock` empty and M14/M12/M13/M11 all done.
+The user (operator) turns **Wi-Fi off for 12 minutes**; nobody suspends ssh or sends a fake
+health state. During the outage the fresh agent may run only local read-only `& $w health`.
+After the stream watchdog notices missing data (about 60–75 s), the plugin records an unstable
+episode and repeatedly reconnects. Once more than 10 minutes pass without a stable stream it
+reports `PROBLEM` and shows one Windows toast titled `WakeyWakey health`; its body identifies
+`stream lab` as unhealthy with a reconnect count and no stable stream age. At Wi-Fi restore,
+the existing host reconnects; after at least 60 s connected with data, health becomes stable
+again, shows one `WakeyWakey health recovered` toast (`stream lab recovered: stable connection
+again`) and `& $w health` returns to `OK`. The recovery can take the reconnect backoff plus
+stable window (budget about two minutes after Wi-Fi returns). No mock agent wake is expected
+from either toast; a queued or delivered wake here is an anomaly. Exactly one PROBLEM episode
+and one recovery are required, outside the agent wake budget. The operator or fresh agent
+records both observed toast texts/times; do not claim a pass from code reading or simulate it.
+
+### j.4 Matrix, expected labels, duration and pass conditions
+
+All durations below are deterministic worker/body durations or explicit polling budgets, not
+measured results. “Wake” is an active project wake delivered to the named live session.
+
+| row | what runs | expected wake / label | duration budget | pass condition |
+| --- | --- | --- | --- | --- |
+| M01 | `smoke_m01_ok`, ~8 s | none; clean success journaled/held | body ~8–9 s; held seen within ~20 s | exit 0, no warning, `held mock` lists only it, no active wake |
+| M02 | `smoke_m02_fast`, ~1 s | A: `container_exited` / `completed` with the too-fast pace note | body ~1 s; wake ≤ ~11 s | exit 0, duration below 6 s (10% of 1 min); note `finished in 0 min, expected ~1 min: check the job ran what was intended`; delivered, **not held**, held still only M01 |
+| M03 | `smoke_m03_exception`, ~1 s | A: `container_exited` / `exception` | body ~1 s; wake ≤ ~11 s | exit 1, RuntimeError traceback, no `early_error`, no extra held release |
+| M04 | `smoke_m04_exit137`, <1 s | A: `container_exited` / `killed` | body <1 s; wake ≤ ~11 s | real child SIGKILL, parent exit 137, Docker `OOMKilled=false`; label `killed`, not unknown/oom; held unchanged |
+| M05 | `smoke_m05_nan`, ~8 s | A: `container_exited` / `nan_loss` | body ~8–9 s; wake ≤ ~18 s | final loss `nan`, exit 2, no `early_error`; held unchanged |
+| M06 | `probe_progress`, adopted, ~101 s | A: `progress_check`; then `container_exited` / `completed` with too-fast note | step 25 at ~24–25 s; exit ~101 s; each wake ≤ ~10 s later | real daemon checkpoint at 25%, exit 0, ~101 s is under 10% of 31 min (186 s); note says finished in 2 min, expected ~31 min; **both delivered, neither held** |
+| M07 | `smoke_m07_silent`, ~45 s | A: `log_silent`; terminal success clean and held | silence 30 s detected ~30–40 s; exit ~45 s; held ≤ ~55 s | one `log_silent` wake (threshold 30 s), exit 0 terminal is held, no too-fast/eta note; held now M01+M07 |
+| M10 | B registers for mock; lower hold deadline | B: jobless `held` table | policy bump; delivery ≤ ~15 s | only the registration handoff; B owns route, one held wake lists exactly M01 and M07, reset deadline 120; A only informational `session_replaced`, no job wake |
+| M14 | `smoke_m14_restart_fail`, ~25 s; stop A, then one B daemon start | B: one `container_exited` / `exception` | launch poll ≤10 s + linger ~25 s + stop/check + first B tick ≤10 s; ≤ ~60 s | job visibly running when A stopped; exit1 while no daemon; B id differs; exactly one exception after reconcile; no early_error/log_silent/daemon_dead, no duplicate |
+| M12 | clean `smoke_m12_heldok` ~8 s, then failing `smoke_m12_fail` ~1 s | B: none at success; one `container_exited` / `exception` for fail carrying the held table | success ~8–9 s; fail ~1 s; combined ≤ ~30 s plus polls | success journaled/held and no active wake; failure wake includes one held success row and clears held; no separate held wake or duplicate |
+| M13 | clean `smoke_m13_restart_hold` ~8 s; operator app quit/reopen while held | none during restart; B: one jobless `held` release after deadline lowered | job ~8–9 s; operator downtime <120 s; release ≤ ~15 s | registration/held survive on disk; reopen still shows one held row; exactly one held wake containing only it; no replay; reset120 |
+| M11 | clean `smoke_m11_drain` ~8 s; idle until no containers 120 s | none at success; one jobless `queue_empty` wake carrying M11 held row | body ~8–9 s + >120 s idle + poll/delivery ≤10 s; ≤ ~140–150 s | one drain only, table names M11 and only it, held empty; queue_empty not repeated while idle |
+| M15 | operator Wi-Fi off12 min; restore, no jobs | none (local health notifications only) | toast after >10 min no stable stream; recovery ~60–120 s after restore | human confirms one PROBLEM toast and one recovery; `wakey health` PROBLEM→OK; no wake/event loss/duplicate; report UNRUN if operator cannot do it safely |
+
+M08 and M09 are dropped from the live matrix. `monitor.py` already implements
+`log_silent`, `eta_exceeded` and `results_ready` (and their existing unit tests); only M07's
+`log_silent` is exercised live here. `eta_exceeded` and `results_ready` are explicitly off in
+both configs. All other rules (stall, OOMKilled-reported, disk, restart, lost/stream replay,
+pin/guard, lease takeover) remain unit/integration coverage, not live mock rows.
+
+**Wake budget.** Session A receives seven active project wakes in phase A: M02 one, M03 one,
+M04 one, M05 one, M06 two (progress + exit), M07 one. M01 is held, and M07's terminal is held
+after its one `log_silent`; thus two held remain. The A→B `session_replaced` notice is a
+control notice, not one of these seven. Session B receives five active project wakes: M10
+held-timeout one, M14 exception one, M12 failure-with-held one, M13 held release one, M11
+queue_empty-with-held one. Each is below the 20-wake session cap. Any extra/duplicate or
+missing wake is recorded with time, seq and label and further submissions stop; it is not
+dismissed as noise. A report-only wake is never answered by redelivering, acting on a job,
+changing a queue or restarting anything.
+
+### j.5 Evidence and exit
+
+The fresh agent reports per row: job id, container name, status/exit code, wake seq and
+received/event time, digest label/first line, held before→after, and measured duration. Keep
+raw logs, rows and containers for audit; never delete, prune or use `--rm`. DenseAnalysis
+remains on its pinned pyz and untouched. Final stopping of the mock daemon is a separate
+explicitly approved `remote daemon lab --project mock --stop <new id>`; no cleanup is
+automatic. At exit require `wakey held mock` empty, no mock active row/container, both toasts
+human-confirmed, and no pending/misrouted mock wake.

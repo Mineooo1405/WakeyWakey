@@ -237,6 +237,92 @@ test('RemoteStreams health timestamps real bytes, not connects or reconnects', (
   assert.equal(h.last_line_at, NOW + 5000)
 })
 
+test('repeated reconnects are unhealthy, then stable data clears it', () => {
+  const home = tmpHome()
+  let now = NOW
+  let nextTimer = 0
+  const timers = new Map()
+  const setTimer = (fn, ms) => {
+    const handle = { id: ++nextTimer, fn, ms }
+    timers.set(handle.id, handle)
+    return handle
+  }
+  const clearTimer = (handle) => { timers.delete(handle.id) }
+  const children = []
+  const stream = new RemoteStreams({
+    home, hostId: 'health-host', remotes: { lab: { ssh: 'lab', dir: '/data/michael/wakeywakey',
+      home: '/data/michael/wakeywakey/state', pyz: '/tmp/wakey.pyz', python: 'python3' } },
+    onEvent: () => {}, spawn: () => {
+      const child = new EventEmitter()
+      child.stdout = new EventEmitter()
+      child.stderr = new EventEmitter()
+      child.killed = false
+      child.kill = () => {
+        if (child.killed) return
+        child.killed = true
+        setImmediate(() => child.emit('exit', 0, null))
+      }
+      children.push(child)
+      return child
+    }, now: () => now, setTimer, clearTimer, random: () => 0, log: () => {},
+  })
+  const reconnect = () => {
+    const handle = [...timers.values()].find((item) => item.ms < 2000)
+    assert.ok(handle, 'a reconnect was scheduled')
+    timers.delete(handle.id)
+    handle.fn()
+  }
+  stream.start()
+  assert.equal(stream.health().lab.unhealthy, false)
+  children[0].emit('exit', 1, null)
+  assert.equal(stream.health().lab.reconnects, 1)
+  assert.equal(stream.health().lab.unhealthy, false)
+  now += 1000
+  reconnect()
+  children[1].emit('exit', 1, null)
+  const twice = stream.health().lab
+  assert.equal(twice.stable, false)
+  assert.equal(twice.reconnects, 2)
+  assert.equal(twice.unhealthy, true)
+  assert.equal(twice.unstable_since, NOW)
+  // A third connection which actually carries bytes becomes stable after60 s.
+  now += 1000
+  reconnect()
+  children[2].stdout.emit('data', Buffer.from('{"type":"keepalive"}\n'))
+  now += 60_000
+  const stable = stream.health().lab
+  assert.equal(stable.stable, true)
+  assert.equal(stable.unhealthy, false)
+  assert.equal(stable.reconnects, 0)
+  assert.equal(stable.unstable_since, 0)
+  stream.stop()
+})
+
+test('stream health toasts once only after ten minutes unstable, then once on recovery', () => {
+  const stream = {
+    connected: true, stable: false, unhealthy: true, reconnects: 2,
+    unstable_since: NOW, last_line_at: NOW,
+  }
+  const state = { health: { episodes: {}, streams: { lab: stream } } }
+  let now = NOW + HEALTH_STALE_MS
+  let issues = evaluateHealthIssues(state, { now })
+  assert.equal(issues['stream:lab'], undefined, 'exactly ten minutes is not enough')
+  assert.deepEqual(reconcileHealthEpisodes(state, issues, now), [])
+  now += 1
+  issues = evaluateHealthIssues(state, { now })
+  assert.match(issues['stream:lab'].body, /unhealthy: 2 reconnect\(s\), no stable stream for 10m1s/)
+  assert.equal(reconcileHealthEpisodes(state, issues, now).length, 1)
+  assert.equal(reconcileHealthEpisodes(state, issues, now + 1000).length, 0)
+  stream.stable = true
+  stream.unhealthy = false
+  issues = evaluateHealthIssues(state, { now: now + 2000 })
+  assert.equal(issues['stream:lab'], undefined)
+  const recovery = reconcileHealthEpisodes(state, issues, now + 2000)
+  assert.equal(recovery.length, 1)
+  assert.equal(recovery[0].title, 'WakeyWakey health recovered')
+  assert.equal(reconcileHealthEpisodes(state, issues, now + 3000).length, 0)
+})
+
 test('a workspace wake waiting on an offline pin toasts only the user, then recovery', () => {
   const home = tmpHome()
   let now = NOW

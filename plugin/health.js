@@ -6,6 +6,7 @@
  */
 
 export const HEALTH_STALE_MS = 10 * 60 * 1000
+export const RECONNECT_UNHEALTHY = 2
 
 export function formatAge(ms) {
   if (!Number.isFinite(ms)) return 'unknown'
@@ -46,6 +47,30 @@ export function evaluateHealthIssues(state, { pins = {}, now = Date.now(), stale
   const streams = health.streams && typeof health.streams === 'object' ? health.streams : {}
   for (const [remote, stream] of Object.entries(streams)) {
     if (!stream || typeof stream !== 'object') continue
+    if (stream.stable === true) continue
+    const reconnects = Number(stream.reconnects)
+    const unstable = stream.unhealthy === true
+      || (Number.isFinite(reconnects) && reconnects >= RECONNECT_UNHEALTHY)
+    const since = Number(stream.unstable_since)
+    if (Number.isFinite(since) && since > 0) {
+      const downAge = Number.isFinite(since) && since > 0
+        ? Math.max(0, now - since) : Infinity
+      if (downAge > staleMs) {
+        const why = unstable
+          ? `is unhealthy: ${Number.isFinite(reconnects) ? reconnects : 'repeated'} reconnect(s)`
+          : `has no stable stream for ${formatAge(downAge)}`
+        issues[`stream:${remote}`] = {
+          kind: 'stream', remote,
+          title: 'WakeyWakey health',
+          body: `stream ${remote} ${why}`
+            + (unstable ? `, no stable stream for ${formatAge(downAge)}` : ''),
+          recovery: `stream ${remote} recovered: stable connection again`,
+        }
+      }
+      // New telemetry replaces the old "any bytes" freshness rule: a noisy
+      // stream that keeps reconnecting is unhealthy even if lines arrived.
+      continue
+    }
     const last = Number(stream.last_line_at)
     const age = Number.isFinite(last) ? Math.max(0, now - last) : Infinity
     if (age <= staleMs) continue

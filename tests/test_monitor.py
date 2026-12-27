@@ -1466,9 +1466,9 @@ def test_a_dead_watcher_with_a_live_watchers_plan_is_superseded(
     assert capsys.readouterr().err.count("superseded") == 0
 
 
-def test_a_dead_watcher_with_its_own_plan_still_wakes_with_old_death_evidence(
+def test_a_dead_watcher_with_its_own_plan_lists_only_pending_jobs(
         tmp_path, monkeypatch) -> None:
-    """runlogs_wa: dead, not drained, plan lists jobs, last job failed."""
+    """runlogs_wa: dead, not drained, the failed plan job is not pending."""
     root = tmp_path / "data"
     root.mkdir()
     _watcher_dir(root, "runlogs_wa2", "4242", plan="tmp/plan_e5l.txt\n")
@@ -1485,10 +1485,99 @@ def test_a_dead_watcher_with_its_own_plan_still_wakes_with_old_death_evidence(
     assert len(dead) == 1, emitted
     evidence = dead[0]["evidence"]
     assert evidence["plan_jobs"] == ["wa_e5b_s1_a0p25", "wa_e5b_s1_a0p75"]
+    assert evidence["pending_jobs"] == ["wa_e5b_s1_a0p75"]
+    assert evidence["pending_count"] == 1
     assert evidence["last_job"]["job"] == "wa_e5b_s1_a0p25"
     assert evidence["last_job"]["exit_code"] == 1, evidence["last_job"]
     head = digest._monitor_headline(dead[0])
     assert "watcher_dead: runlogs_wa" in head, head
-    assert "plan still lists wa_e5b_s1_a0p25 wa_e5b_s1_a0p75" in head, head
+    assert "1 pending: wa_e5b_s1_a0p75" in head, head
+    assert "plan still lists" not in head, head
     assert "last job wa_e5b_s1_a0p25 exit 1" in head, head
     assert "dead since " in head, head
+
+
+def test_pending_plan_jobs_skip_recorded_terminal_states(
+        tmp_path, monkeypatch) -> None:
+    """Every terminal state is excluded; absent or non-terminal states stay pending."""
+    root = tmp_path / "data"
+    root.mkdir()
+    jobs = ["done_1", "waiting_1", "failed_1", "timed_out_1", "running_1",
+            "cancelled_1", "skipped_1", "unknown_1", "waiting_2"]
+    wa = _watcher_dir(root, "runlogs_wa", "777",
+                      plan=" ".join(jobs) + " QUEUE_EMPTY #marker\n")
+    states = {"done_1": "done", "failed_1": "failed", "timed_out_1": "timed_out",
+              "running_1": "running", "cancelled_1": "CANCELLED",
+              "skipped_1": "skipped", "unknown_1": "unknown"}
+    rows = "".join(
+        f"2026-12-14T08:14:08Z\t{job}\t3\t1\t120\t{states[job]}\n"
+        for job in jobs if job in states)
+    (wa / "queue_status.tsv").write_text(
+        "time_utc\tjob\tdevice\texit\tseconds\tstate\n" + rows, encoding="utf-8")
+    emitted: list = []
+    mon = make_monitor(FakeDocker(), Clock(), emitted, rules=_discovery_rules(root))
+    monkeypatch.setattr(monitor, "pid_alive", lambda pid, *_a: pid == 4242)
+    mon.tick()
+    dead = [event for event in emitted if event["rule"] == "watcher_dead"]
+    assert len(dead) == 1, emitted
+    evidence = dead[0]["evidence"]
+    assert evidence["plan_jobs"] == jobs
+    assert evidence["pending_jobs"] == ["waiting_1", "running_1", "waiting_2"]
+    assert evidence["pending_count"] == 3
+    head = digest._monitor_headline(dead[0])
+    assert "3 pending: waiting_1 running_1 waiting_2" in head, head
+    for finished in ("done_1", "failed_1", "timed_out_1", "cancelled_1",
+                     "skipped_1", "unknown_1"):
+        assert finished not in head.split("pending:", 1)[1].split(";", 1)[0], head
+
+
+def test_watcher_dead_lists_first_ten_pending_with_the_full_count(
+        tmp_path, monkeypatch) -> None:
+    """18 planned, 3 finished -> 15 pending; the digest shows 10 and (+5 more)."""
+    root = tmp_path / "data"
+    root.mkdir()
+    jobs = [f"wa_job_{index:02d}" for index in range(1, 19)]
+    wa = _watcher_dir(root, "runlogs_wa", "777", plan=" ".join(jobs) + "\n")
+    (wa / "queue_status.tsv").write_text(
+        "time_utc\tjob\tdevice\texit\tseconds\tstate\n"
+        "2026-12-14T08:14:08Z\twa_job_01\t3\t0\t120\tdone\n"
+        "2026-12-14T08:15:08Z\twa_job_02\t3\t1\t120\tfailed\n"
+        "2026-12-14T08:16:08Z\twa_job_03\t3\t1\t120\ttimed_out\n", encoding="utf-8")
+    emitted: list = []
+    mon = make_monitor(FakeDocker(), Clock(), emitted, rules=_discovery_rules(root))
+    monkeypatch.setattr(monitor, "pid_alive", lambda pid, *_a: pid == 4242)
+    mon.tick()
+    dead = [event for event in emitted if event["rule"] == "watcher_dead"]
+    assert len(dead) == 1, emitted
+    evidence = dead[0]["evidence"]
+    assert evidence["plan_jobs"] == jobs
+    assert evidence["pending_jobs"] == jobs[3:13]
+    assert evidence["pending_count"] == 15
+    head = digest._monitor_headline(dead[0])
+    assert ("10 of 15 pending: " + " ".join(jobs[3:13]) + " (+5 more)") in head, head
+    pending_part = head.split("; 10 of 15 pending: ", 1)[1].split("; last job", 1)[0]
+    for hidden in jobs[13:] + jobs[:3]:
+        assert hidden not in pending_part, head
+    assert "last job wa_job_03 exit" in head, head
+
+
+def test_watcher_dead_with_no_pending_jobs_says_so(tmp_path, monkeypatch) -> None:
+    """A finished plan still reports the death, but lists no finished job as pending."""
+    root = tmp_path / "data"
+    root.mkdir()
+    wa = _watcher_dir(root, "runlogs_wa", "777", plan="done_a done_b\n")
+    (wa / "queue_status.tsv").write_text(
+        "time_utc\tjob\tdevice\texit\tseconds\tstate\n"
+        "2026-12-14T08:14:08Z\tdone_a\t3\t0\t120\tdone\n"
+        "2026-12-14T08:15:08Z\tdone_b\t3\t0\t120\tdone\n", encoding="utf-8")
+    emitted: list = []
+    mon = make_monitor(FakeDocker(), Clock(), emitted, rules=_discovery_rules(root))
+    monkeypatch.setattr(monitor, "pid_alive", lambda pid, *_a: pid == 4242)
+    mon.tick()
+    dead = [event for event in emitted if event["rule"] == "watcher_dead"]
+    assert len(dead) == 1, emitted
+    assert dead[0]["evidence"]["pending_jobs"] == []
+    assert dead[0]["evidence"]["pending_count"] == 0
+    head = digest._monitor_headline(dead[0])
+    assert "no pending jobs (2 in plan)" in head, head
+    assert "pending:" not in head, head
