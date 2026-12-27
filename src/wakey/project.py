@@ -617,6 +617,8 @@ def monitor_rules(config: dict[str, Any], *, poll: float | None = None) -> dict[
         "status_file": status_file,
         "job_log_glob": job_log_glob,
         "families": dict(config.get("families") or {}),
+        "family_match": [dict(entry) for entry in (config.get("family_match") or [])],
+        "default_family": str(config.get("default_family") or ""),
         # one watcher_dead episode per queue watcher (v8); the flat keys above
         # stay as the default for rules that read them directly.
         "watchers": watcher_list(config),
@@ -874,12 +876,14 @@ def mount_specs(config: dict[str, Any], wakey_dir: str, job: str,
                 family: str | None = None) -> list[dict[str, str]]:
     """Mounts for one job, ``{job}`` substituted, with the wakey dir kept out.
 
-    A mount whose host contains the wakey dir (or sits inside it) would expose
-    ``audit.log``, ``state/`` and the pyz to the container, so it is refused.
+    The wakey dir, any parent that contains it, and everything below it would
+    expose live wakey state.  The one exception is the mock payload directory
+    ``<wakey_dir>/mock/`` and its children, and only as a read-only mount.
     ``rw_by_family`` adds read-write mounts for the one family that needs them
     (the HF cache population job); every other family sees those paths read-only.
     """
     wakey = posixpath.normpath(wakey_dir) if wakey_dir else ""
+    mock = posixpath.join(wakey, "mock") if wakey else ""
     specs: list[dict[str, str]] = []
 
     def add(items: list[dict[str, str]], mode: str) -> None:
@@ -887,7 +891,13 @@ def mount_specs(config: dict[str, Any], wakey_dir: str, job: str,
             host = posixpath.normpath(str(item["host"]).replace("{job}", job))
             target = posixpath.normpath(str(item["target"]).replace("{job}", job))
             if wakey and (_under(host, wakey) or _under(wakey, host)):
-                raise ProjectError(f"mount {host} would expose the wakey dir {wakey}")
+                if _under(host, mock):
+                    if mode != "ro":
+                        raise ProjectError(
+                            f"mount {host} is under the mock directory; only read-only "
+                            f"mounts of {mock} are allowed")
+                else:
+                    raise ProjectError(f"mount {host} would expose the wakey dir {wakey}")
             specs.append({"host": host, "target": target, "mode": mode})
 
     name = family_for(config, family)

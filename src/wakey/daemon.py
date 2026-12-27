@@ -821,7 +821,8 @@ class Daemon:
         if any(str(part).startswith("--gpus") for part in command):
             return self._refuse(job, "the command carries --gpus")
         try:
-            argv = project.docker_argv(self.config, command, name, [], "",
+            argv = project.docker_argv(self.config, command, name, [],
+                                       state.home().as_posix(),
                                        family, limits=SMOKE_LIMITS, workdir=SMOKE_WORKDIR)
         except project.ProjectError as err:
             return self._refuse(job, f"argv refused: {err}")
@@ -1146,6 +1147,14 @@ class Daemon:
                 scan = out.splitlines()
         evidence = {"container": container, "exit_code": exit_code,
                     "status": state_text, "source": source}
+        duration = row.get("duration_s")
+        if duration is not None:
+            evidence["duration_s"] = duration
+        expect = row.get("expect_min")
+        if not expect:
+            expect = self._family_expect_min(self._row_family(row))
+        if expect:
+            evidence["expect_min"] = expect
         event = {"rule": "container_exited",
                  "label": label or digest.failure_label(exit_code, scan),
                  "job": job, "job_name": job,

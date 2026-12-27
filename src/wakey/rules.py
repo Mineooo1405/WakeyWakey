@@ -154,6 +154,11 @@ def normalize_rules(config: dict[str, Any]) -> dict[str, Any]:
         "target": str(config.get("target") or ""),
         "project": str(config.get("project") or ""),
         "cap_per_rule_per_hour": _as_float(config.get("cap_per_rule_per_hour", 3), "cap"),
+        # Families travel with the rules so an adopted container can be mapped
+        # to the same expected wall time as a submitted job.
+        "families": dict(config.get("families") or {}),
+        "family_match": [dict(entry) for entry in (config.get("family_match") or [])],
+        "default_family": str(config.get("default_family") or ""),
         "rules": rules,
     }
     # Optional read-only project sources, for exits whose container is gone.

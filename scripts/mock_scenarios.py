@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import os
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -49,6 +50,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
+def kill_child_then_exit_137() -> int:
+    """Run as PID 1, kill a child with SIGKILL, then report the parent's exit 137.
+
+    Linux init ignores a signal it directs at itself, including SIGKILL.  The
+    worker must therefore not try to kill its own PID; it kills a child and
+    returns 137 so Docker reports a real non-zero exit without OOMKilled.
+    """
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        child.kill()  # SIGKILL on POSIX: the child is not PID 1 and dies.
+        child_status = child.wait()
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    print(
+        f"mock_exit137: child pid {child.pid} killed by SIGKILL "
+        f"(status {child_status}); exiting parent with 137",
+        flush=True,
+    )
+    if os.name == "posix" and child_status != -signal.SIGKILL:
+        return 1
+    return 137
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     started = time.monotonic()
@@ -65,10 +91,8 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError("mock_exception: deliberate failure for WakeyWakey")
 
     if args.mode == "exit137":
-        print("mock_exit137: sending SIGKILL to this worker", flush=True)
-        os.kill(os.getpid(), signal.SIGKILL)
-        # SIGKILL is delivered before this line on Linux; keep a fallback exit.
-        return 137
+        print("mock_exit137: PID 1 will kill a child, not itself", flush=True)
+        return kill_child_then_exit_137()
 
     total = args.steps
     steps = 1 if args.mode == "too_fast" else args.steps

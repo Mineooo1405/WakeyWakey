@@ -280,18 +280,19 @@ check), the stop path for real jobs, and a real-job wake end to end. `wakey daem
   glob or `docker logs --timestamps`. A NaN point fires immediately with label `nan_loss`,
   otherwise the first threshold fires `progress_check`; neither stops the job. The event is
   sent to `monitor.target`, which therefore must be the registered workspace for mock.
-- A smoke-only completion's `container_exited` evidence currently carries only container,
-  exit code, status and source (`daemon.py:1129-1158`). The deterministic `_pace_note`
-  (`digest.py:330-352`) cannot render `finished too fast` on this path until duration and
-  expected time are supplied. This is a known gap; do not claim that note from a smoke run.
+- A smoke-only completion's `container_exited` evidence carries the measured `duration_s` and
+  the family or row `expect_min`. An adopted job is mapped through the same
+  `families`/`family_match`/`default_family` carried by the normalized monitor rules. For an
+  exit 0 shorter than 10% of the expectation, `_pace_note` (`digest.py:330-352`) adds
+  `finished in … min, expected ~… min` to the live digest on both paths.
 - The existing optional rules are implemented: `log_silent` (`monitor.py:1125-1149`, CPU log
   activity), `eta_exceeded` (`monitor.py:1151-1180`, actual Docker start time), and
   `results_ready` (`monitor.py:1673-1692`, host-side glob). They are off in the generic
   defaults but can be bounded in the mock config; `stall` never applies to CPU-only rows.
-- `Daemon._launch` passes an empty `wakey_dir` to `project.docker_argv` at `daemon.py:824`, so
-  the mount guard does not reject a smoke-only job mount inside the wakey directory. The
-  mock plan uses `/data/michael/wakeywakey/mock/` only because the user explicitly requested
-  that root; this is a narrow exception, not a general permission to mount wakey state.
+- `Daemon._launch` passes the real wakey directory to `project.docker_argv`. The mount guard
+  refuses the wakey directory, every parent that contains it, and its state (in either mount
+  direction and at any mode). The only exception is `<wakey_dir>/mock/` and its children,
+  which may be mounted read-only; the same subtree as read-write is refused.
 
 The daemon refuses to dispatch while someone else owns the queue:
 
@@ -720,9 +721,8 @@ repository:
   ssh stream per laptop, and show the exact server command before the first real use of a new one.
 
 Server-side code has these checks itself (path allowlist by `realpath`, pid owner + start time,
-docker prefix + labels, refuse to run as root, and a mount guard when it is given the real wakey
-directory). The smoke-only launcher currently passes an empty `wakey_dir` to `docker_argv`
-(`daemon.py:824`), so its job mounts are not checked against the wakey directory by that helper.
-The mock plan's mount under `/data/michael/wakeywakey/mock/` is an explicit narrow user
-exception, not evidence that the general guard is enforced on this path. There is also no
-automatic watcher for the mock: only the mock daemon runs, in smoke-only mode.
+docker prefix + labels, refuse to run as root, and a mount guard given the real wakey directory).
+The smoke-only launcher passes that directory to `docker_argv`. A job may mount only the
+read-only payload subtree `/data/michael/wakeywakey/mock/`; the wakey dir, its parents and its
+state are refused. There is no automatic watcher for the mock: only the mock daemon runs, in
+smoke-only mode.

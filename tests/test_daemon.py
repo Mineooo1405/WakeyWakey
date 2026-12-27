@@ -46,14 +46,15 @@ def ok(out: str = "") -> subprocess.CompletedProcess:
 
 def inspect_line(running: bool = True, *, status: str | None = None,
                  exit_code: int = 0, devices: list[str] | None = None,
-                 started: str = STARTED) -> str:
+                 started: str = STARTED, finished: str = "0001-01-01T00:00:00Z",
+                 oom: bool = False) -> str:
     if status is None:
         status = "running" if running else "exited"
     requests = json.dumps([{"DeviceIDs": list(devices)}]) if devices else "[]"
     return "|".join([
         "/var/log/x.log", "true" if running else "false", json.dumps(status),
-        "false", "false", started, json.dumps(exit_code),
-        "0001-01-01T00:00:00Z", requests, "[]", "cid-1",
+        "true" if oom else "false", "false", started, json.dumps(exit_code),
+        finished, requests, "[]", "cid-1",
     ])
 
 
@@ -1460,6 +1461,81 @@ def test_a_launched_smoke_exit_publishes_one_container_exited(tmp_path):
     assert event["evidence"]["source"] == "docker inspect"
     assert ["docker", "logs"] in [call.split()[:2] for call in shell.calls]
     assert shell.removed == ["da_smoke_c"]
+
+
+def test_launched_too_fast_wake_carries_duration_and_expectation(tmp_path):
+    """The real daemon close builds evidence the final digest can warn on."""
+    cfg = config()
+    events: list[dict] = []
+    shell = SmokeShell()
+    inst = daemon.Daemon("dense", cfg, {"rules": {}, "poll": 60}, job_id="d-test",
+                         runner=FakeDocker(), shell=shell, read_text=lambda path: None,
+                         emit=events.append, clock=daemon._wall_clock,
+                         sleep=lambda seconds: None, mode="smoke-only")
+    item = queue_row("smoke_fast", submitted_at="2026-12-14T04:36:02Z")
+    item["expect_min"] = 30.0
+    queue.write_row(item)
+    inst._launch(item, 1_790_000_000.0)
+    shell.containers["da_smoke_fast"] = {"Running": False, "ExitCode": 0}
+    inst._close_launched(1_790_000_060.0)
+    assert [event["rule"] for event in events] == ["container_exited"]
+    event = events[0]
+    assert event["evidence"]["duration_s"] == pytest.approx(60.0)
+    assert event["evidence"]["expect_min"] == pytest.approx(30.0)
+    assert "[wakey] finished in 1 min, expected ~30 min" in event["digest"]
+
+
+def test_adopted_too_fast_wake_carries_duration_and_expectation(tmp_path):
+    """An adopted container is reported by the daemon monitor to the same digest."""
+    families = {"smoke": {"timeout_min": 20, "output_gb": 2},
+                "mock": {"timeout_min": 20, "output_gb": 2, "expect_min": 30.0}}
+    cfg = config(families=families, default_family="mock",
+                 family_match=[{"pattern": "^mock_fast$", "family": "mock"}])
+    events: list[dict] = []
+    docker = FakeDocker()
+    docker.names = ["da_mock_fast"]
+    docker.inspect["da_mock_fast"] = inspect_line(
+        running=True, started="2026-12-14T04:00:00.000000000Z")
+    rules = project.monitor_rules(cfg)
+    inst = daemon.Daemon("dense", cfg, rules, job_id="d-test",
+                         runner=docker, shell=free_cards(), read_text=lambda path: None,
+                         emit=events.append, clock=lambda: 1_797_000_000.0,
+                         sleep=lambda seconds: None, mode="shadow")
+    inst.tick()
+    docker.names = []
+    docker.inspect["da_mock_fast"] = inspect_line(
+        running=False, exit_code=0, started="2026-12-14T04:00:00.000000000Z",
+        finished="2026-12-14T04:01:00.000000000Z")
+    inst.tick()
+    exited = [event for event in events if event.get("rule") == "container_exited"]
+    assert len(exited) == 1
+    event = exited[0]
+    assert event["evidence"]["duration_s"] == pytest.approx(60.0)
+    assert event["evidence"]["expect_min"] == pytest.approx(30.0)
+    assert "[wakey] finished in 1 min, expected ~30 min" in event["digest"]
+    row_after = queue.all_rows("dense")[0]
+    assert row_after["status"] == "done"
+    assert row_after["duration_s"] == pytest.approx(60.0)
+
+
+def test_smoke_launch_applies_mount_guard_with_the_real_wakey_dir(tmp_path, monkeypatch):
+    cfg = config()
+    shell = SmokeShell()
+    seen: list[str] = []
+    original = project.docker_argv
+
+    def spy(*args, **kwargs):
+        seen.append(args[4])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(project, "docker_argv", spy)
+    inst = daemon.Daemon("dense", cfg, {"rules": {}, "poll": 60}, job_id="d-test",
+                         runner=FakeDocker(), shell=shell, read_text=lambda path: None,
+                         emit=lambda event: None, clock=daemon._wall_clock,
+                         sleep=lambda seconds: None, mode="smoke-only")
+    item = queue_row("smoke_guard", submitted_at="2026-12-14T04:36:02Z")
+    assert inst._launch(item, 1_790_000_000.0) is not None
+    assert seen == [state.home().as_posix()]
 
 
 def test_a_launched_smoke_oom_is_labelled_from_docker_state(tmp_path):

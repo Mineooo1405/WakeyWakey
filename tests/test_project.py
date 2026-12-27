@@ -315,6 +315,59 @@ def test_mount_specs_refuse_anything_that_exposes_the_wakey_dir():
         project.mount_specs(inside, wakey_dir, "p311")
 
 
+@pytest.mark.parametrize("host,mode,message", [
+    ("/data/michael/wakeywakey", "ro", "would expose the wakey dir"),
+    ("/data/michael", "ro", "would expose the wakey dir"),
+    ("/data/michael/wakeywakey/state", "ro", "would expose the wakey dir"),
+    ("/data/michael/wakeywakey/state/jobs", "ro", "would expose the wakey dir"),
+    ("/data/michael/wakeywakey/outputs", "ro", "would expose the wakey dir"),
+    ("/data/michael/wakeywakey/mock", "rw", "only read-only"),
+    ("/data/michael/wakeywakey/mock/code", "rw", "only read-only"),
+])
+def test_mount_guard_allows_only_read_only_wakey_mock(host, mode, message):
+    wakey_dir = "/data/michael/wakeywakey"
+    config = project.normalize(DENSE)
+    config["mounts"]["ro"] = []
+    config["mounts"]["rw"] = []
+    config["mounts"]["rw_by_family"] = {}
+
+    def put(path, as_mode):
+        spec = {"host": path, "target": "/mock", "mode": as_mode}
+        if as_mode == "ro":
+            config["mounts"]["ro"].append(spec)
+        elif as_mode == "rw":
+            config["mounts"]["rw"].append(spec)
+        else:
+            config["mounts"]["rw_by_family"][as_mode] = [spec]
+
+    put(host, mode)
+    with pytest.raises(project.ProjectError, match=message):
+        project.mount_specs(config, wakey_dir, "p311")
+
+
+@pytest.mark.parametrize("host", [
+    "/data/michael/wakeywakey/mock",
+    "/data/michael/wakeywakey/mock/code",
+    "/data/michael/wakeywakey/mock/out",
+])
+def test_mount_guard_allows_read_only_mock_subtree(host):
+    wakey_dir = "/data/michael/wakeywakey"
+    config = project.normalize(DENSE)
+    config["mounts"]["ro"].append({"host": host, "target": "/mock", "mode": "ro"})
+    specs = project.mount_specs(config, wakey_dir, "p311")
+    assert {"host": host, "target": "/mock", "mode": "ro"} in specs
+
+
+def test_mount_guard_refuses_a_read_write_by_family_mount_inside_mock():
+    wakey_dir = "/data/michael/wakeywakey"
+    config = project.normalize(DENSE)
+    config["families"]["mock"] = {"timeout_min": 60, "output_gb": 1}
+    config["mounts"]["rw_by_family"]["mock"] = [
+        {"host": wakey_dir + "/mock/out", "target": "/mock/out", "mode": "rw"}]
+    with pytest.raises(project.ProjectError, match="only read-only"):
+        project.mount_specs(config, wakey_dir, "p311", "mock")
+
+
 def test_rw_by_family_is_read_write_only_for_that_family():
     config = project.normalize(DENSE)
     warm = {spec["target"]: spec["mode"]

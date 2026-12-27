@@ -230,8 +230,12 @@ def resolve_finished(container: str, job: str, *,
     if info is not None:
         code = _as_int(info.get("exit_code"))
         if code is not None:
+            started = parse_started_at(str(info.get("started_at") or ""))
+            finished = parse_started_at(str(info.get("finished_at") or ""))
+            duration = (max(0.0, finished - started)
+                        if started is not None and finished is not None else None)
             return _out(code, str(info.get("status") or "exited"), "docker inspect",
-                        oom_killed=info.get("oom_killed") is True)
+                        duration_s=duration, oom_killed=info.get("oom_killed") is True)
 
     if die_code is not None:
         return _out(int(die_code), "exited", _source("docker events die"),
@@ -1777,6 +1781,8 @@ class Monitor:
                         "started_at": info.get("started_at"),
                         "finished_at": info.get("finished_at"),
                         "source": resolved["source"]}
+            if resolved["duration_s"] is not None:
+                evidence["duration_s"] = resolved["duration_s"]
             if info.get("oom_killed"):
                 evidence["oom_killed"] = True
             if resolved["exit_source"]:
