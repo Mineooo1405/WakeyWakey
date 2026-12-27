@@ -207,6 +207,12 @@ def test_gpu_decision_free_busy_low_memory_and_cpu_only():
     cpu = preflight.gpu_decision(config_, cards, [])
     assert cpu["verdict"] == "cpu-only: no GPU requested"
     assert cpu["wanted"] == []
+    no_cards = preflight.gpu_decision(config(gpus={"allowed": []}), cards)
+    assert no_cards["wanted"] == [] and no_cards["eligible"] == []
+    assert no_cards["verdict"] == "cpu-only: gpus.allowed is none"
+    refused = preflight.gpu_decision(config(gpus={"allowed": []}), cards, [0])
+    assert refused["verdict"].startswith("refused: gpus [0]")
+    assert "allowed" in refused["verdict"]
     outside = preflight.gpu_decision(config_, cards, [7])
     assert outside["verdict"].startswith("refused: gpus [7]")
 

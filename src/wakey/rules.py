@@ -51,7 +51,7 @@ DEFAULT_PATTERNS = ["Traceback", "loss.*nan", "CUDA out of memory", "Killed"]
 
 # One queue watcher per runlogs dir.  A project may start several (dense: main,
 # es750c, wa2); discovery means a new one is covered without a config edit.
-DEFAULT_WATCHER_GLOB = "/data/michael/runlogs*/watcher.pid"
+DEFAULT_WATCHER_GLOB = ""
 DEFAULT_WATCHER_MAX_AGE_MIN = 1440.0
 
 RULE_DEFAULTS: dict[str, dict[str, Any]] = {
@@ -153,6 +153,7 @@ def normalize_rules(config: dict[str, Any]) -> dict[str, Any]:
         "poll": _as_float(config.get("poll", 60.0), "poll"),
         "target": str(config.get("target") or ""),
         "project": str(config.get("project") or ""),
+        "wake_cap_per_hour": int(config.get("wake_cap_per_hour") or 6),
         "cap_per_rule_per_hour": _as_float(config.get("cap_per_rule_per_hour", 3), "cap"),
         # Families travel with the rules so an adopted container can be mapped
         # to the same expected wall time as a submitted job.

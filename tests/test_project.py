@@ -54,8 +54,9 @@ def test_defaults_fill_the_whole_file():
     assert config["family_match"] == []
     assert config["plans"] == {}
     assert config["migration"]["mode"] == "shadow"
-    assert config["migration"]["cron_contains"] == "watcher_guard.sh"
+    assert config["migration"]["cron_contains"] == ""
     assert config["external_watcher"] == config["migration"]
+    assert config["migration"]["watchers"] == []
     assert config["container"]["legacy_patterns"] == []
 
 
@@ -175,9 +176,9 @@ def test_effective_gpus_are_declared_and_must_exist():
         project.effective_gpus(explicit, [0, 1])
     assert "that the server does not have" in str(caught.value)
     none = project.normalize({**DENSE, "gpus": {"allowed": []}})
-    with pytest.raises(project.ProjectError) as caught:
-        project.effective_gpus(none, [0, 1])
-    assert "no usable card" in str(caught.value)
+    assert project.effective_gpus(none, [0, 1]) == []
+    assert project.max_concurrent(none, [0, 1]) == 1
+    assert any(line.startswith("gpus: none") for line in project.summary(none))
 
 
 def test_families_carry_their_own_timeout_and_output_estimate():
@@ -640,6 +641,62 @@ def test_external_watcher_is_the_new_name_and_legacy_migration_is_still_read(tmp
     assert '"external_watcher"' in text and '"migration"' not in text
     loaded = project.load(saved)
     assert loaded["external_watcher"]["watcher_pid_file"] == "/runlogs/watcher.pid"
+
+
+def test_watcher_is_optional_and_absent_adds_no_watcher_rules():
+    raw = {key: value for key, value in DENSE.items() if key != "migration"}
+    cfg = project.normalize(raw)
+    assert cfg["external_watcher"]["watchers"] == []
+    assert cfg["migration"]["watcher_glob"] == ""
+    assert cfg["migration"]["cron_contains"] == ""
+    assert project.watcher_list(cfg) == []
+    rules = project.monitor_rules(cfg)
+    assert rules["watcher_glob"] == ""
+    assert rules["rules"]["watcher_dead"]["enabled"] is False
+    assert rules["rules"]["watcher_dead"]["pid_file"] == ""
+    assert rules["rules"]["container_exited"]["enabled"] is True
+    assert "watcher_guard.sh" not in repr(rules).lower()
+
+
+def test_monitor_target_is_not_dropped_by_normalization():
+    cfg = project.normalize({**DENSE, "monitor": {
+        "poll": 10, "target": "workspace:D:/workspace/wakey-mock",
+        "cap_per_rule_per_hour": 3,
+    }})
+    assert cfg["monitor"]["target"] == "workspace:D:/workspace/wakey-mock"
+    assert project.monitor_rules(cfg)["target"] == "workspace:D:/workspace/wakey-mock"
+
+
+def test_monitor_rules_carry_the_project_wake_cap():
+    cfg = project.normalize({**DENSE, "wake": {"cap_per_hour": 6}})
+    assert project.monitor_rules(cfg)["wake_cap_per_hour"] == 6
+
+
+def test_cpu_only_init_generates_no_watcher_and_accepts_no_gpus(tmp_path, monkeypatch, capsys):
+    from wakey import cli, project_probe, remote
+
+    monkeypatch.setattr(remote, "load_remotes", lambda: {"lab": {"ssh": "lab"}})
+    monkeypatch.setattr(remote, "get", lambda name: {"ssh": "lab"})
+    monkeypatch.setattr(project_probe, "probe", lambda shell, **kw: {
+        "owner": "michael", "data_root": "/data/michael", "workdir": "/data/michael/cpu",
+        "gpu_ids": [0, 1], "images": [], "image_rows": [], "workdir_exists": True,
+        "probes": [],
+    })
+    monkeypatch.setattr(cli, "_project_shell", lambda record: lambda script: (0, "yes\n", ""))
+    code = cli.main(["project", "init", "--project", "cpu", "--remote", "lab",
+                     "--container-prefix", "cpu_", "--cpu-only", "--images",
+                     "9fc6ed1139f3", "--mount-ro", "/data/michael/cpu", "--file",
+                     str(tmp_path / "wakey.project.json")])
+    assert code == 0
+    cfg = project.load(tmp_path / "wakey.project.json")
+    assert cfg["gpus"]["allowed"] == []
+    assert cfg["gpus"]["max_concurrent"] == 1
+    saved_text = (tmp_path / "wakey.project.json").read_text()
+    assert json.loads(saved_text)["external_watcher"]["watchers"] == []
+    assert "watcher_guard.sh" not in saved_text and "DenseAnalysis" not in saved_text
+    assert project.watcher_list(cfg) == []
+    out = capsys.readouterr().out
+    assert "gpus: none" in out
 
 
 def test_progress_check_at_is_canonical_and_checkpoint_at_is_still_read(tmp_path):

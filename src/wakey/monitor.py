@@ -794,6 +794,7 @@ class Monitor:
     def _emit(self, event: dict[str, Any]) -> None:
         event.setdefault("target", self.config.get("target", ""))
         event.setdefault("project", self.config.get("project", ""))
+        event.setdefault("wake_cap_per_hour", self.config.get("wake_cap_per_hour"))
         event.setdefault("monitor_id", self.job_id)
         event.setdefault("name_regex", self.config.get("name_regex", ""))
         # dsh delivery uses the digest text; the MCP consumer renders its own.
@@ -1316,26 +1317,32 @@ class Monitor:
                     if value:
                         entry[target] = value
                 entry["name"] = name
-                merged.append(entry)
+                if any(entry.get(key) for key in ("pid_file", "heartbeat_file", "drained_file",
+                                                   "queue_log_file", "plan_file", "status_file",
+                                                   "job_log_glob")):
+                    merged.append(entry)
             if merged:
                 configs = merged
             else:
                 configs = []
         else:
             configs = []
-        if not configs:
+        if not configs and any(base.get(key) for key in
+                               ("pid_file", "heartbeat_file", "drained_file", "queue_log_file",
+                                "plan_file", "status_file", "job_log_glob")):
             configs = [{"name": "main", **base}]
         seen_names = {str(cfg.get("name") or "") for cfg in configs}
         seen_pids = {str(cfg.get("pid_file") or "") for cfg in configs}
-        pattern = str(self.config.get("watcher_glob") or DEFAULT_WATCHER_GLOB)
+        pattern = str(self.config.get("watcher_glob") or "")
         age = float(self.config.get("watcher_max_age_min") or WATCHER_MAX_AGE_MIN)
-        for discovered in discover_watchers(pattern, base, now=self.clock(),
-                                           max_age_min=age):
-            if discovered["name"] in seen_names or discovered["pid_file"] in seen_pids:
-                continue
-            seen_names.add(discovered["name"])
-            seen_pids.add(discovered["pid_file"])
-            configs.append(discovered)
+        if pattern:
+            for discovered in discover_watchers(pattern, base, now=self.clock(),
+                                               max_age_min=age):
+                if discovered["name"] in seen_names or discovered["pid_file"] in seen_pids:
+                    continue
+                seen_names.add(discovered["name"])
+                seen_pids.add(discovered["pid_file"])
+                configs.append(discovered)
         return configs
 
     def _watcher_pid_alive(self, cfg: dict[str, Any]) -> bool:

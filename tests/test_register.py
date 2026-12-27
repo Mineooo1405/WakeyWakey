@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 from wakey import cli, mcp_server, state
 from wakey.util import write_json
@@ -19,6 +20,14 @@ def _dense(tmp_path, wakey_home, sessions):
     workspace.mkdir(exist_ok=True)
     dense = str(workspace)
     _seed_plugin(wakey_home, sessions, {"dense": dense})
+    write_json(workspace / "wakey.project.json", {
+        "version": 2, "project": "dense", "repo": dense, "remote": "lab",
+        "target": f"workspace:{dense}", "data_root": "/data/michael",
+        "workdir": "/data/DenseAnalysis", "container": {"prefix": "dense_"},
+        "mounts": {"ro": ["/data/michael/DenseAnalysis:/data/DenseAnalysis"]},
+        "gpus": {"allowed": []}, "images": {"allow": ["9fc6ed1139f3"]},
+    })
+    os.chdir(workspace)
     return dense
 
 
@@ -156,6 +165,7 @@ def test_register_over_real_mcp_stdio_requires_session_with_no_env(
     assert state.ENV_SESSION not in env
     proc = subprocess.Popen(
         [sys.executable, "-m", "wakey", "mcp"],
+        cwd=dense,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -200,3 +210,32 @@ def test_register_over_real_mcp_stdio_requires_session_with_no_env(
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=10)
+
+
+def test_first_registration_uses_project_config_not_a_past_event_workspace(
+        wakey_home, tmp_path, monkeypatch):
+    dense = _dense(tmp_path, wakey_home, [
+        {"id": "session-a", "cwd": str(tmp_path / "DenseAnalysis")},
+    ])
+    old = tmp_path / "OldRecordedWorkspace"
+    old.mkdir()
+    _seed_plugin(wakey_home, [{"id": "session-a", "cwd": dense}], {"dense": str(old)})
+    monkeypatch.setenv(state.ENV_SESSION, "session-a")
+    assert cli.main(["register", "--project", "dense"]) == 0
+    route = _read(state.home() / "registrations.json")["dense"]
+    assert route["workspace"] == dense
+    assert route["session"] == "session-a"
+    assert _read(Path(dense) / ".wakey" / "session.json")["workspace"] == dense
+
+
+def test_registration_without_a_config_in_the_current_folder_never_uses_an_event(
+        wakey_home, tmp_path, monkeypatch, capsys):
+    _dense(tmp_path, wakey_home, [{"id": "session-a", "cwd": str(tmp_path / "Empty")}])
+    empty = tmp_path / "Empty"
+    empty.mkdir()
+    _seed_plugin(wakey_home, [{"id": "session-a", "cwd": str(empty)}], {"dense": str(empty)})
+    os.chdir(empty)
+    monkeypatch.setenv(state.ENV_SESSION, "session-a")
+    assert cli.main(["register", "--project", "dense"]) == 1
+    assert "has no wakey.project.json in the current folder" in capsys.readouterr().err
+    assert not (state.home() / "registrations.json").exists()

@@ -121,16 +121,13 @@ A project is one directory that a queue and a daemon belong to. It needs its own
 prefix, its own mounts and its own families; nothing is derived from a name pattern or shared
 between projects.
 
-```
-wakey project init --container-prefix proj_ --repo D:/workspace/MyProject --remote lab \
-    --mount-ro /data/michael/MyProject --family smoke:10:0.1 --family qf:120:5
-wakey project validate              # prints the file and the checks
-wakey project push --remote lab     # uploads it to <wakey dir>/state/projects/<project>.json
-```
-
 `--container-prefix` is required: `wakey project init` refuses without it, there is no default.
 `wakey project set container.prefix NEW` renames it and moves the old prefix into
 `container.legacy_patterns` so running containers are still recognised.
+
+The complete walkthrough below creates a **CPU-only project with no external watcher**, from
+`init` through validation and registration to a first submit. It uses `demo_cpu` in
+`D:\workspace\MyCPU`; change those names and paths together if you copy it for another project.
 
 ### Fields
 
@@ -149,7 +146,7 @@ Top level (all validated by `wakey project validate`, defaults in brackets):
 | `container` | `{prefix, legacy_patterns}`; `prefix` matches `^[a-z0-9][a-z0-9_.-]{0,30}[_-]$` (lowercase, ends with `_` or `-`); every legacy pattern needs a `(?P<job>…)` group |
 | `mounts` | `{ro: [], rw: [], rw_by_family: {family: []}}`, each entry `{host, target, mode}` |
 | `resources` | `{cpus, memory, shm}` — `cpus` like `6` or `3.5`, `memory`/`shm` like `48g` or `512m`; `shm` may not exceed `memory`; leave empty when not measured |
-| `gpus` | `{allowed: [0,1,2,3], min_free_mib: 23000, free_polls: 2, max_concurrent: 4}` |
+| `gpus` | `{allowed: [0,1,2,3], min_free_mib: 23000, free_polls: 2, max_concurrent: 4}`; `allowed: []` means no GPU at all (validate prints `gpus: none`, max concurrency 1) |
 | `families` | `{name: {timeout_min, output_gb, max_concurrent, progress_check_at, expect_min, image, progress_regex, total_steps}}` (`checkpoint_at` is still read as the old name). A daemon checkpoint requires `expect_min > 30` |
 | `default_family` | family for a job whose name matches no `family_match` entry |
 | `family_match` | `[{pattern, family}]`, first match wins |
@@ -160,7 +157,7 @@ Top level (all validated by `wakey project validate`, defaults in brackets):
 | `rules` | per-rule overrides (see the monitor rule list below) |
 | `wake` | `{cap_per_hour: 6}` |
 | `plans` | `{family: approval}` written only by `wakey project approve` |
-| `external_watcher` | `{mode, status_file, plan_file, watcher_pid_file, heartbeat_file, drained_file, queue_log_file, job_log_glob, watcher_pattern, cron_contains}` (old `migration` key is still read; saves write the new name) |
+| `external_watcher` | optional `{mode, status_file, plan_file, watcher_pid_file, heartbeat_file, drained_file, queue_log_file, job_log_glob, watcher_pattern, cron_contains, watchers}`; absent or `watchers: []` with empty files means no watcher and no watcher rules (old `migration` key is still read; saves write the new name) |
 | `monitor` | `{poll: 60, exclude: [], cap_per_rule_per_hour: 3, target: ""}`; the daemon uses `monitor.target` for its progress/nan event |
 
 Family fields:
@@ -181,29 +178,211 @@ Validate-time refusals worth knowing: two mounts sharing a container path (docke
 contains the wakey dir), `workdir` not under any mount target, `images.allow` empty or a tag
 instead of an ID, `env` key outside `env_whitelist`, `plans` naming a family that does not exist.
 
-### Minimal example
+### Complete CPU-only project, no watcher — init to first submit
+
+This walkthrough creates `demo_cpu` in `D:\workspace\MyCPU`: CPU only, one read-only mount,
+no external watcher, one job at a time in each family, a `smoke` family and a 100-step
+`progress` family. The workspace must already exist. In PowerShell:
+
+```powershell
+Set-Location D:\workspace\MyCPU
+Set-Alias wakey 'D:\WakeyWakey\.venv\Scripts\wakey.exe'
+
+wakey project init `
+    --project demo_cpu `
+    --remote lab `
+    --repo D:\workspace\MyCPU `
+    --container-prefix demo_cpu_ `
+    --cpu-only `
+    --workdir /data/michael/MyCPU `
+    --mount-ro /data/michael/MyCPU:/data/michael/MyCPU `
+    --target 'workspace:D:\workspace\MyCPU' `
+    --images sha256:444018b91268b305464e953ed17c2a36d0ef10f23f4a621e1f12a922272a73cd `
+    --family smoke:10:0.1 `
+    --family progress:62:5 `
+    --default-family smoke
+```
+
+**`project init` contacts `lab` with read-only SSH probes, even with `--cpu-only`.** It reads the
+login name, tests whether `data_root` and the host path of `workdir` exist, lists GPU indices
+with `nvidia-smi`, and lists Docker images. The summary ends with `probes (read-only):` and
+each probe's exit code and command. It does not upload the config, run a container, start a
+daemon, or queue a job. It writes only the local `wakey.project.json`. `--cpu-only` makes
+`gpus.allowed: []`, `gpus.max_concurrent: 1`, and stores no non-empty watcher paths or
+watchers; GPU indices reported by the probe are not added to the file.
+
+The generated file has the right project, mount, container prefix and pinned image already.
+Only these fields are edited by hand for this example (close the editor before validating):
+
+| field in `wakey.project.json` | after `init` | edit to | reason |
+| --- | --- | --- | --- |
+| `families.smoke.progress_check_at` | `0.25` | `0.0` | no mid-job progress wake for smoke |
+| `families.progress.progress_check_at` | `0.25` | `0.05` | check once at 5% |
+| `families.progress.expect_min` | absent | `31.0` | expected wall time, used as checkpoint fallback |
+| `families.progress.total_steps` | absent | `100` | configured progress total |
+| `family_match` | `[]` | `[{"pattern": "^progress_", "family": "progress"}]` | names starting `progress_` use `progress`; others use default `smoke` |
+| `monitor.poll` | `60.0` | `10.0` | poll every 10 seconds |
+| `monitor.target` | `""` | `"workspace:D:\\workspace\\MyCPU"` | destination for daemon progress events; same as top-level `target` |
+
+Everything else is as generated: in particular `container.prefix` is `demo_cpu_`,
+`mounts.ro` has only the payload path, `gpus.allowed` is empty, `wake.cap_per_hour` is `6`,
+and both families have `max_concurrent: 1`. `external_watcher` is optional in a project file;
+for a new CPU project the clean form is empty fields and `watchers: []`. The generated
+`mode: "shadow"` is only a validated legacy label when no watcher paths or watchers are
+configured: it does not discover or arm a watcher rule. Do not put DenseAnalysis paths,
+`watcher_guard.sh`, or any other project's watcher names in a new project.
+
+The whole file after those edits is:
 
 ```json
 {
   "version": 2,
-  "project": "demo",
+  "project": "demo_cpu",
+  "owner": "michael",
+  "repo": "D:\\workspace\\MyCPU",
   "remote": "lab",
-  "target": "workspace:D:\\workspace\\Demo",
+  "target": "workspace:D:\\workspace\\MyCPU",
   "data_root": "/data/michael",
-  "workdir": "/data/Demo",
-  "container": {"prefix": "demo_", "legacy_patterns": []},
-  "mounts": {"ro": [{"host": "/data/michael/Demo", "target": "/data/Demo", "mode": "ro"}],
-             "rw": [], "rw_by_family": {"train": [{"host": "/data/michael/Demo/out",
-                                                   "target": "/data/Demo/out", "mode": "rw"}]}},
-  "gpus": {"allowed": [0], "min_free_mib": 23000, "free_polls": 2, "max_concurrent": 1},
-  "families": {"smoke": {"timeout_min": 10, "output_gb": 0.1},
-               "train": {"timeout_min": 600, "output_gb": 20}},
-  "default_family": "train",
-  "family_match": [{"pattern": "^demo_smoke_", "family": "smoke"}],
-  "images": {"allow": ["sha256:000000000000"], "pull": "never"},
-  "disk": {"min_free_gb": 50, "headroom": 1.5},
-  "migration": {"mode": "shadow"}
+  "workdir": "/data/michael/MyCPU",
+  "container": {
+    "prefix": "demo_cpu_",
+    "legacy_patterns": []
+  },
+  "mounts": {
+    "ro": [
+      {
+        "host": "/data/michael/MyCPU",
+        "target": "/data/michael/MyCPU",
+        "mode": "ro"
+      }
+    ],
+    "rw": [],
+    "rw_by_family": {}
+  },
+  "resources": {},
+  "gpus": {
+    "allowed": [],
+    "min_free_mib": 23000,
+    "free_polls": 2,
+    "max_concurrent": 1
+  },
+  "families": {
+    "smoke": {
+      "timeout_min": 10,
+      "output_gb": 0.1,
+      "max_concurrent": 1,
+      "progress_check_at": 0.0
+    },
+    "progress": {
+      "timeout_min": 62,
+      "output_gb": 5.0,
+      "max_concurrent": 1,
+      "progress_check_at": 0.05,
+      "expect_min": 31.0,
+      "total_steps": 100
+    }
+  },
+  "default_family": "smoke",
+  "family_match": [
+    {
+      "pattern": "^progress_",
+      "family": "progress"
+    }
+  ],
+  "images": {
+    "allow": [
+      "sha256:444018b91268b305464e953ed17c2a36d0ef10f23f4a621e1f12a922272a73cd"
+    ],
+    "pull": "never"
+  },
+  "inputs": [],
+  "outputs": [],
+  "caches": [],
+  "disk": {
+    "min_free_gb": 50.0,
+    "headroom": 1.5
+  },
+  "env": {},
+  "env_whitelist": [],
+  "rules": {},
+  "wake": {
+    "cap_per_hour": 6
+  },
+  "plans": {},
+  "external_watcher": {
+    "mode": "shadow",
+    "status_file": "",
+    "plan_file": "",
+    "watcher_pid_file": "",
+    "heartbeat_file": "",
+    "drained_file": "",
+    "queue_log_file": "",
+    "job_log_glob": "",
+    "watcher_pattern": "",
+    "watcher_glob": "",
+    "watcher_max_age_min": 1440.0,
+    "cron_contains": "",
+    "watchers": []
+  },
+  "monitor": {
+    "poll": 10.0,
+    "exclude": [],
+    "cap_per_rule_per_hour": 3,
+    "target": "workspace:D:\\workspace\\MyCPU"
+  }
 }
+```
+
+Validate the local file, then register the DSH session that is running in this workspace:
+
+```powershell
+wakey project validate D:\workspace\MyCPU\wakey.project.json
+wakey register --project demo_cpu
+```
+
+Validation prints the summary and `project: OK`. Check that its GPU line says
+`gpus: none ... max_concurrent 1`, its monitor line says `poll 10s`, and its family list has
+`smoke 10min/0.1GB` and `progress 62min/5GB`. Registration reads the project from the current
+folder; it succeeds only for a live session whose cwd matches the configured workspace. It
+does not contact the lab. Clean successes are held by default; to make them wake immediately,
+run `wakey policy demo_cpu --successes wake` (this writes only local WakeyWakey state).
+
+The lab-changing steps in this walkthrough are the config push, the daemon start, and the real
+submit shown below. The first two upload and start a daemon here; run them only when the user
+has approved those actions for this project. This guide does not run them for you.
+
+```powershell
+wakey project push --remote lab D:\workspace\MyCPU\wakey.project.json
+wakey remote daemon lab --project demo_cpu --mode smoke-only --poll 10
+```
+
+For the command, `wakey submit --cmd-file` reads **argv**, not a shell command line. It accepts
+either a JSON list of strings or plain text with one argv token per line; blank lines and
+lines whose first non-space character is `#` are ignored. JSON is unambiguous. Save this as
+`D:\workspace\MyCPU\smoke.json` (the executable must exist in the pinned image):
+
+```json
+["python", "-c", "print('hello from demo_cpu')"]
+```
+
+The list is passed as separate argv entries; it is not parsed by a shell, so pipe operators,
+redirection and `$` variables are not interpreted. A shell expression such as
+`"python -c 'print(1)'"` would be one wrong argv element. The job name defaults to the
+cmd-file stem (`smoke`); pass `--name` to avoid two jobs sharing that name.
+
+Run the read-only preflight first. It prints the Docker argv but starts nothing:
+
+```powershell
+wakey submit --project-file D:\workspace\MyCPU\wakey.project.json --cpu-only `
+    --family smoke --name smoke_hello --cmd-file D:\workspace\MyCPU\smoke.json --dry-run
+```
+
+The first real submit is the same command without `--dry-run`. It runs preflight and queues
+the job; a queued row is not proof that a job has started:
+
+```powershell
+wakey submit --project-file D:\workspace\MyCPU\wakey.project.json --cpu-only `
+    --family smoke --name smoke_hello --cmd-file D:\workspace\MyCPU\smoke.json
 ```
 
 ### The DenseAnalysis file (full example)
@@ -409,6 +588,7 @@ read-only preflight and queues nothing.
 ```
 wakey project init --container-prefix PREFIX [--project P] [--repo DIR] [--file F]
                    [--remote HOST] [--data-root P] [--workdir P] [--target T] [--gpus GPUS]
+                   [--cpu-only]
                    [--images IDS] [--inputs G] [--outputs G] [--caches DIR]
                    [--mount-ro HOST[:TARGET]] [--mount-rw HOST[:TARGET]]
                    [--mount-rw-family FAMILY:HOST[:TARGET]]

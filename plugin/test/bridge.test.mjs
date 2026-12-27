@@ -81,7 +81,7 @@ const wakeyPython = process.env.WAKEY_TEST_PYTHON || (process.platform === 'win3
 const e2eSkip = fs.existsSync(wakeyPython)
   ? false : `real CLI test needs WAKEY_TEST_PYTHON or ${wakeyPython}`
 
-function runWakeyCli(home, sessionId, args) {
+function runWakeyCli(home, sessionId, args, cwd = repoRoot) {
   const inherited = process.env.PYTHONPATH
   const env = {
     ...process.env,
@@ -90,7 +90,7 @@ function runWakeyCli(home, sessionId, args) {
     PYTHONPATH: path.join(repoRoot, 'src') + (inherited ? path.delimiter + inherited : ''),
   }
   return execFileSync(wakeyPython, ['-m', 'wakey', ...args], {
-    cwd: repoRoot, env, encoding: 'utf8',
+    cwd, env, encoding: 'utf8',
   })
 }
 
@@ -1011,6 +1011,55 @@ test('same monitor, rule and container is capped after capPerHour', async () => 
   }
 })
 
+test('a project wake cap of 6 is enforced per loop key from the event', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const bridge = makeBridge(home, new Map([['session-a', agent]]),
+    { capPerHour: 3, sessionCapPerHour: 20 })
+  bridge.start()
+  try {
+    for (let index = 1; index <= 7; index += 1) {
+      appendEvent(home, makeEvent('session-a', 'm-project', {
+        project: 'mock', rule: 'early_error', wake_cap_per_hour: 6,
+        containers: ['mock_x'], evidence: { container: 'mock_x' },
+        digest: `wakey monitor m-project\nearly_error ${index}`,
+      }))
+      if (index <= 6) await waitFor(() => agent.received.length === index)
+      else await waitFor(() => bridge.state.capped['m-project:early_error:mock_x'] && agent.received.length === 7)
+    }
+    assert.match(textOf(agent.received[6].message), /wake cap reached for m-project:early_error:mock_x: 6 wakes/)
+    assert.ok(!textOf(agent.received[6].message).includes('early_error 7'))
+    assert.equal(bridge.state.wakes['m-project:early_error:mock_x'].length, 6)
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('a per-key cap of 6 does not hide matrix wakes for distinct jobs', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const bridge = makeBridge(home, new Map([['session-a', agent]]),
+    { capPerHour: 3, sessionCapPerHour: 20 })
+  bridge.start()
+  try {
+    // The final mock matrix has 15 rows; this is deliberately more than the
+    // per-key cap and stays within the per-session backstop.
+    for (let index = 1; index <= 15; index += 1) {
+      appendEvent(home, makeEvent('session-a', `m${index}`, {
+        project: 'mock', rule: 'container_exited', wake_cap_per_hour: 6,
+        containers: [`mock_m${index}`],
+        evidence: { container: `mock_m${index}`, exit_code: 1 },
+        digest: `wakey monitor m${index}\ncontainer_exited`,
+      }))
+      await waitFor(() => agent.received.length === index)
+    }
+    assert.equal(bridge.state.sessionWakes['session-a'].length, 15)
+    assert.equal(Object.keys(bridge.state.capped).length, 0)
+  } finally {
+    bridge.stop()
+  }
+})
+
 // -- daemon heartbeat (phase 3a) --------------------------------------------
 
 function keepalive(daemons) {
@@ -1454,6 +1503,13 @@ test('real CLI register and pin share one route: B gets the next wake and held s
     { id: newId, cwd: workspace },
   ]
   fs.mkdirSync(workspace, { recursive: true })
+  fs.writeFileSync(path.join(workspace, 'wakey.project.json'), JSON.stringify({
+    version: 2, project: 'dense', repo: workspace, remote: 'lab',
+    target: `workspace:${workspace}`, data_root: '/data/michael',
+    workdir: '/data/DenseAnalysis', container: { prefix: 'dense_' },
+    mounts: { ro: ['/data/michael/DenseAnalysis:/data/DenseAnalysis'] },
+    gpus: { allowed: [] }, images: { allow: ['9fc6ed1139f3'] },
+  }))
   fs.writeFileSync(path.join(home, 'wakey-plugin-state.json'), JSON.stringify({
     liveSessions: sessions,
     liveSessionsAt: Date.now(),
@@ -1466,7 +1522,7 @@ test('real CLI register and pin share one route: B gets the next wake and held s
   const copy = () => JSON.parse(fs.readFileSync(
     path.join(workspace, '.wakey', 'session.json'), 'utf8'))
 
-  assert.match(runWakeyCli(home, oldId, ['register', '--project', 'dense']),
+  assert.match(runWakeyCli(home, oldId, ['register', '--project', 'dense'], workspace),
     /registered dense -> session-old/)
   assert.equal(record().session, oldId)
   assert.equal(pins().dense, oldId)
@@ -1485,7 +1541,7 @@ test('real CLI register and pin share one route: B gets the next wake and held s
     assert.equal(old.received.length, 0)
 
     // A real CLI registration by B replaces A in every compatibility view.
-    assert.match(runWakeyCli(home, newId, ['register', '--project', 'dense']),
+    assert.match(runWakeyCli(home, newId, ['register', '--project', 'dense'], workspace),
       /registered dense -> session-new/)
     assert.equal(record().session, newId)
     assert.equal(record().source, 'register')

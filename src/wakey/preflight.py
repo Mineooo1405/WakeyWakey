@@ -285,6 +285,12 @@ def gpu_decision(config: dict[str, Any], cards: list[dict[str, Any]],
     if gpus is not None and not gpus:
         return {"wanted": [], "eligible": eligible, "rows": [], "free": [],
                 "verdict": "cpu-only: no GPU requested"}
+    if not eligible:
+        if gpus:
+            return {"wanted": sorted(gpus), "eligible": [], "rows": [], "free": [],
+                    "verdict": f"refused: gpus {sorted(gpus)} are not in gpus.allowed []"}
+        return {"wanted": [], "eligible": [], "rows": [], "free": [],
+                "verdict": "cpu-only: gpus.allowed is none"}
     wanted = sorted(gpus) if gpus else eligible
     outside = [item for item in wanted if item not in eligible]
     rows = []

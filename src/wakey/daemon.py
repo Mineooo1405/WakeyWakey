@@ -314,6 +314,7 @@ class Daemon:
             id=self.job_id, ticks=self.state.ticks)
 
     def _default_emit(self, event: dict[str, Any]) -> None:
+        event.setdefault("wake_cap_per_hour", self.rules_config.get("wake_cap_per_hour"))
         stored = events.append_stream(self.job_id, "monitor", **event)
         event.setdefault("seq", stored.get("seq"))
         event.setdefault("id", stored.get("id"))

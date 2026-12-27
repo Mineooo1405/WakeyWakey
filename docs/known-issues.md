@@ -1,5 +1,34 @@
 # Known issues
 
+## Open tickets, 2026-12-27 (reported only, not fixed in this change set)
+
+Found while making the new-project guide and checking the `mock` setup. These are
+deliberately left open: they are CLI/display cleanup, not part of the registration,
+optional-watcher, CPU-only or wake-cap fixes.
+
+1. **`wakey project validate --json` accepts the flag but never emits JSON.** The
+   `validate` branch prints the human summary and `project: OK` exactly as without the flag;
+   `args.json` is honoured only by `show`. This contradicts the command synopsis in
+   `docs/USAGE.md`. Evidence: validating the CPU example with `--json` starts with
+   `project file: …` and no JSON object. Decide whether validation should emit a documented
+   JSON report or reject the unsupported flag; keep exit codes for invalid files stable.
+2. **Validation errors still name the old `migration.*` / `cron_contains` fields.** A new
+   file uses `external_watcher`, and saves write that name, but bad values are reported as
+   `migration.mode`, `migration.status_file`, `migration.watcher_pattern`,
+   `migration.watchers[i]…`, and bare `cron_contains` (from `project.normalize`). A user
+   following the diagnostic may edit a key the saved file no longer contains. The legacy
+   keys should remain accepted for compatibility; the ticket is only to report the canonical
+   `external_watcher.*` name consistently in new errors.
+3. **`wakey policy` does not distinguish an effective default from a saved override.**
+   With no `projects/<name>.json`, `wakey policy P` prints
+   `P: successes=hold max_hold_min=120` and the path, although no file was written; those are
+   the plugin's fallback defaults (`policyDefaults()`), so the effective-policy value is
+   right but the output looks like saved configuration. After setting only
+   `--successes wake`, it still shows `max_hold_min=120` even though no hold timeout applies
+   to immediate wakes. Mark defaults vs saved values (or show only applicable fields)
+   without changing the defaults, the held-successes behaviour, or the wake-once-per-event
+   semantics.
+
 ## Agent-side tool-input failure: PowerShell strips quotes inside `python -c`
 
 Observed twice in the P1 probe (2026-12-09, desktop Host, Windows 11):

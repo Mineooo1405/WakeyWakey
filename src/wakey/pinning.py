@@ -239,7 +239,7 @@ def recorded_workspace(project: str, data: dict[str, Any]) -> str:
 
 def check_pin(project: str, session: str, *, force: bool = False,
               data: dict[str, Any] | None = None, now: float | None = None,
-              home: Path | None = None) -> tuple[bool, str]:
+              home: Path | None = None, workspace: str | None = None) -> tuple[bool, str]:
     """Return ``(ok, reason)`` for saving a pin; ``reason`` is always printable."""
     if data is None:
         path = (Path(home) if home is not None else state.home()) / PLUGIN_STATE_FILE
@@ -260,7 +260,10 @@ def check_pin(project: str, session: str, *, force: bool = False,
     known = data.get("knownSessions") if isinstance(data.get("knownSessions"), dict) else {}
     entry_cwd = entry.get("cwd") if entry and isinstance(entry.get("cwd"), str) else ""
     cwd = entry_cwd or (known.get(session) if isinstance(known.get(session), str) else "")
-    workspace = recorded_workspace(project, data)
+    if workspace is None:
+        workspace = recorded_workspace(project, data)
+    else:
+        workspace = _workspace_from_target(workspace)
     norm_protected = normalize_workspace(protected_workspace(home))
     own_workspace = bool(cwd) and normalize_workspace(cwd) == norm_protected
     if own_workspace and normalize_workspace(workspace) != norm_protected:
@@ -473,13 +476,13 @@ def remove_route(project: str, *, home: Path | None = None,
 
 def register(project: str, session: str | None = None, *,
              data: dict[str, Any] | None = None, now: float | None = None,
-             home: Path | None = None) -> dict[str, Any]:
+             home: Path | None = None, cwd: Path | str | None = None) -> dict[str, Any]:
     """Register this live session for *project* in its own workspace.
 
-    The workspace and session come from the plugin's fresh live snapshot; the
-    caller's current directory is not trusted.  A replacement writes an
-    explicit notice for the previous session, but project wakes are routed by
-    the new registration alone.
+    The workspace comes from ``wakey.project.json`` in the current folder (or
+    its parents).  Liveness and the session's cwd are still checked against
+    the plugin's fresh snapshot.  A replacement writes an explicit notice for
+    the previous session, but project wakes are routed by the new registration.
     """
     root = Path(home) if home is not None else state.home()
     project = str(project or "").strip()
@@ -494,10 +497,26 @@ def register(project: str, session: str | None = None, *,
             data = loaded if isinstance(loaded, dict) else {}
         except (OSError, ValueError) as err:
             raise RegistrationError(f"cannot read plugin live snapshot: {err}") from err
-    ok, reason = check_pin(project, session, data=data, now=now, home=root)
+    from wakey import project as project_mod
+
+    path = project_mod.find(cwd)
+    if path is None:
+        raise RegistrationError(
+            f"project {project} has no {project_mod.FILE_NAME} in the current folder or its parents")
+    try:
+        config = project_mod.load(path)
+    except (project_mod.ProjectError, OSError) as err:
+        raise RegistrationError(str(err)) from err
+    if config.get("project") != project:
+        raise RegistrationError(
+            f"{path} declares project {config.get('project')!r}, not {project!r}")
+    workspace = _workspace_from_target(config.get("target"))
+    if not workspace:
+        raise RegistrationError(f"project {config['project']} has no workspace in target")
+    ok, reason = check_pin(project, session, data=data, now=now, home=root,
+                           workspace=workspace)
     if not ok:
         raise RegistrationError(reason)
-    workspace = recorded_workspace(project, data)
     if not workspace or not Path(workspace).is_dir():
         raise RegistrationError(f"project {project} workspace {workspace!r} is not a directory")
     try:

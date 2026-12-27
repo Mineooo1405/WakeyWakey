@@ -44,7 +44,7 @@ IMAGE_ID_RE = re.compile(r"^(sha256:)?[0-9a-f]{12,64}$")
 MODES = ("shadow", "smoke", "owner")
 PULL_MODES = ("never",)
 DEFAULT_MIGRATION = {"status_file": "", "watcher_pid_file": "", "mode": "shadow",
-                     "cron_contains": "watcher_guard.sh", "plan_file": "",
+                     "cron_contains": "", "plan_file": "",
                      "heartbeat_file": "", "drained_file": "", "queue_log_file": "",
                      "watcher_pattern": "", "job_log_glob": ""}
 DEFAULT_FAMILY = {"timeout_min": 60, "output_gb": 5.0}
@@ -470,8 +470,7 @@ def normalize(config: Any) -> dict[str, Any]:
         "watcher_max_age_min": _as_number(
             migration.get("watcher_max_age_min", 1440.0),
             "migration.watcher_max_age_min", low=1.0, high=525600.0),
-        "cron_contains": _as_str(migration.get("cron_contains") or
-                                 DEFAULT_MIGRATION["cron_contains"], "cron_contains"),
+        "cron_contains": _as_str(migration.get("cron_contains") or "", "cron_contains"),
     }
     out["migration"]["watchers"] = _parse_watchers(migration, out["migration"])
     out["external_watcher"] = out["migration"]
@@ -487,6 +486,7 @@ def normalize(config: Any) -> dict[str, Any]:
         "cap_per_rule_per_hour": _as_int(
             monitor_raw.get("cap_per_rule_per_hour", MONITOR_CAP),
             "monitor.cap_per_rule_per_hour", low=1, high=1000),
+        "target": _as_str(monitor_raw.get("target") or "", "monitor.target"),
     }
     return out
 
@@ -522,10 +522,11 @@ def _parse_watchers(migration: dict[str, Any], flat: dict[str, Any]) -> list[dic
     """
     raw = migration.get("watchers")
     if raw is None:
-        return [{"name": "main", **{key: flat.get(key, "") for key in WATCHER_KEYS},
-                 "watcher_pattern": flat.get("watcher_pattern", "")}]
-    if not isinstance(raw, list) or not raw:
-        raise ProjectError("migration.watchers must be a non-empty list")
+        main = {"name": "main", **{key: flat.get(key, "") for key in WATCHER_KEYS},
+                "watcher_pattern": flat.get("watcher_pattern", "")}
+        return [main] if any(main[key] for key in WATCHER_KEYS + ("watcher_pattern",)) else []
+    if not isinstance(raw, list):
+        raise ProjectError("migration.watchers must be a list")
     watchers: list[dict[str, Any]] = []
     seen: set[str] = set()
     for index, item in enumerate(raw):
@@ -546,18 +547,12 @@ def _parse_watchers(migration: dict[str, Any], flat: dict[str, Any]) -> list[dic
                                                 f"migration.watchers[{index}].{key}")
             else:
                 entry[key] = flat.get(key, "")
-        if "watcher_pattern" in item:
-            entry["watcher_pattern"] = _as_str(item["watcher_pattern"] or "",
-                                               f"migration.watchers[{index}].watcher_pattern")
-        else:
-            entry["watcher_pattern"] = flat.get("watcher_pattern", "")
-            if not any(entry[key] for key in
-                       ("watcher_pid_file", "heartbeat_file", "status_file",
-                        "job_log_glob", "queue_log_file", "drained_file", "plan_file")):
-                # watcher_dead needs a pid or heartbeat file; a watcher that only
-                # contributes a status table or log glob is also valid (v8).
-                raise ProjectError(f"migration.watchers[{index}] names no path at all; "
-                                   "give it watcher_pid_file or heartbeat_file")
+        entry["watcher_pattern"] = (
+            _as_str(item["watcher_pattern"] or "",
+                    f"migration.watchers[{index}].watcher_pattern")
+            if "watcher_pattern" in item else flat.get("watcher_pattern", ""))
+        if not any(entry[key] for key in WATCHER_KEYS + ("watcher_pattern",)):
+            continue  # an empty placeholder describes no watcher
         watchers.append(entry)
     return watchers
 
@@ -588,17 +583,19 @@ def monitor_rules(config: dict[str, Any], *, poll: float | None = None) -> dict[
     overrides = {str(name): dict(value)
                  for name, value in (config.get("rules") or {}).items()
                  if isinstance(value, dict)}
-    watcher = overrides.setdefault("watcher_dead", {})
-    for key, source in (("pid_file", "watcher_pid_file"), ("heartbeat_file", "heartbeat_file"),
-                        ("drained_file", "drained_file"),
-                        ("queue_log_file", "queue_log_file")):
-        value = str(migration.get(source) or "")
-        if value:
-            watcher.setdefault(key, value)
-    pattern = str(migration.get("watcher_pattern") or "")
-    if pattern:
-        watcher.setdefault("process_pattern", pattern)
-    watcher.setdefault("max_age_min", WATCHER_MAX_AGE_MIN)
+    watchers = watcher_list(config)
+    if watchers:
+        watcher = overrides.setdefault("watcher_dead", {})
+        for key, source in (("pid_file", "watcher_pid_file"), ("heartbeat_file", "heartbeat_file"),
+                            ("drained_file", "drained_file"),
+                            ("queue_log_file", "queue_log_file")):
+            value = str(migration.get(source) or "")
+            if value:
+                watcher.setdefault(key, value)
+        pattern = str(migration.get("watcher_pattern") or "")
+        if pattern:
+            watcher.setdefault("process_pattern", pattern)
+        watcher.setdefault("max_age_min", WATCHER_MAX_AGE_MIN)
 
     watch_glob = str(migration.get("watcher_glob") or "")
     if not watch_glob:
@@ -608,7 +605,7 @@ def monitor_rules(config: dict[str, Any], *, poll: float | None = None) -> dict[
             watch_glob = posixpath.join(root, "runlogs*", "watcher.pid")
     cfg: dict[str, Any] = {
         "project": config.get("project") or "",
-        "target": config.get("target") or "",
+        "target": str(monitor_cfg.get("target") or config.get("target") or ""),
         "name_regex": monitor_regex(config),
         "exclude": list(monitor_cfg.get("exclude") or []),
         "poll": float(poll if poll is not None else (monitor_cfg.get("poll") or MONITOR_POLL)),
@@ -621,7 +618,8 @@ def monitor_rules(config: dict[str, Any], *, poll: float | None = None) -> dict[
         "default_family": str(config.get("default_family") or ""),
         # one watcher_dead episode per queue watcher (v8); the flat keys above
         # stay as the default for rules that read them directly.
-        "watchers": watcher_list(config),
+        "watchers": watchers,
+        "wake_cap_per_hour": int((config.get("wake") or {}).get("cap_per_hour") or 6),
         "watcher_glob": watch_glob,
         "watcher_max_age_min": float(migration.get("watcher_max_age_min", 1440.0)),
         "rules": overrides,
@@ -834,7 +832,7 @@ def effective_gpus(config: dict[str, Any], probed: list[int]) -> list[int]:
     """``gpus.allowed`` is an explicit list of cards that must exist on the server."""
     allowed = config["gpus"]["allowed"]
     if not allowed:
-        raise ProjectError("gpus.allowed is empty: this project declares no usable card")
+        return []
     unknown = [item for item in allowed if item not in probed]
     if unknown:
         raise ProjectError(f"gpus.allowed names cards {unknown} that the server does not have "
@@ -1041,7 +1039,7 @@ def summary(config: dict[str, Any]) -> list[str]:
         f"target: {config['target'] or '-'}",
         f"data_root: {config['data_root']}  workdir: {config['workdir']}",
         f"container: {name_prefix(config)}<job>  regex {container_regex(config)}",
-        f"gpus: {config['gpus']['allowed'] or '-'}  "
+        f"gpus: {config['gpus']['allowed'] or 'none'}  "
         f"min_free_mib {config['gpus']['min_free_mib']}  "
         f"free_polls {config['gpus']['free_polls']}  "
         f"max_concurrent {config['gpus']['max_concurrent'] or 'auto'}",

@@ -1592,10 +1592,13 @@ export class WakeyBridge {
         jobs.add(key)
         continue
       }
+      const configuredCap = Number(event.wake_cap_per_hour)
+      const cap = Number.isInteger(configuredCap) && configuredCap > 0
+        ? configuredCap : this.capPerHour
       const recent = (this.state.wakes[key] || []).filter((ts) => now - ts < CAP_WINDOW_MS)
-      if (recent.length >= this.capPerHour) {
+      if (recent.length >= cap) {
         if (!this.state.capped[key] && !notes.some((note) => note.key === key)) {
-          notes.push({ key, text: `wake cap reached for ${key}: ${this.capPerHour} wakes in the last `
+          notes.push({ key, text: `wake cap reached for ${key}: ${cap} wakes in the last `
             + 'hour, further events are recorded only' })
         }
         continue

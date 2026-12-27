@@ -717,6 +717,8 @@ def cmd_project(argv: list[str]) -> int:
         parser.add_argument("--target", default="")
         parser.add_argument("--gpus", default="all",
                             help="all or comma-separated indices, e.g. 2,3 (use --cpu-only for no GPU)")
+        parser.add_argument("--cpu-only", action="store_true",
+                            help="declare no GPUs at all (gpus.allowed is empty)")
         parser.add_argument("--images", default="",
                             help="comma-separated image IDs (sha256:… or the 12-hex id)")
         parser.add_argument("--inputs", action="append", default=[])
@@ -737,7 +739,7 @@ def cmd_project(argv: list[str]) -> int:
         parser.add_argument("--legacy-pattern", action="append", default=[],
                             help="watch-only container regex with a (?P<job>...) group")
         parser.add_argument("--min-free-mib", type=int, default=23000)
-        parser.add_argument("--max-concurrent", type=int, default=4)
+        parser.add_argument("--max-concurrent", type=int, default=None)
         parser.add_argument("--min-free-gb", type=int, default=None)
         parser.add_argument("--disk-headroom", type=float, default=1.5)
         parser.add_argument("--cpus", default="", help="optional cap, only after measuring")
@@ -745,6 +747,8 @@ def cmd_project(argv: list[str]) -> int:
         parser.add_argument("--shm", default="", help="optional --shm-size")
         parser.add_argument("--force", action="store_true")
         args = parser.parse_args(rest)
+        if args.cpu_only and args.gpus != "all":
+            parser.error("--cpu-only cannot be combined with --gpus")
 
         repo = str(Path(args.repo).resolve()) if args.repo else str(Path.cwd().resolve())
         project_name = args.project or Path(repo).name.lower().replace(".", "-")
@@ -769,7 +773,9 @@ def cmd_project(argv: list[str]) -> int:
             print(f"project: {err}", file=sys.stderr)
             return 1
 
-        if args.gpus == "all":
+        if args.cpu_only:
+            gpus: Any = []
+        elif args.gpus == "all":
             gpus: Any = list(probed["gpu_ids"])
         elif args.gpus in ("none", ""):
             gpus = []
@@ -843,7 +849,8 @@ def cmd_project(argv: list[str]) -> int:
                        "rw_by_family": rw_by_family},
             "resources": resources,
             "gpus": {"allowed": gpus, "min_free_mib": args.min_free_mib, "free_polls": 2,
-                     "max_concurrent": args.max_concurrent},
+                     "max_concurrent": (args.max_concurrent if args.max_concurrent is not None
+                                        else (1 if args.cpu_only else 4))},
             "families": families,
             "default_family": args.default_family,
             "images": {"allow": images, "pull": "never"},
@@ -858,10 +865,6 @@ def cmd_project(argv: list[str]) -> int:
             "rules": {},
             "wake": {"cap_per_hour": 6},
             "monitor": {"poll": 60, "exclude": [], "cap_per_rule_per_hour": 3},
-            "external_watcher": {"mode": "shadow", "status_file": "", "watcher_pid_file": "",
-                                 "cron_contains": "watcher_guard.sh", "plan_file": "",
-                                 "heartbeat_file": "", "drained_file": "", "queue_log_file": "",
-                                 "watcher_pattern": "", "job_log_glob": ""},
         }
         try:
             saved = project.save(target, config)
@@ -872,7 +875,7 @@ def cmd_project(argv: list[str]) -> int:
         loaded = project.load(saved)
         for line in project.summary(loaded):
             print(f"  {line}")
-        if not probed["gpu_ids"]:
+        if gpus and not probed["gpu_ids"]:
             print("  warning: nvidia-smi listed no GPUs (or is missing); a real job will refuse")
         host_workdir = project.host_path(loaded, loaded["workdir"]) or loaded["workdir"]
         try:
