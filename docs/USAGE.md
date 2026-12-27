@@ -1,8 +1,10 @@
 # wakey — usage guide
 
 What wakey does, how to install it, how to set up a project, and how an agent should use it.
-Commands and flags here were copied from the real `--help` output; where the help disagrees with
-the code, the note says so.
+Commands and flags here were checked against the real `--help` output and the code on
+2026-12-27. Where help text is stale, the note says what the code actually accepts. The mock
+protocol lives in [mock-project-plan.md](mock-project-plan.md); it is not part of the normal
+GPU project flow.
 
 Contents
 
@@ -141,14 +143,14 @@ Top level (all validated by `wakey project validate`, defaults in brackets):
 | `owner` | server login, default `michael` |
 | `repo` | the laptop repository path |
 | `remote` | the ssh alias (`lab`) |
-| `target` | where wakes go: `workspace:<path>`, `session:<id>`, or a consumer name |
+| `target` | where wakes go: `workspace:<path>`, `session:<id>`, or a consumer name. A project event's target and the live registration's workspace must match; the plugin refuses a mismatch instead of routing it to another project |
 | `data_root` | absolute server path holding this project's data (`/data/michael`) |
 | `workdir` | absolute working directory inside the container; must be visible through a mount |
 | `container` | `{prefix, legacy_patterns}`; `prefix` matches `^[a-z0-9][a-z0-9_.-]{0,30}[_-]$` (lowercase, ends with `_` or `-`); every legacy pattern needs a `(?P<job>…)` group |
 | `mounts` | `{ro: [], rw: [], rw_by_family: {family: []}}`, each entry `{host, target, mode}` |
 | `resources` | `{cpus, memory, shm}` — `cpus` like `6` or `3.5`, `memory`/`shm` like `48g` or `512m`; `shm` may not exceed `memory`; leave empty when not measured |
 | `gpus` | `{allowed: [0,1,2,3], min_free_mib: 23000, free_polls: 2, max_concurrent: 4}` |
-| `families` | `{name: {timeout_min, output_gb, max_concurrent, progress_check_at, expect_min, image, progress_regex, total_steps}}` (`checkpoint_at` is still read as the old name) |
+| `families` | `{name: {timeout_min, output_gb, max_concurrent, progress_check_at, expect_min, image, progress_regex, total_steps}}` (`checkpoint_at` is still read as the old name). A daemon checkpoint requires `expect_min > 30` |
 | `default_family` | family for a job whose name matches no `family_match` entry |
 | `family_match` | `[{pattern, family}]`, first match wins |
 | `images` | `{allow: ["sha256:…"], pull: "never"}` — IDs only, never tags; `never` is the only pull mode |
@@ -159,7 +161,7 @@ Top level (all validated by `wakey project validate`, defaults in brackets):
 | `wake` | `{cap_per_hour: 6}` |
 | `plans` | `{family: approval}` written only by `wakey project approve` |
 | `external_watcher` | `{mode, status_file, plan_file, watcher_pid_file, heartbeat_file, drained_file, queue_log_file, job_log_glob, watcher_pattern, cron_contains}` (old `migration` key is still read; saves write the new name) |
-| `monitor` | `{poll: 60, exclude: [], cap_per_rule_per_hour: 3}` |
+| `monitor` | `{poll: 60, exclude: [], cap_per_rule_per_hour: 3, target: ""}`; the daemon uses `monitor.target` for its progress/nan event |
 
 Family fields:
 
@@ -171,8 +173,8 @@ Family fields:
 | `progress_check_at` | fraction of the run that triggers one mid-job `progress_check` wake (default 0.25; 0 disables it; old `checkpoint_at` is still read) |
 | `expect_min` | expected wall time; a progress check falls back to it when the log shows no step progress |
 | `image` | image ID for this family; must appear in `images.allow` |
-| `progress_regex` | named groups `step`, `loss`, `step_s`, `peak`, `elapsed` — compiled at validate time |
-| `total_steps` | step count; the total printed in the job's own log header wins when present |
+| `progress_regex` | named groups `step`, `loss`, `step_s`, `peak`, `elapsed`, `total` — compiled at validate time; empty uses the standard `WAKEY step=N total=T loss=X` pattern |
+| `total_steps` | configured total. Checkpoint precedence is the progress line's `total`, the log's `stop_at`, this configured total, then the log header's `steps` |
 
 Validate-time refusals worth knowing: two mounts sharing a container path (docker would fail with
 "Duplicate mount point"), a mount host outside `data_root`, a mount of `data_root` itself (it
@@ -236,7 +238,13 @@ contains, verbatim in structure. This is the pre-rename shape: old `migration` a
 - `rules`: `queue_empty` 10 min, `stall` 30 min, `log_silent` off, `watcher_dead` on (30 min),
   `early_error` on, `disk_low` `/data/michael` 50 GB, `oom_killed`, `restarting`,
   `container_exited` on, `eta_exceeded` and `results_ready` off.
-- `target`: `workspace:D:\workspace\CD-QueryPredict` (the DenseAnalysis agent's dsh session cwd).
+- `target`: `workspace:D:\workspace\CD-QueryPredict` is the **old/legacy path still written in
+  the laptop project file**. It is not the current DenseAnalysis session cwd: the canonical
+  `register --project dense` record and `wakey pin --list` show
+  `workspace = D:\workspace\DenseAnalysis` (session
+  `session-1c6ccaef-ad5f-4cd1-9334-418009233056` on 2026-12-27). A new session
+  must register in the actual workspace; a pin/registration whose cwd does not match the
+  event target is refused or held. Do not copy the legacy path into a new project.
 
 The published sha256 of the server copy is printed by `wakey project push`; compare it with the
 local file whenever you edit it.
@@ -254,6 +262,36 @@ local file whenever you edit it.
 What is missing before live: the GPU launch path (image, mounts, `--gpus '"device=…"'`, plan
 check), the stop path for real jobs, and a real-job wake end to end. `wakey daemon run` accepts
 `--mode {shadow,smoke-only}` only; anything else is an argparse error.
+
+### What smoke-only really does (corrected 2026-12-27)
+
+- It launches only a row named `smoke_*` in family `smoke`, with no GPU, `--cpus 1 --memory
+  512m`, `--pull=never`, no `--rm`, configured mounts and its fixed in-container cwd `/tmp`
+  (`daemon.py:792-832`, `project.py:920-927`). It is not a general CPU watcher and has no
+  mock watcher. A non-`smoke_` CPU row is recorded as `would_launch`, not started.
+- A container started outside the daemon as `mock_<name>` with the project's labels is
+  adopted when its queue row/name matches (`Daemon._adopt`, `daemon.py:1285`). Its terminal
+  state is reconciled and its row stays in the queue; a daemon-launched `smoke_*` container
+  follows the normal launched-job removal path.
+- `Daemon._checkpoint` (`daemon.py:604-698`) can send a real `progress_check` for an adopted
+  CPU row during a daemon tick. It skips every job name beginning `smoke_`; it also needs
+  `progress_check_at > 0` and `expect_min > 30` (`checkpoint.py:24`). It reads the configured
+  `progress_regex` (or the standard `WAKEY step=N total=T loss=X`) from the external log
+  glob or `docker logs --timestamps`. A NaN point fires immediately with label `nan_loss`,
+  otherwise the first threshold fires `progress_check`; neither stops the job. The event is
+  sent to `monitor.target`, which therefore must be the registered workspace for mock.
+- A smoke-only completion's `container_exited` evidence currently carries only container,
+  exit code, status and source (`daemon.py:1129-1158`). The deterministic `_pace_note`
+  (`digest.py:330-352`) cannot render `finished too fast` on this path until duration and
+  expected time are supplied. This is a known gap; do not claim that note from a smoke run.
+- The existing optional rules are implemented: `log_silent` (`monitor.py:1125-1149`, CPU log
+  activity), `eta_exceeded` (`monitor.py:1151-1180`, actual Docker start time), and
+  `results_ready` (`monitor.py:1673-1692`, host-side glob). They are off in the generic
+  defaults but can be bounded in the mock config; `stall` never applies to CPU-only rows.
+- `Daemon._launch` passes an empty `wakey_dir` to `project.docker_argv` at `daemon.py:824`, so
+  the mount guard does not reject a smoke-only job mount inside the wakey directory. The
+  mock plan uses `/data/michael/wakeywakey/mock/` only because the user explicitly requested
+  that root; this is a narrow exception, not a general permission to mount wakey state.
 
 The daemon refuses to dispatch while someone else owns the queue:
 
@@ -294,15 +332,31 @@ wakey watch [--pid PID] [--log LOG] [--container CONTAINER] [--name NAME]
 wakey jobs
 wakey digest JOB_ID
 wakey journal [--index] [--tail N] [job]
+wakey event add --job J --rule R [--target T] [--digest TEXT]
+wakey redeliver --session SESSION [--remote HOST] [--project P] [--dry-run] SEQ...
 wakey kill JOB_ID
 wakey reap
 wakey stream [--after N] [--once] [--poll S] [--keepalive S] [--path P] [--client-host H]
+wakey register --project P [--session SESSION]
+wakey pin PROJECT SESSION [--force] | pin --remove PROJECT | pin --list
 ```
 
 `--expect` and `--mount` are repeatable; `--timeout 0` disables the timeout. `wakey reap` takes no
 arguments; `--help` prints its description. `wakey jobs` has no flags; `--help` does not run the
 listing. `wakey journal note JOB TEXT [--seq N]` (or `--text TEXT`) writes the same note as the
 `wakey_note` MCP tool, attributed to `$env:DSH_SESSION_ID`.
+
+`register` is the default way for an agent to claim its own project: run it in its own live
+shell so it reads that shell's `$env:DSH_SESSION_ID`, then the plugin verifies the fresh
+session's id and cwd against the project workspace. A registration from another workspace,
+a dead/unknown session, or the WakeyWakey workspace for another project is refused with a
+reason. `pin PROJECT SESSION` pins exactly the id the user supplied (never assume it is the
+caller's own id); without `--force` that session must be live and its cwd must match the
+project workspace. `--force` is only for a user-directed override and still cannot pin the
+WakeyWakey session for another project. `pin --list` prints the canonical
+`registrations.json` owner, not the obsolete `session-pins.json` fallback. `redeliver` sends
+selected stream events to exactly one session and never transfers the route or releases held
+successes; show the command before using it.
 
 ### Remote
 
@@ -488,8 +542,11 @@ queue change the user has not approved.
 | `shape_mismatch` | a tensor shape does not match | report both shapes; fix an encoder/index mismatch |
 | `nan_loss` | loss became NaN | report the step and loss trend; stop that config |
 | `exception` | a Python exception | report the traceback head |
-| `unknown_failure` | non-zero exit, no pattern matched | read the tail, then report; propose a new rule if it repeats |
+| `killed` | non-zero exit with no failure pattern; exit 137 is the common SIGKILL case | report the exit/log tail; an operator kill is not a failed training config |
+| `oom_killed` | Docker reports `OOMKilled=true` (wins over the exit-code/text classifier) | report memory evidence; do not silently lower the batch size |
+| `unknown_failure` | non-zero exit other than 137, no pattern matched | read the tail, then report; propose a new rule if it repeats |
 | `progress_check` | the run passed `progress_check_at` (e.g. 10%) | report percent, step, loss trend, ETA; do not stop the job (old persisted `checkpoint` events still render) |
+| `held` | the laptop plugin releases one or more held successes on timeout | report the table of released jobs; do not resubmit or note them twice |
 | `stall` | the container's mapped GPUs at 0 % and no new log line | report; check the card and the log before touching anything |
 | `queue_empty` | no matching container for `empty_min` | report; queue the next plan only if the user already approved it |
 | `watcher_dead` | watcher pid gone, heartbeat old, and not a drained exit | report; do not restart the watcher yourself |
@@ -633,7 +690,7 @@ summary of what ran and what the wakes reported.
 | `doctor: 1 failure` on `mcp-row` | profile patched by another tool, or the row id changed | `wakey install --dry-run` shows the diff; re-apply with `wakey install` (files are backed up first) |
 | `WARN load-line … restart the app` | the plugin code is newer than the Host's last start | restart the dsh app; the wake line appears in `wakey-plugin.log` as `wakey-dsh: started instance=…` |
 | `WARN temp …` in doctor | `TEMP` is not `D:\WakeyWakey\.tmp` | dot-source `tools\env.ps1` in the same shell before running python |
-| `WARN remote lab: pyz differs` | `dist/wakey.pyz` was rebuilt (tests do this) | `wakey install --remote lab --upload-only` |
+| `WARN remote lab: pyz differs` | `dist/wakey.pyz` was rebuilt (tests do this) | normally `wakey install --remote lab --upload-only`; **do not upload while Dense is pinned to the old lab pyz** — a mock deployment to a separate path needs explicit user approval |
 | `unknown remote 'lab' (configured: none)` | `WAKEY_HOME` unset and the old default resolved `.wakey` against the cwd | since 2026-12-14 `state.home()` falls back to the install home (`<repo>/.wakey`); use the full path `D:\WakeyWakey\.venv\Scripts\wakey.exe …` from any directory |
 | wakes arrive late after sleep/restart | events wait on the server | compare event time with log time; nothing is lost, `stream --after` resumes from the cursor |
 | `orphans N` in doctor | events with no session (launched by something that is not a dsh session) | harmless; they stay in `events.jsonl` and are counted, not delivered |
@@ -641,8 +698,7 @@ summary of what ran and what the wakes reported.
 | `two mounts share the container path …` | an `rw_by_family` entry duplicates an `ro` target | drop one; the loader refuses it because docker would |
 | `container.prefix is required` | a file generated before prefixes were inputs | `wakey project set container.prefix <prefix>` |
 | `images.allow … never a tag` | a tag was pinned | pin the ID (`docker inspect -f '{{.Id}}' image`) |
-| `unknown daemon action: --help` | the command groups have no help page | use the leaf command's `--help` (e.g. `wakey daemon run --help`) |
-| a planned daemon stop still wakes | the Host loaded the plugin before 2026-12-14 | restart the app; a planned stop is now `daemon <project> <id>: planned stop …; no wake` |
+| `unknown daemon action: --help` | old CLI/plugin combinations treated the group flag as an action | current groups have a short `--help`; use the leaf command's `--help` (e.g. `wakey daemon run --help`) to see the exact flags |
 | `[wakey]` says `container removed` with no exit code | the container was started with `--rm` | queue jobs never use `--rm`; the status table supplies exit/state when a row exists |
 
 ---
@@ -663,6 +719,10 @@ repository:
   on containers with our prefix **and** our labels, no pulls of large images, no GPU in tests, one
   ssh stream per laptop, and show the exact server command before the first real use of a new one.
 
-Server-side code enforces these itself (path allowlist by `realpath`, pid owner + start time, docker
-prefix + labels, refuse to run as root, refuse a mount exposing the wakey dir), with a test per
-refusal.
+Server-side code has these checks itself (path allowlist by `realpath`, pid owner + start time,
+docker prefix + labels, refuse to run as root, and a mount guard when it is given the real wakey
+directory). The smoke-only launcher currently passes an empty `wakey_dir` to `docker_argv`
+(`daemon.py:824`), so its job mounts are not checked against the wakey directory by that helper.
+The mock plan's mount under `/data/michael/wakeywakey/mock/` is an explicit narrow user
+exception, not evidence that the general guard is enforced on this path. There is also no
+automatic watcher for the mock: only the mock daemon runs, in smoke-only mode.
