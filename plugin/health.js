@@ -56,8 +56,12 @@ export function evaluateHealthIssues(state, { pins = {}, now = Date.now(), stale
     const last = Number(daemon.last_tick_at)
     const age = Number.isFinite(last) ? Math.max(0, now - last) : Infinity
     if (age <= staleMs) continue
+    const tick = Number.isFinite(last) ? Math.round(last / 1000) : ''
     issues[`daemon:${project}`] = {
       kind: 'daemon', project,
+      // A fresh daemon observation changes this identity. Age alone must not:
+      // the same stale snapshot is still the same episode.
+      fingerprint: `daemon|${project}|${daemon.id || ''}|${String(daemon.status || '').trim().toLowerCase()}|${tick}`,
       title: 'WakeyWakey health',
       body: `daemon ${project} tick is stale: last tick ${formatAge(age)} ago`,
       recovery: `daemon ${project} recovered: tick is fresh again`,
@@ -80,6 +84,7 @@ export function evaluateHealthIssues(state, { pins = {}, now = Date.now(), stale
           : `has no stable stream for ${formatAge(downAge)}`
         issues[`stream:${remote}`] = {
           kind: 'stream', remote,
+          fingerprint: `stream|${remote}|unstable|${since}`,
           title: 'WakeyWakey health',
           body: `stream ${remote} ${why}`
             + (unstable ? `, no stable stream for ${formatAge(downAge)}` : ''),
@@ -95,6 +100,7 @@ export function evaluateHealthIssues(state, { pins = {}, now = Date.now(), stale
     if (age <= staleMs) continue
     issues[`stream:${remote}`] = {
       kind: 'stream', remote,
+      fingerprint: `stream|${remote}|stale|${Number.isFinite(last) ? last : ''}`,
       title: 'WakeyWakey health',
       body: `stream ${remote} is stale: no data for ${formatAge(age)}`,
       recovery: `stream ${remote} recovered: data is flowing again`,
@@ -106,13 +112,18 @@ export function evaluateHealthIssues(state, { pins = {}, now = Date.now(), stale
   for (const [project, value] of Object.entries(pins || {})) {
     const session = pinSession(value)
     if (!session || live.has(session)) continue
-    const queued = (state && state.pending && Array.isArray(state.pending[session])
-      ? state.pending[session].length : 0)
-      + (Array.isArray(state && state.workspacePending) ? state.workspacePending : [])
-        .filter((event) => event && event.project === project).length
+    const direct = state && state.pending && Array.isArray(state.pending[session])
+      ? state.pending[session] : []
+    const workspace = Array.isArray(state && state.workspacePending)
+      ? state.workspacePending.filter((event) => event && event.project === project) : []
+    const queued = direct.length + workspace.length
     if (queued === 0) continue
+    const pendingIds = [...direct, ...workspace].map((event) => JSON.stringify(
+      event && typeof event === 'object' ? [event.id ?? '', event.seq ?? '', event.ts ?? ''] : event,
+    )).sort()
     issues[`pending:${project}`] = {
       kind: 'pending', project, session, count: queued,
+      fingerprint: `pending|${project}|${session}|${queued}|${pendingIds.join(',')}`,
       title: 'WakeyWakey health',
       body: `${queued} wake(s) for ${project} pending: pinned session ${session} is not live`,
       recovery: `pending wakes for ${project} recovered: pinned session is live or the backlog is clear`,
@@ -133,18 +144,28 @@ export function reconcileHealthEpisodes(state, issues, now = Date.now(), { ignor
   }
   const episodes = health.episodes
   const notifications = []
+  const cleared = (episode) => Boolean(episode && typeof episode === 'object' && episode.clearedAt)
   for (const [key, issue] of Object.entries(issues || {})) {
-    if (episodes[key]) continue
+    const previous = episodes[key]
+    if (previous && !cleared(previous)) continue
+    const fingerprint = typeof issue.fingerprint === 'string' ? issue.fingerprint : ''
+    // Keep cleared entries as tombstones, rather than deleting them. Older
+    // plugin versions treated a missing key as a brand-new episode and toasted
+    // again on every poll; a truthy entry is already an active episode to them.
+    // New code only reopens one when the source observation really changed.
+    if (cleared(previous) && String(previous.fingerprint || '') === fingerprint) continue
     episodes[key] = {
       since: now, kind: issue.kind, project: issue.project || '',
       remote: issue.remote || '', session: issue.session || '', recovery: issue.recovery || '',
+      fingerprint,
     }
     notifications.push({ key, active: true, title: issue.title, body: issue.body })
   }
   for (const key of Object.keys(episodes)) {
     if (issues && issues[key]) continue
     const episode = episodes[key]
-    delete episodes[key]
+    if (!episode || typeof episode !== 'object' || cleared(episode)) continue
+    episodes[key] = { ...episode, cleared: true, clearedAt: now }
     if (ignored && ignored.has(key)) continue
     notifications.push({
       key, active: false, title: 'WakeyWakey health recovered',

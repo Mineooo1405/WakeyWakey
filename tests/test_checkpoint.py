@@ -43,6 +43,14 @@ def test_summary_uses_the_step_total_for_percent_and_eta():
     assert summary["eta_s"] == pytest.approx((1500 - 30) * 55.79)
 
 
+def test_progress_summary_uses_the_jobs_elapsed_not_the_poll_time():
+    points = checkpoint.parse_points([LINE.replace("step 730", "step 25")
+                                      .replace("t=41441s", "t=25s")],
+                                     checkpoint.compile_progress(REGEX))
+    summary = checkpoint.summarise(points, total_steps=100, elapsed_s=37.5)
+    assert summary["elapsed_s"] == pytest.approx(25.0)
+
+
 def test_summary_falls_back_to_the_clock_without_a_total():
     summary = checkpoint.summarise([], total_steps=None, expect_min=120, elapsed_s=3600)
     assert summary["percent"] == pytest.approx(50.0)

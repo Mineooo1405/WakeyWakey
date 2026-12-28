@@ -638,24 +638,39 @@ export class WakeyBridge {
   }
 
   /** Refresh runtime stream telemetry; daemon telemetry is stamped by keepalives. */
+  _ownsHealthTelemetry() {
+    if (!this.getStreamHealth) return true
+    try {
+      return this.getStreamHealth() !== null
+    } catch {
+      // Preserve the previous behaviour for a broken telemetry callback: it
+      // refreshes the daemon view and treats this host as the observer.
+      return true
+    }
+  }
+
   _refreshHealth(now = this.now()) {
+    let raw = {}
+    if (this.getStreamHealth) {
+      try {
+        raw = this.getStreamHealth()
+      } catch {
+        raw = {}
+      }
+      // Only the host that owns the lab stream evaluates health. A non-owner
+      // must not clear another host's episodes, reset its observation epoch,
+      // or send its own health toast. It also leaves the shared snapshot
+      // untouched for the owner.
+      if (raw === null) return false
+    }
     this._beginHealthEpoch(now)
     const health = this.state.health
     health.updatedAt = now
     health.startedAt = this.healthStartedAt
     health.lastKeepaliveAt = this.healthLastKeepaliveAt
-    if (!this.getStreamHealth) return
+    if (!this.getStreamHealth) return true
     let current = {}
-    try {
-      const raw = this.getStreamHealth()
-      // A non-owner has no stream telemetry of its own. Keep the last
-      // owner's snapshot in the shared state so age/unstable checks survive
-      // between heartbeats and across an election.
-      if (raw === null) return
-      if (raw && typeof raw === 'object') current = raw
-    } catch {
-      current = {}
-    }
+    if (raw && typeof raw === 'object') current = raw
     const streams = {}
     for (const [remote, value] of Object.entries(current)) {
       if (!value || typeof value !== 'object') continue
@@ -672,6 +687,7 @@ export class WakeyBridge {
       }
     }
     health.streams = streams
+    return true
   }
 
   /**
@@ -695,7 +711,7 @@ export class WakeyBridge {
    * a plugin restart does not repeat the same notification.
    */
   _checkHealth(now = this.now()) {
-    this._refreshHealth(now)
+    if (!this._refreshHealth(now)) return
     const pins = this._healthRoutes()
     const issues = evaluateHealthIssues(this.state, { pins, now })
     const notices = reconcileHealthEpisodes(this.state, issues, now, {
@@ -1385,6 +1401,9 @@ export class WakeyBridge {
    * re-arm when it ticks again; a fresh heartbeat sends nothing.
    */
   observeKeepalive(remote, event) {
+    // A late keepalive from a stream this host no longer owns must not stamp
+    // daemon telemetry or run episode reconciliation.
+    if (!this._ownsHealthTelemetry()) return
     const daemons = Array.isArray(event && event.daemons) ? event.daemons : []
     // The newest incarnation per project is the only one that can be dead. An
     // older entry in the same payload is either a planned stop that already

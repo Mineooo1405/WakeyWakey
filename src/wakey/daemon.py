@@ -959,13 +959,18 @@ class Daemon:
             if str(row.get("status")) not in ACTIVE or not row.get("launched"):
                 continue
             name = str(row.get("container") or "")
+            died = self.state.die.get(name) or {}
             state_now = self._container_state(name)
             if state_now is None:
                 resolved = monitor.resolve_finished(name, str(row.get("name") or ""),
-                                                    removed=True)
+                                                    removed=True,
+                                                    die_code=monitor._as_int(died.get("exit")),
+                                                    started_at=row.get("started_at"),
+                                                    die_at=died.get("at"), tick=now)
                 self._close_row(row, now, resolved["exit_code"], resolved["state"],
                                 resolved["source"], name, emit=True,
-                                label=resolved["label"])
+                                label=resolved["label"],
+                                duration=resolved["duration_s"])
                 continue
             if state_now.get("Running"):
                 continue
@@ -977,10 +982,14 @@ class Daemon:
             resolved = monitor.resolve_finished(
                 name, str(row.get("name") or ""),
                 info={"exit_code": exit_code, "status": "exited",
-                      "oom_killed": state_now.get("OOMKilled") is True})
+                      "oom_killed": state_now.get("OOMKilled") is True,
+                      "started_at": state_now.get("StartedAt"),
+                      "finished_at": state_now.get("FinishedAt")},
+                started_at=row.get("started_at"), die_at=died.get("at"), tick=now)
             self._close_row(row, now, resolved["exit_code"], resolved["state"],
                             resolved["source"], name, emit=True,
-                            label=resolved["label"])
+                            label=resolved["label"],
+                            duration=resolved["duration_s"])
             self._remove_container(name)
 
     # -- adopt -------------------------------------------------------------
@@ -1023,7 +1032,8 @@ class Daemon:
                 continue
             event = exited.get(name) or {}
             exit_code, state_text, source, duration = self._exit_info(
-                name, str(row.get("name") or job or ""), table, event or None)
+                name, str(row.get("name") or job or ""), table, event or None,
+                started_at=row.get("started_at"), now=now)
             self._close_row(row, now, exit_code, state_text, source, name,
                             duration=duration, seq=event.get("seq"),
                             label=event.get("label"))
@@ -1040,14 +1050,17 @@ class Daemon:
                 continue
             event = exited.get(name) or {}
             exit_code, state_text, source, duration = self._exit_info(
-                name, str(row.get("name") or ""), table, event or None)
+                name, str(row.get("name") or ""), table, event or None,
+                started_at=row.get("started_at"), now=now)
             self._close_row(row, now, exit_code, state_text, source, name,
                             duration=duration, seq=event.get("seq"),
                             label=event.get("label"))
             self._mark_delivered(str(row.get("name") or ""), name)
 
     def _exit_info(self, name: str, job: str, table: dict[str, dict[str, str]],
-                   event: dict[str, Any] | None) -> tuple[int | None, str, str, float | None]:
+                   event: dict[str, Any] | None, *,
+                   started_at: Any = None,
+                   now: float | None = None) -> tuple[int | None, str, str, float | None]:
         """Exit code, status text and source for a container that is gone.
 
         Delegates to :func:`monitor.resolve_finished` so the row uses the same
@@ -1068,7 +1081,8 @@ class Daemon:
         die_code = monitor._as_int(died.get("exit"))
         resolved = monitor.resolve_finished(
             name, job, event=event or None, die_code=die_code,
-            status=status, status_path="", removed=True)
+            status=status, status_path="", removed=True,
+            started_at=started_at, die_at=died.get("at"), tick=now)
         state_text = resolved["state"]
         if state_text == "removed":
             state_text = "unknown"
@@ -1107,11 +1121,11 @@ class Daemon:
             except (TypeError, ValueError):
                 continue
             container_id = parts[3] if len(parts) > 3 else ""
-            self.state.die[parts[1]] = {"exit": code, "at": now, "id": container_id}
             try:
                 when = float(parts[0])
             except (TypeError, ValueError):
                 when = float(now)
+            self.state.die[parts[1]] = {"exit": code, "at": when, "id": container_id}
             self.die_window.append({"container": parts[1], "exit": code,
                                     "id": container_id, "time": when})
         if len(self.state.die) > 200:
@@ -1317,8 +1331,11 @@ class Daemon:
                       "time_utc": _column(status_entry, "time_utc", "time", "ended_utc"),
                       "duration_s": _column(status_entry, "duration_s", "duration",
                                             "wall_s", "seconds")} if status_entry else None
+            row = by_id.get(str(entry.get("job_id") or "")) or by_name.get(job)
             resolved = monitor.resolve_finished(container, job, die_code=die_code,
-                                                status=status, status_path="")
+                                                status=status, status_path="",
+                                                started_at=(row or {}).get("started_at"),
+                                                die_at=died.get("at"), tick=now)
             if not (resolved["exit_code"] is not None
                     or resolved["state"] in monitor.FINISHED_STATES):
                 left = int(entry.get("ticks_left") or 0) - 1
@@ -1326,7 +1343,6 @@ class Daemon:
                     entry["ticks_left"] = left
                     keep.append(entry)
                 continue
-            row = by_id.get(str(entry.get("job_id") or "")) or by_name.get(job)
             if row is not None and str(row.get("status")) == "done" \
                     and not (resolved["exit_code"] == 0 or resolved["state"] == "done"):
                 # never done -> failed: drop the pending entry, leave the row
@@ -1342,6 +1358,8 @@ class Daemon:
                         "previous": "unknown",
                         "note": "correction: previously reported unknown",
                         "source": resolved["source"]}
+            if resolved["duration_s"] is not None:
+                evidence["duration_s"] = resolved["duration_s"]
             if entry.get("seq") is not None:
                 evidence["correction_of"] = entry.get("seq")
             event = {"rule": "container_exited", "label": resolved["label"],
@@ -1392,17 +1410,21 @@ class Daemon:
                 if cards is not None and list(row.get("gpus") or []) != list(cards):
                     row["gpus"] = list(cards)
                     changed = True
-                if started and row.get("started_at") and abs(
-                        float(row.get("started_at") or 0.0) - started) > 60:
-                    row["started_at"] = started
-                    changed = True
+                if started is not None:
+                    try:
+                        old_started = float(row.get("started_at") or 0.0)
+                    except (TypeError, ValueError):
+                        old_started = 0.0
+                    if old_started == 0.0 or abs(old_started - started) > 0.001:
+                        row["started_at"] = started
+                        changed = True
                 if changed and str(row.get("status")) in ACTIVE:
                     queue.write_row(row)
                 if str(row.get("status")) not in ACTIVE:
                     row["status"] = "running"
                     row["adopted"] = True
                     row["container"] = name
-                    row["started_at"] = row.get("started_at") or now
+                    row["started_at"] = started or row.get("started_at") or now
                     if row.get("family") not in (self.config.get("families") or {}):
                         # a row written under an older config, or none at all
                         row["family"] = family
@@ -1487,6 +1509,8 @@ class Daemon:
         jobs: set[str] = set()
         self._seed_delivered_from_log()
         pending_jobs = {str(item.get("job") or "") for item in self._load_pending()}
+        rows_by_job = {str(row.get("name") or ""): row
+                       for row in queue.all_rows(self.project) if row.get("name")}
 
         for item in self.die_window:
             name = str(item.get("container") or "")
@@ -1504,7 +1528,9 @@ class Daemon:
                       "time_utc": monitor.iso_utc(item.get("time") or now)}
             event = self.monitor.emit_status_exit(
                 now, name, job, status=status, source="docker events",
-                note="ended while no daemon was running; from the docker events log")
+                note="ended while no daemon was running; from the docker events log",
+                started_at=(rows_by_job.get(job) or {}).get("started_at"),
+                die_at=item.get("time"))
             for key in keys:
                 self.delivered[key] = float(now)
             if event:
@@ -1542,8 +1568,14 @@ class Daemon:
                 exit_code = None
             status = {"job": job, "exit_code": exit_code,
                       "state": _column(row, "state", "status", "result"),
-                      "time_utc": _column(row, "time_utc", "time", "ended_utc")}
-            event = self.monitor.emit_status_exit(now, container, job, status=status)
+                      "time_utc": _column(row, "time_utc", "time", "ended_utc"),
+                      "duration_s": _column(row, "duration_s", "duration", "wall_s",
+                                            "seconds"),
+                      "started_at": _column(row, "started_at", "start_utc")}
+            event = self.monitor.emit_status_exit(
+                now, container, job, status=status,
+                started_at=((rows_by_job.get(job) or {}).get("started_at")
+                            or status.get("started_at")))
             for key in keys:
                 self.delivered[key] = float(now)
             if event:

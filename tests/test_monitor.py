@@ -562,6 +562,77 @@ def test_container_exited_reports_exit_code_and_log_tail() -> None:
     assert len(emitted) == 1, "one event per exit"
 
 
+def test_exit_duration_uses_docker_timestamps_not_the_poll_tick() -> None:
+    """A one-second job seen by a slow poll lasted one second, not eleven."""
+    docker = FakeDocker()
+    clock = Clock()
+    emitted: list = []
+    mon = make_monitor(docker, clock, emitted)
+    run_start = BASE + 10.0
+    docker.names = ["da_fast"]
+    docker.inspect["da_fast"] = inspect_line(started=started_at(run_start))
+    clock.now = run_start
+    mon.tick()
+    docker.names = []
+    docker.inspect["da_fast"] = inspect_line(
+        running=False, status="exited", exit_code=0, started=started_at(run_start),
+        finished=started_at(run_start + 1.0))
+    clock.now = run_start + 11.33
+    emitted.clear()
+    mon.tick()
+    assert emitted[0]["evidence"]["duration_s"] == pytest.approx(1.0)
+
+
+def test_removed_exit_duration_uses_the_die_event_time_not_the_tick() -> None:
+    """--rm loses StartedAt/FinishedAt; the remembered start and die time remain."""
+    docker = FakeDocker()
+    clock = Clock()
+    emitted: list = []
+    run_start = BASE + 10.0
+    died = run_start + 1.25
+    mon = make_monitor(
+        docker, clock, emitted,
+        die=lambda name: {"exit": 0, "at": died} if name == "da_run" else None)
+    docker.names = ["da_run"]
+    docker.inspect["da_run"] = inspect_line(started=started_at(run_start))
+    clock.now = run_start
+    mon.tick()
+    docker.names = []
+    docker.gone.add("da_run")
+    clock.now = run_start + 11.33
+    emitted.clear()
+    mon.tick()
+    assert emitted[0]["evidence"]["duration_s"] == pytest.approx(1.25)
+    assert emitted[0]["source"].startswith("docker events die")
+
+
+def test_status_table_duration_reaches_the_exit_event_and_pace_note() -> None:
+    """The TSV's authoritative duration survives reconciliation into the wake."""
+    docker = FakeDocker()
+    emitted: list = []
+    mon = make_monitor(
+        docker, Clock(), emitted,
+        extra={"families": {"default": {"expect_min": 30.0}},
+               "default_family": "default", "family_match": []})
+    event = mon.emit_status_exit(
+        1_790_000_060.0, "da_fast", "fast",
+        status={"exit_code": 0, "state": "done", "duration_s": "60"},
+        source="status_file")
+    assert event is not None
+    assert event["evidence"]["duration_s"] == pytest.approx(60.0)
+    assert "[wakey] finished in 1 min, expected ~30 min" in event["digest"]
+
+
+def test_finished_duration_precedence_is_docker_then_die_then_tick() -> None:
+    assert monitor.finished_duration(
+        started_at=100.0, finished_at=101.2, die_at=104.0, tick=111.33) == 1.2
+    assert monitor.finished_duration(
+        started_at=100.0, finished_at="0001-01-01T00:00:00Z",
+        die_at=104.0, tick=111.33) == 4.0
+    assert monitor.finished_duration(started_at=100.0, tick=111.333) == 11.333
+    assert monitor.finished_duration(finished_at=101.2, die_at=104.0, tick=111.33) is None
+
+
 def test_a_clean_exit_is_labelled_completed_not_classified() -> None:
     """Exit 0 never gets a failure label, even if the log still holds a traceback.
 

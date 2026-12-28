@@ -177,6 +177,47 @@ def _as_float(value: Any) -> float | None:
         return None
 
 
+def _epoch_seconds(value: Any) -> float | None:
+    """A Docker/ISO/status timestamp as epoch seconds; the zero time is absent."""
+    if value in (None, "") or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+        return number if number > 0 else None
+    text = str(value).strip()
+    if not text or text.startswith("0001-01-01"):
+        return None
+    number = _as_float(text)
+    if number is not None:
+        return number if number > 0 else None
+    parsed = parse_started_at(text)
+    if parsed is not None:
+        return parsed
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def finished_duration(*, started_at: Any = None, finished_at: Any = None,
+                      die_at: Any = None, tick: Any = None) -> float | None:
+    """Container wall time, independent of the poll that observed the exit.
+
+    Docker's ``StartedAt`` -> ``FinishedAt`` is authoritative.  When the
+    container is already gone, the ``docker events … die`` timestamp is the
+    end; only when neither clock is available is the observing tick a fallback.
+    """
+    start = _epoch_seconds(started_at)
+    if start is None:
+        return None
+    for value in (finished_at, die_at):
+        end = _epoch_seconds(value)
+        if end is not None:
+            return round(max(0.0, end - start), 3)
+    end = _epoch_seconds(tick)
+    return round(max(0.0, end - start), 3) if end is not None else None
+
+
 def resolve_finished(container: str, job: str, *,
                      event: dict[str, Any] | None = None,
                      info: dict[str, Any] | None = None,
@@ -185,7 +226,10 @@ def resolve_finished(container: str, job: str, *,
                      status_path: str = "",
                      scan: list[str] | None = None,
                      job_log: str = "",
-                     removed: bool = False) -> dict[str, Any]:
+                     removed: bool = False,
+                     started_at: Any = None,
+                     die_at: Any = None,
+                     tick: Any = None) -> dict[str, Any]:
     """Single resolution for a finished container.
 
     Precedence, the same for the monitor event and the queue row:
@@ -211,11 +255,17 @@ def resolve_finished(container: str, job: str, *,
                 "source": source, "exit_source": exit_source, "scan": used,
                 "note": note, "status_time_utc": time_utc, "duration_s": duration_s}
 
+    start_fallback = _epoch_seconds(started_at)
     if event:
         evidence = event.get("evidence") or {}
         code = _as_int(evidence.get("exit_code"))
         state = str(evidence.get("status") or "")
         if code is not None or state in FINISHED_STATES:
+            duration = _as_float(evidence.get("duration_s"))
+            if duration is None:
+                duration = finished_duration(
+                    started_at=evidence.get("started_at") or start_fallback,
+                    finished_at=evidence.get("finished_at"), die_at=die_at, tick=tick)
             exit_source = str(evidence.get("exit_source") or "")
             source = (exit_source or str(event.get("source") or "")
                       or str(evidence.get("source") or "") or "container_exited")
@@ -225,16 +275,16 @@ def resolve_finished(container: str, job: str, *,
                         note=str(evidence.get("note") or ""),
                         used_scan=list(event.get("log_scan") or base_scan),
                         time_utc=str(evidence.get("status_time_utc") or ""),
-                        duration_s=_as_float(evidence.get("duration_s")),
-                        oom_killed=evidence.get("oom_killed") is True)
+                         duration_s=round(max(0.0, duration), 3)
+                         if duration is not None else None,
+                         oom_killed=evidence.get("oom_killed") is True)
 
     if info is not None:
         code = _as_int(info.get("exit_code"))
         if code is not None:
-            started = parse_started_at(str(info.get("started_at") or ""))
-            finished = parse_started_at(str(info.get("finished_at") or ""))
-            duration = (max(0.0, finished - started)
-                        if started is not None and finished is not None else None)
+            duration = finished_duration(
+                started_at=_epoch_seconds(info.get("started_at")) or start_fallback,
+                finished_at=info.get("finished_at"), die_at=die_at, tick=tick)
             return _out(code, str(info.get("status") or "exited"), "docker inspect",
                         duration_s=duration, oom_killed=info.get("oom_killed") is True)
 
@@ -242,21 +292,31 @@ def resolve_finished(container: str, job: str, *,
         return _out(int(die_code), "exited", _source("docker events die"),
                     exit_source="docker events die",
                     note=("container removed; exit code from docker events die"
-                          if removed else ""))
+                          if removed else ""),
+                    duration_s=finished_duration(started_at=start_fallback,
+                                                 die_at=die_at, tick=tick))
 
     if status:
         code = _as_int(status.get("exit_code"))
         state = str(status.get("state") or "")
         if code is not None or state in FINISHED_STATES:
             source = _source(f"status_file {status_path}" if status_path else "status_file")
+            duration = _as_float(status.get("duration_s"))
+            if duration is None:
+                duration = finished_duration(
+                    started_at=status.get("started_at") or start_fallback,
+                    die_at=die_at, tick=tick)
             return _out(code, state or "unknown", source,
                         note=("container removed; exit/state from the status file"
                               if removed else ""),
                         time_utc=str(status.get("time_utc") or ""),
-                        duration_s=_as_float(status.get("duration_s")))
+                        duration_s=round(max(0.0, duration), 3)
+                        if duration is not None else None)
 
     return _out(None, "removed", "no exit code recorded", label="unknown",
-                note="exit code unknown (container removed)")
+                note="exit code unknown (container removed)",
+                duration_s=finished_duration(started_at=start_fallback,
+                                             die_at=die_at, tick=tick))
 
 
 def parse_status_rows(text: str) -> list[dict[str, str]]:
@@ -302,6 +362,9 @@ def status_row(rows: list[dict[str, str]], job: str) -> dict[str, Any] | None:
         duration = _pick(row, ("duration_s", "duration", "wall_s"))
         if duration:
             found["duration_s"] = duration
+        started = _pick(row, ("started_at", "start_utc"))
+        if started:
+            found["started_at"] = started
         return found
     return None
 
@@ -654,6 +717,10 @@ class Monitor:
         # container is gone before ``docker inspect`` runs, but the die event
         # still carries the exit code (es750c_s0/s2, 2026-12-14).
         self.die = die or (lambda _name: None)
+        # StartedAt last seen while each container was running.  A container
+        # removed between polls cannot be inspected, but its start is still
+        # known; together with the die event it gives the real wall time.
+        self._started_by_name: dict[str, float] = {}
         self.directory = state.job_dir(job_id)
         self.state = MonitorState()
         self._load()
@@ -858,6 +925,10 @@ class Monitor:
             if info.get("running"):
                 infos[name] = info
         running = sorted(infos)
+        for name, info in infos.items():
+            started = _epoch_seconds(info.get("started_at"))
+            if started is not None:
+                self._started_by_name[name] = started
         activity = {name: self._activity(name, info, now) for name, info in infos.items()}
         util = gpu_utilization(self.runner) if infos else {}
 
@@ -1659,6 +1730,14 @@ class Monitor:
         except (TypeError, ValueError):
             return None
 
+    def _die_at(self, name: str) -> float | None:
+        """Actual ``docker events … die`` time, distinct from the poll tick."""
+        try:
+            record = self.die(name) or {}
+        except Exception:  # noqa: BLE001 - a lookup must not stop the tick
+            return None
+        return _epoch_seconds(record.get("at")) if isinstance(record, dict) else None
+
     def _expect_min(self, job: str) -> float:
         """The job family's expected wall time, for the "finished too fast" note."""
         if not job:
@@ -1736,7 +1815,9 @@ class Monitor:
 
     def emit_status_exit(self, now: float, container: str, job: str,
                          status: dict[str, Any] | None = None, *,
-                         source: str = "", note: str = "") -> dict[str, Any] | None:
+                         source: str = "", note: str = "",
+                         started_at: Any = None,
+                         die_at: Any = None) -> dict[str, Any] | None:
         """One ``container_exited`` event from the status file alone.
 
         A daemon's first tick uses this for jobs that ended while no monitor or
@@ -1754,13 +1835,19 @@ class Monitor:
         resolved = resolve_finished(container, job,
                                     die_code=self._die_code(container),
                                     status=status, status_path=status_path,
-                                    scan=scan, job_log=job_log)
+                                    scan=scan, job_log=job_log,
+                                    started_at=started_at, die_at=die_at, tick=now)
         evidence = {"container": container, "job": job,
                     "exit_code": resolved["exit_code"],
                     "status": resolved["state"] or "unknown",
                     "note": note or "ended before this daemon started; from the status file"}
         if resolved["status_time_utc"]:
             evidence["status_time_utc"] = resolved["status_time_utc"]
+        if resolved["duration_s"] is not None:
+            evidence["duration_s"] = resolved["duration_s"]
+        expect = self._expect_min(job)
+        if expect:
+            evidence["expect_min"] = expect
         out_source = resolved["source"] or source
         return self._emit_rule("container_exited", now,
                                label=resolved["label"],
@@ -1813,7 +1900,9 @@ class Monitor:
                 scan = self._scan(name)
             resolved = resolve_finished(name, job, info=info, die_code=die_code,
                                         status=status, status_path=status_path,
-                                        scan=scan, job_log=job_log)
+                                        scan=scan, job_log=job_log,
+                                        started_at=self._started_by_name.get(name),
+                                        die_at=self._die_at(name), tick=now)
             evidence = {"container": name,
                         "exit_code": resolved["exit_code"],
                         "status": resolved["state"],
@@ -1856,7 +1945,9 @@ class Monitor:
         scan = self._tail_lines(job_log, digest.KEY_SCAN_LINES) if job_log else []
         resolved = resolve_finished(name, job, die_code=die_code, status=status,
                                     status_path=status_path, scan=scan,
-                                    job_log=job_log, removed=True)
+                                    job_log=job_log, removed=True,
+                                    started_at=self._started_by_name.get(name),
+                                    die_at=self._die_at(name), tick=now)
         evidence = {"container": name, "job": job,
                     "exit_code": resolved["exit_code"],
                     "status": resolved["state"], "source": resolved["source"]}

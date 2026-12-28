@@ -1629,6 +1629,81 @@ def test_launched_too_fast_wake_carries_duration_and_expectation(tmp_path):
     assert "[wakey] finished in 1 min, expected ~30 min" in event["digest"]
 
 
+def test_a_one_second_launched_job_seen_at_poll_ten_keeps_docker_duration(tmp_path):
+    """M02: the row, event and digest use the container's clocks, not the 10 s tick."""
+    cfg = config()
+    events: list[dict] = []
+    shell = SmokeShell()
+    inst = daemon.Daemon("dense", cfg, {"rules": {}, "poll": 10}, job_id="d-test",
+                         runner=FakeDocker(), shell=shell, read_text=lambda path: None,
+                         emit=events.append, clock=daemon._wall_clock,
+                         sleep=lambda seconds: None, mode="smoke-only")
+    item = queue_row("smoke_one_second", submitted_at="2026-12-14T04:36:02Z")
+    item["expect_min"] = 1.0
+    queue.write_row(item)
+    tick = 1_790_000_000.0
+    inst._launch(item, tick)
+    shell.containers["da_smoke_one_second"] = {
+        "Running": False, "ExitCode": 0,
+        "StartedAt": monitor.iso_utc(tick),
+        "FinishedAt": monitor.iso_utc(tick + 1.0),
+    }
+    inst._close_launched(tick + 11.33)
+    saved = queue.read_row("dense", item["job_id"])
+    event = events[0]
+    assert saved["duration_s"] == pytest.approx(1.0)
+    assert event["evidence"]["duration_s"] == saved["duration_s"]
+    assert "[wakey] finished in 0 min, expected ~1 min" in event["digest"]
+
+
+def test_launched_container_gone_uses_die_event_time_for_duration(tmp_path):
+    """A --rm smoke container still has its real elapsed time from the die event."""
+    cfg = config()
+    events: list[dict] = []
+    shell = SmokeShell()
+    inst = daemon.Daemon("dense", cfg, {"rules": {}, "poll": 10}, job_id="d-test",
+                         runner=FakeDocker(), shell=shell, read_text=lambda path: None,
+                         emit=events.append, clock=daemon._wall_clock,
+                         sleep=lambda seconds: None, mode="smoke-only")
+    item = queue_row("smoke_removed", submitted_at="2026-12-14T04:36:02Z")
+    item["expect_min"] = 1.0
+    queue.write_row(item)
+    tick = 1_790_000_000.0
+    inst._launch(item, tick)
+    shell.containers.pop("da_smoke_removed")
+    inst.state.die["da_smoke_removed"] = {"exit": 0, "at": tick + 1.25, "id": "abc"}
+    inst._close_launched(tick + 11.33)
+    saved = queue.read_row("dense", item["job_id"])
+    event = events[0]
+    assert saved["duration_s"] == pytest.approx(1.25)
+    assert event["evidence"]["duration_s"] == saved["duration_s"]
+    assert event["source"].startswith("docker events die")
+    assert "[wakey] finished in 0 min, expected ~1 min" in event["digest"]
+
+
+def test_die_state_records_the_event_time_not_the_poll(tmp_path):
+    docker = FakeDocker()
+    inst = make(config(), docker=docker)
+    event_time = 1_790_000_001
+    docker.die_events = [f"{event_time}|da_smoke_die|0|abcdef123456"]
+    inst._read_die_events(1_790_000_011.0)
+    recorded = inst.state.die["da_smoke_die"]
+    assert recorded["exit"] == 0
+    assert recorded["at"] == pytest.approx(float(event_time))
+
+
+def test_tsv_fallback_duration_is_not_the_tick_elapsed():
+    """A watcher's status table already carries the real wall time."""
+    inst = make(config())
+    table = {"job": {"job": "job", "exit": "0", "state": "done",
+                     "duration_s": "60"}}
+    exit_code, state_text, _source, duration = inst._exit_info(
+        "da_job", "job", table, None, started_at=1_790_000_000.0,
+        now=1_790_000_600.0)
+    assert exit_code == 0 and state_text == "done"
+    assert duration == pytest.approx(60.0)
+
+
 def test_adopted_too_fast_wake_carries_duration_and_expectation(tmp_path):
     """An adopted container is reported by the daemon monitor to the same digest."""
     families = {"smoke": {"timeout_min": 20, "output_gb": 2},
@@ -1660,6 +1735,28 @@ def test_adopted_too_fast_wake_carries_duration_and_expectation(tmp_path):
     row_after = queue.all_rows("dense")[0]
     assert row_after["status"] == "done"
     assert row_after["duration_s"] == pytest.approx(60.0)
+
+
+def test_an_adopted_existing_row_records_the_container_start_not_the_poll():
+    """M06: a queued row first seen running must use Docker's StartedAt."""
+    families = {"smoke": {"timeout_min": 20, "output_gb": 2},
+                "mock": {"timeout_min": 20, "output_gb": 2, "expect_min": 2.0}}
+    cfg = config(families=families, default_family="mock",
+                 family_match=[{"pattern": "^mock_fast$", "family": "mock"}])
+    item = queue_row("mock_fast", submitted_at="2026-12-29T00:00:00Z")
+    docker = FakeDocker()
+    docker.names = ["da_mock_fast"]
+    started = "2026-12-29T00:00:00.000000000Z"
+    docker.inspect["da_mock_fast"] = inspect_line(running=True, started=started)
+    observed = monitor.parse_started_at(started) + 10.0
+    inst = daemon.Daemon("dense", cfg, project.monitor_rules(cfg), job_id="d-test",
+                         runner=docker, shell=free_cards(), read_text=lambda path: None,
+                         emit=lambda event: None, clock=lambda: observed,
+                         sleep=lambda seconds: None, mode="shadow")
+    inst.tick()
+    saved = queue.read_row("dense", item["job_id"])
+    assert saved["status"] == "running" and saved["adopted"] is True
+    assert saved["started_at"] == pytest.approx(monitor.parse_started_at(started))
 
 
 def test_smoke_launch_applies_mount_guard_with_the_real_wakey_dir(tmp_path, monkeypatch):

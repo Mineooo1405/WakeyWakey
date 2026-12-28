@@ -172,6 +172,10 @@ def summarise(points: list[dict[str, Any]], *, total_steps: float | None = None,
             break
     last = points[-1] if points else {}
     step = float(last.get("step") or 0.0)
+    # A progress line's elapsed= is measured by the job itself.  Prefer it to
+    # the wall time at which the daemon's poll happened to see the line.
+    if last.get("elapsed") is not None:
+        elapsed_s = float(last["elapsed"])
     percent = None
     source = "none"
     if total and total > 0 and step > 0:

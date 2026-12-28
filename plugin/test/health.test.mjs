@@ -131,7 +131,8 @@ test('retiring a stopped daemon closes its old episode silently, without recover
   const issues = evaluateHealthIssues(state, { pins: {}, now: NOW })
   const ignored = ignoredDaemonKeys(state, {})
   assert.deepEqual(reconcileHealthEpisodes(state, issues, NOW, { ignored }), [])
-  assert.deepEqual(state.health.episodes, {})
+  assert.equal(state.health.episodes['daemon:dense'].cleared, true)
+  assert.equal(state.health.episodes['daemon:dense'].clearedAt, NOW)
   assert.deepEqual(reconcileHealthEpisodes(state, issues, NOW + 1000, { ignored }), [])
 })
 
@@ -159,9 +160,151 @@ test('bridge pump silently clears a retired dense episode and does not toast', (
   })
   bridge.pump()
   assert.deepEqual(notices, [])
-  assert.deepEqual(bridge.state.health.episodes, {})
-  assert.equal(readState(home).health.episodes['daemon:dense'], undefined)
+  assert.equal(bridge.state.health.episodes['daemon:dense'].cleared, true)
+  assert.equal(readState(home).health.episodes['daemon:dense'].clearedAt, now)
   bridge.stop()
+})
+
+test('only the stream owner evaluates health; a non-owner leaves episodes and toasts alone', () => {
+  const home = tmpHome()
+  let now = NOW
+  let ownerLives = true
+  const runtime = { lab: { connected: true, stable: true, last_line_at: now } }
+  writeState(home, {
+    health: {
+      updatedAt: now, streams: {}, episodes: {},
+      daemons: { dense: {
+        project: 'dense', id: 'dense-run', pid_alive: true, status: 'running',
+        last_tick_at: now - HEALTH_STALE_MS - 1000,
+      } },
+    },
+    liveSessions: [], pending: {}, workspacePending: [], held: {},
+  })
+  const ownerNotices = []
+  const otherNotices = []
+  const owner = new WakeyBridge({
+    home, getAgent: () => undefined, now: () => now, log: () => {},
+    getStreamHealth: () => (ownerLives ? runtime : null),
+    notify: (note) => ownerNotices.push(note),
+  })
+  const other = new WakeyBridge({
+    home, getAgent: () => undefined, now: () => now, log: () => {},
+    getStreamHealth: () => (ownerLives ? null : runtime),
+    notify: (note) => otherNotices.push(note),
+  })
+  owner.pump()
+  assert.equal(ownerNotices.length, 1)
+  assert.match(ownerNotices[0].body, /daemon dense tick is stale/)
+  assert.equal(owner.state.health.episodes['daemon:dense'].clearedAt, undefined)
+
+  const before = readState(home).health
+  other.pump()
+  other.pump()
+  const after = readState(home).health
+  assert.deepEqual(after, before, 'a non-owner must not refresh or reconcile shared health state')
+  assert.deepEqual(otherNotices, [])
+  assert.equal(other.healthEpochStarted, false)
+  assert.equal(other.healthStartedAt, 0)
+  owner.pump()
+  assert.equal(ownerNotices.length, 1, 'the owner must keep its active episode')
+
+  // Real recovery: a fresh owner tick closes the episode to a tombstone once.
+  now += 1000
+  runtime.lab.last_line_at = now
+  owner.state.health.daemons.dense.last_tick_at = now - 1000
+  owner.saveState()
+  owner.pump()
+  assert.equal(ownerNotices.length, 2)
+  assert.equal(ownerNotices[1].title, 'WakeyWakey health recovered')
+  assert.equal(readState(home).health.episodes['daemon:dense'].clearedAt, now)
+
+  // Old owner is gone; the other live host takes over and does not repeat it.
+  ownerLives = false
+  other.pump()
+  other.pump()
+  assert.deepEqual(otherNotices, [])
+  assert.equal(readState(home).health.episodes['daemon:dense'].clearedAt, now)
+
+  // A genuinely newer stale observation has a different fingerprint and opens
+  // a new episode (two seconds after the previous fresh tick).
+  now += 2000
+  runtime.lab.last_line_at = now
+  other.loadState()
+  other.state.health.daemons.dense.last_tick_at = now - HEALTH_STALE_MS - 1000
+  other.saveState()
+  other.pump()
+  assert.equal(otherNotices.length, 1)
+  assert.equal(otherNotices[0].title, 'WakeyWakey health')
+  assert.equal(readState(home).health.episodes['daemon:dense'].clearedAt, undefined)
+  owner.stop()
+  other.stop()
+})
+
+test('a cleared episode cannot reopen for the same observation; a new incarnation does', () => {
+  const state = {
+    health: { daemons: {
+      dense: { id: 'dense-run', status: 'running', last_tick_at: NOW - HEALTH_STALE_MS - 1000 },
+    } },
+  }
+  const issues = evaluateHealthIssues(state, { now: NOW })
+  assert.equal(issues['daemon:dense'].fingerprint, 'daemon|dense|dense-run|running|1799999399')
+  assert.equal(reconcileHealthEpisodes(state, issues, NOW).length, 1)
+  const recovered = reconcileHealthEpisodes(state, {}, NOW + 1000)
+  assert.equal(recovered.length, 1)
+  assert.equal(recovered[0].active, false)
+  const closed = state.health.episodes['daemon:dense']
+  assert.equal(closed.cleared, true)
+  assert.equal(closed.clearedAt, NOW + 1000)
+  assert.ok(closed.fingerprint, 'the tombstone remembers the exact observation it closed')
+
+  assert.deepEqual(reconcileHealthEpisodes(state, issues, NOW + 2000), [],
+    'same stale snapshot is not a second incident')
+  assert.equal(state.health.episodes['daemon:dense'].clearedAt, NOW + 1000)
+
+  state.health.daemons.dense.last_tick_at = NOW + 2000 - HEALTH_STALE_MS - 1000
+  const freshFailure = evaluateHealthIssues(state, { now: NOW + 2000 })
+  assert.notEqual(freshFailure['daemon:dense'].fingerprint, issues['daemon:dense'].fingerprint)
+  const reopened = reconcileHealthEpisodes(state, freshFailure, NOW + 2000)
+  assert.equal(reopened.length, 1)
+  assert.equal(reopened[0].active, true)
+  assert.equal(state.health.episodes['daemon:dense'].clearedAt, undefined)
+  assert.equal(state.health.episodes['daemon:dense'].fingerprint, freshFailure['daemon:dense'].fingerprint)
+})
+
+test('mixed plugin versions: a new host leaves a legacy owner episode and its notification alone', () => {
+  const home = tmpHome()
+  const now = NOW
+  // Shape written by the old in-memory desktop plugin: no fingerprint and no
+  // cleared marker. Its owner still believes the retired daemon is stale.
+  writeState(home, {
+    health: {
+      updatedAt: now, streams: {}, episodes: {
+        'daemon:dense': {
+          since: now - 60_000, kind: 'daemon', project: 'dense',
+          recovery: 'daemon dense recovered: tick is fresh again',
+        },
+      },
+      daemons: { dense: {
+        project: 'dense', id: 'dense-stopped', pid_alive: false, status: 'stopped',
+        last_tick_at: now - HEALTH_STALE_MS - 60_000,
+      } },
+    },
+    liveSessions: [], pending: {}, workspacePending: [], held: {},
+  })
+  const notices = []
+  const newNonOwner = new WakeyBridge({
+    home, getAgent: () => undefined, now: () => now, notify: (note) => notices.push(note),
+    getStreamHealth: () => null,
+  })
+  newNonOwner.loadState()
+  const before = JSON.parse(JSON.stringify(newNonOwner.state.health))
+  newNonOwner.pump()
+  newNonOwner.pump()
+  assert.deepEqual(notices, [], 'new non-owner never clears or re-notifies the legacy episode')
+  assert.deepEqual(readState(home).health, before)
+  assert.ok(readState(home).health.episodes['daemon:dense'],
+    'legacy code sees the existing truthy episode and does not consider it new')
+  newNonOwner.stop()
 })
 
 test('a canonical registration keeps a stopped daemon unhealthy even without the pin mirror', () => {
@@ -260,7 +403,8 @@ test('episode reconciliation opens once and closes once', () => {
   assert.equal(notes.length, 1)
   assert.equal(notes[0].active, false)
   assert.equal(notes[0].body, 'recovered')
-  assert.deepEqual(state.health.episodes, {})
+  assert.equal(state.health.episodes.k.cleared, true)
+  assert.equal(state.health.episodes.k.clearedAt, NOW + 2000)
   assert.equal(reconcileHealthEpisodes(state, {}, NOW + 3000).length, 0)
 })
 

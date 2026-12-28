@@ -467,6 +467,14 @@ check), the stop path for real jobs, and a real-job wake end to end. `wakey daem
   `families`/`family_match`/`default_family` carried by the normalized monitor rules. For an
   exit 0 shorter than 10% of the expectation, `_pace_note` (`digest.py:330-352`) adds
   `finished in … min, expected ~… min` to the live digest on both paths.
+- Completion wall time comes from the container, not from when the daemon noticed it left:
+  Docker `StartedAt`→`FinishedAt` first; if those stamps are unavailable, the remembered
+  Docker start→`die` event time; the observing tick is only the last fallback. A watcher TSV's
+  `seconds` value is used as-is. The same `duration_s` feeds the row, event evidence, digest,
+  and status-table reconciliation. For `progress_check`, a logged `elapsed=`/`t=` value is
+  preferred to poll wall time when present. The poll only bounds detection/delivery latency
+  (for example M06's checkpoint is emitted by the worker at ~24–25 s and observed by the next
+  10 s poll); it is not added to the job's reported duration.
 - The existing optional rules are implemented: `log_silent` (`monitor.py:1125-1149`, CPU log
   activity), `eta_exceeded` (`monitor.py:1151-1180`, actual Docker start time), and
   `results_ready` (`monitor.py:1673-1692`, host-side glob). They are off in the generic

@@ -76,7 +76,8 @@ export function apply(ctx, config = {}) {
     getAgent: (sessionId) => ctx.agents.get(sessionId),
     listSessions: () => ctx.sessions.list()
       .map((session) => ({ id: session.id, cwd: session.header && session.header.cwd })),
-    getStreamHealth: () => streams ? streams.health() : {},
+    // Until RemoteStreams exists this host has not won a stream lease.
+    getStreamHealth: () => streams ? streams.health() : null,
     hostId,
     hostStaleMs: config.hostStaleMs,
     notify: (note) => showWindowsToast(note),
