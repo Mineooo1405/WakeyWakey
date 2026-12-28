@@ -116,6 +116,7 @@ class SmokeShell(FakeShell):
         super().__init__(cards or [(index, 0, 24576) for index in range(4)], {})
         self.containers: dict[str, dict] = {}
         self.owner: dict[str, str] = {}
+        self.labels: dict[str, dict[str, str]] = {}
         self.removed: list[str] = []
 
     def __call__(self, script: str) -> tuple[int, str, str]:
@@ -129,7 +130,13 @@ class SmokeShell(FakeShell):
         if parts[:2] == ["docker", "run"]:
             name = parts[parts.index("--name") + 1]
             self.containers[name] = {"Running": True, "ExitCode": 0}
-            self.owner[name] = "michael"
+            labels = {}
+            for index, token in enumerate(parts):
+                if token == "--label" and index + 1 < len(parts):
+                    key, _sep, value = parts[index + 1].partition("=")
+                    labels[key] = value
+            self.labels[name] = labels
+            self.owner[name] = labels.get("wakey.owner", "michael")
             return 0, "cid-1\n", ""
         if parts[:2] == ["docker", "inspect"]:
             template = parts[3] if len(parts) > 3 else ""
@@ -140,6 +147,10 @@ class SmokeShell(FakeShell):
                 return 0, json.dumps(self.containers[name]), ""
             if "wakey.owner" in template:
                 return 0, "%s\n" % self.owner.get(name, ""), ""
+            if "Config.Labels" in template:
+                labels = dict(self.labels.get(name, {}))
+                labels["wakey.owner"] = self.owner.get(name, labels.get("wakey.owner", ""))
+                return 0, json.dumps(labels), ""
             return 0, "true", ""
         if parts[:2] == ["docker", "logs"]:
             name = parts[-1]
@@ -157,6 +168,36 @@ class SmokeShell(FakeShell):
             self.containers.pop(name, None)
             return 0, name + "\n", ""
         raise AssertionError(f"unexpected docker script: {script}")
+
+
+class LaunchFailureShell(SmokeShell):
+    """Docker CLI behaviour when a container is created but cannot start."""
+
+    def __init__(self, failure: str) -> None:
+        super().__init__()
+        self.failure = failure
+
+    def _docker(self, script: str) -> tuple[int, str, str]:
+        parts = shlex.split(script)
+        if parts[:2] == ["docker", "run"]:
+            name = parts[parts.index("--name") + 1]
+            if self.failure == "name_conflict":
+                return 125, "", (
+                    "docker: Error response from daemon: Conflict. The container name "
+                    f'"/{name}" is already in use by container "old".')
+            if self.failure == "missing_image":
+                return 125, "", (
+                    "Unable to find image 'missing:latest' locally\n"
+                    "docker: Error response from daemon: pull access denied for missing")
+            super()._docker(script)
+            if self.failure == "wrong_owner":
+                self.labels[name]["wakey.owner"] = "someone-else"
+                self.owner[name] = "someone-else"
+            return 127, "", (
+                'docker: Error response from daemon: failed to create task for container: '
+                'failed to create shim task: OCI runtime create failed: '
+                'exec: "python3": executable file not found in $PATH: unknown')
+        return super()._docker(script)
 
 
 def queue_row(name: str, *, submitted_at: str, family: str = "smoke",
@@ -1317,6 +1358,109 @@ def test_smoke_only_launches_a_smoke_row_with_the_forced_limits():
     assert saved["container"] == "da_smoke_c"
     assert saved["launched"] is True
     assert "launch" in log_actions()
+
+
+def smoke_daemon_with_events(shell: SmokeShell) -> tuple[daemon.Daemon, list[dict]]:
+    events: list[dict] = []
+    inst = daemon.Daemon("dense", config(), {"rules": {}, "poll": 60}, job_id="d-test",
+                         runner=FakeDocker(), shell=shell, read_text=lambda path: None,
+                         emit=events.append, clock=daemon._wall_clock,
+                         sleep=lambda seconds: None, mode="smoke-only")
+    return inst, events
+
+
+def test_missing_command_closes_launch_failed_and_wakes_once_without_retry():
+    item = queue_row("smoke_missing", submitted_at="2026-12-28T08:00:00Z")
+    shell = LaunchFailureShell("missing_command")
+    inst, events = smoke_daemon_with_events(shell)
+    assert inst._launch(item, 1_790_000_000.0) is None
+    saved = queue.read_row("dense", item["job_id"])
+    assert saved["status"] == "launch_failed"
+    assert saved["launch_exit_code"] == 127
+    assert "python3" in saved["launch_error"]
+    assert saved["launch_cleanup"] == "removed"
+    assert saved["launched"] is False and "started_at" not in saved
+    assert shell.removed == ["da_smoke_missing"]
+    assert [event["rule"] for event in events] == ["launch_failed"]
+    event = events[0]
+    assert event["label"] == "launch_failed"
+    assert event["job_name"] == "smoke_missing"
+    assert event["digest"].startswith("[wakey] launch_failed da_smoke_missing:")
+    assert "python3" in event["digest"] and "executable file not found" in event["digest"]
+    assert event["evidence"]["docker_rc"] == 127
+    actions = log_actions()
+    assert "launch-failed" in actions and "launch-refused" not in actions
+
+    # The terminal row is never launched again, even when the caller kept its copy.
+    assert inst._launch(saved, 1_790_000_010.0) is None
+    inst.tick()
+    assert len([call for call in shell.calls if call.startswith("docker run")]) == 1
+    assert len(events) == 1
+
+
+def test_missing_image_writes_launch_failed_without_trying_to_remove_anything():
+    item = queue_row("smoke_none", submitted_at="2026-12-28T08:00:00Z")
+    shell = LaunchFailureShell("missing_image")
+    inst, events = smoke_daemon_with_events(shell)
+    assert inst._launch(item, 1_790_000_000.0) is None
+    saved = queue.read_row("dense", item["job_id"])
+    assert saved["status"] == "launch_failed"
+    assert saved["launch_exit_code"] == 125
+    assert saved["launch_cleanup"] == "absent"
+    assert "pull access denied" in saved["launch_error"]
+    assert shell.removed == []
+    assert "remove-refused" not in log_actions()
+    assert len(events) == 1 and events[0]["rule"] == "launch_failed"
+    assert "pull access denied" in events[0]["digest"]
+
+
+def test_a_preexisting_name_conflict_is_not_removed():
+    item = queue_row("smoke_taken", submitted_at="2026-12-28T08:00:00Z")
+    shell = LaunchFailureShell("name_conflict")
+    name = "da_smoke_taken"
+    original = {"Running": True, "ExitCode": 0}
+    shell.containers[name] = original
+    shell.owner[name] = "michael"
+    shell.labels[name] = {"wakey.owner": "michael", "wakey.project": "dense",
+                         "wakey.job": "smoke_taken"}
+    inst, events = smoke_daemon_with_events(shell)
+    assert inst._launch(item, 1_790_000_000.0) is None
+    saved = queue.read_row("dense", item["job_id"])
+    assert saved["status"] == "launch_failed"
+    assert saved["launch_cleanup"] == "preexisting"
+    assert "already in use" in saved["launch_error"]
+    assert shell.containers[name] is original and shell.removed == []
+    assert events[0]["evidence"]["preexisting"] is True
+
+
+def test_failed_launch_does_not_remove_a_container_whose_labels_do_not_match():
+    item = queue_row("smoke_foreign", submitted_at="2026-12-28T08:00:00Z")
+    shell = LaunchFailureShell("wrong_owner")
+    inst, events = smoke_daemon_with_events(shell)
+    assert inst._launch(item, 1_790_000_000.0) is None
+    saved = queue.read_row("dense", item["job_id"])
+    assert saved["status"] == "launch_failed"
+    assert saved["launch_cleanup"] == "refused"
+    assert "da_smoke_foreign" in shell.containers and shell.removed == []
+    assert "remove-refused" in log_actions()
+    assert len(events) == 1 and events[0]["rule"] == "launch_failed"
+
+
+def test_a_dependent_of_a_launch_failed_row_never_starts():
+    item = queue_row("smoke_bad", submitted_at="2026-12-28T08:00:00Z")
+    dependent = queue_row("smoke_after", submitted_at="2026-12-28T08:00:01Z")
+    dependent["deps"] = [item["job_id"]]
+    queue.write_row(dependent)
+    shell = LaunchFailureShell("missing_command")
+    inst, events = smoke_daemon_with_events(shell)
+    first = inst.tick()
+    assert [entry["job"] for entry in first if entry["action"] == "launch"] == ["dense-smoke_bad"]
+    second = inst.tick()
+    assert not [entry for entry in second if entry["action"] == "launch"]
+    runs = [call for call in shell.calls if call.startswith("docker run")]
+    assert len(runs) == 1 and "da_smoke_bad" in runs[0]
+    assert queue.read_row("dense", "dense-smoke_after")["status"] == "ready"
+    assert [event["rule"] for event in events] == ["launch_failed"]
 
 
 def test_smoke_only_refuses_a_row_outside_the_smoke_family():

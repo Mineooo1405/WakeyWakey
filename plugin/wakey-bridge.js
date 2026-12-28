@@ -708,8 +708,11 @@ export class WakeyBridge {
     if (this.dryRun) return
     for (const notice of notices) {
       try {
-        if (this.notify({ title: notice.title, body: notice.body }) === false) {
+        const dispatched = this.notify({ title: notice.title, body: notice.body })
+        if (dispatched === false) {
           this._log(`health notify failed: ${notice.body}`)
+        } else {
+          this._log(`health notify: ${notice.title}: ${notice.body}`)
         }
       } catch (err) {
         this._log(`health notify failed: ${err.message}`)

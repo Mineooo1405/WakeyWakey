@@ -190,6 +190,62 @@ test('a canonical registration keeps a stopped daemon unhealthy even without the
   bridge.stop()
 })
 
+test('every successful health toast dispatch is logged and a refused one is still a failure', () => {
+  const home = tmpHome()
+  const now = NOW
+  writeState(home, {
+    health: {
+      updatedAt: now, streams: {}, episodes: {},
+      daemons: {
+        dense: { pid_alive: true, status: 'running', last_tick_at: now - 601_000 },
+      },
+    },
+    liveSessions: [], pending: {}, workspacePending: [], held: {},
+  })
+  const notices = []
+  const logs = []
+  const bridge = new WakeyBridge({
+    home, getAgent: () => undefined, now: () => now, log: (line) => logs.push(line),
+    notify: (note) => { notices.push(note); return true },
+  })
+  bridge.pump()
+  assert.equal(notices.length, 1)
+  const sent = logs.filter((line) => line.startsWith('health notify:'))
+  assert.equal(sent.length, 1)
+  assert.match(sent[0], /daemon dense tick is stale: last tick 10m1s ago/)
+  assert.equal(logs.filter((line) => line.startsWith('health notify failed:')).length, 0)
+  bridge.stop()
+
+  const refusedHome = tmpHome()
+  writeState(refusedHome, {
+    health: {
+      updatedAt: now, streams: {}, episodes: {},
+      daemons: {
+        dense: { pid_alive: true, status: 'running', last_tick_at: now - 601_000 },
+      },
+    },
+    liveSessions: [], pending: {}, workspacePending: [], held: {},
+  })
+  const refusedLogs = []
+  const refused = new WakeyBridge({
+    home: refusedHome, getAgent: () => undefined, now: () => now,
+    log: (line) => refusedLogs.push(line), notify: () => false,
+  })
+  refused.pump()
+  assert.equal(refusedLogs.filter((line) => line.startsWith('health notify failed:')).length, 1)
+  assert.equal(refusedLogs.filter((line) => line.startsWith('health notify:')).length, 0)
+  refused.stop()
+})
+
+test('a launch_failed wake is not a holdable success', () => {
+  const bridge = new WakeyBridge({ home: tmpHome(), getAgent: () => undefined })
+  assert.equal(bridge._isSuccessEvent({
+    rule: 'launch_failed', label: 'launch_failed', job_name: 'smoke_missing',
+    digest: '[wakey] launch_failed da_smoke_missing: docker: executable file not found',
+    evidence: { docker_rc: 127, cleanup: 'removed' },
+  }), false)
+})
+
 test('episode reconciliation opens once and closes once', () => {
   const state = { health: {} }
   const issue = {

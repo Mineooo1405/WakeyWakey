@@ -363,6 +363,9 @@ def _monitor_headline(event: dict[str, Any]) -> str:
         matches = evidence.get("matches") or event.get("log_tail") or []
         line = _one_line(matches[-1]) if matches else _one_line(evidence.get("pattern"))
         return f"[wakey] early_error in {container or '?'}: {line or '(no line)'}"
+    if rule == "launch_failed":
+        error = _one_line(evidence.get("error") or event.get("label") or "(no docker error)")
+        return f"[wakey] launch_failed {container or '?'}: {error}"
     if rule == "container_exited":
         label = str(event.get("label") or "")
         tag = f" [{label}]" if label and label != rule else ""

@@ -198,7 +198,7 @@ wakey project init `
     --workdir /data/michael/MyCPU `
     --mount-ro /data/michael/MyCPU:/data/michael/MyCPU `
     --target 'workspace:D:\workspace\MyCPU' `
-    --images sha256:444018b91268b305464e953ed17c2a36d0ef10f23f4a621e1f12a922272a73cd `
+    --images sha256:4547a58e79e750194d9ce14661e9e292b23a3bba90170c445cdfdfb0bbee5139 `
     --family smoke:10:0.1 `
     --family progress:62:5 `
     --default-family smoke
@@ -292,7 +292,7 @@ The whole file after those edits is:
   ],
   "images": {
     "allow": [
-      "sha256:444018b91268b305464e953ed17c2a36d0ef10f23f4a621e1f12a922272a73cd"
+      "sha256:4547a58e79e750194d9ce14661e9e292b23a3bba90170c445cdfdfb0bbee5139"
     ],
     "pull": "never"
   },
@@ -409,7 +409,7 @@ contains, verbatim in structure. This is the pre-rename shape: old `migration` a
   `wa_e5l` 1080 min / 40 GB / `total_steps 1500` / `expect_min 540` / `checkpoint_at 0.10`;
   `smoke` 10 min / 0.1 GB / `max_concurrent 1`.
 - `family_match`: `^e_both_` → `both`, `^es750_` → `es750`, `^wa_e5l_` → `wa_e5l`; default `qf`.
-- `images.allow`: one ID, `sha256:444018b91268b305464e953ed17c2a36d0ef10f23f4a621e1f12a922272a73cd`;
+- `images.allow`: one ID, `sha256:4547a58e79e750194d9ce14661e9e292b23a3bba90170c445cdfdfb0bbee5139`;
   `pull: "never"`.
 - `disk`: floor 50 GB, headroom 1.5.
 - `migration`: `mode shadow`, status table `/data/michael/runlogs/queue_status.tsv`, plan
@@ -674,7 +674,9 @@ count and no-stable-stream age when unhealthy), then one recovery toast (title
 `WakeyWakey health recovered`) when a connection is stable again. A daemon tick stale for more
 than 10 minutes and wakes waiting on an offline pinned session use the same
 one-toast-per-episode rule. These notifications go to the user, not to an agent; dry runs never
-send agent wakes or update the last-delivery time. A daemon whose last status is `stopped` is
+send agent wakes or update the last-delivery time. Every successful toast dispatch is logged
+as `health notify: <title>: <body>`; a dispatcher that returns false or throws logs
+`health notify failed`. A daemon whose last status is `stopped` is
 retired and ignored when its project has no registered route (neither a canonical registration
 nor a legacy pin). Clearing its old notification episode is silent, not a recovery. A crashed
 daemon, or a stopped daemon whose project still has a route, remains a `PROBLEM`.
@@ -970,7 +972,7 @@ running it. Set these literal PowerShell variables in the fresh session:
 $w = 'D:\WakeyWakey\.venv\Scripts\wakey.exe'
 $ws = 'D:\workspace\wakey-mock'
 $cfg = "$ws\wakey.project.json"
-$image = 'sha256:444018b91268b305464e953ed17c2a36d0ef10f23f4a621e1f12a922272a73cd'
+$image = 'sha256:4547a58e79e750194d9ce14661e9e292b23a3bba90170c445cdfdfb0bbee5139'
 $ssh = 'ssh'
 $sshArgs = @('-o', 'BatchMode=yes', '-o', 'ControlPath=none', 'lab')
 ```
@@ -1055,7 +1057,7 @@ Pop-Location
   ],
   "images": {
     "allow": [
-      "sha256:444018b91268b305464e953ed17c2a36d0ef10f23f4a621e1f12a922272a73cd"
+      "sha256:4547a58e79e750194d9ce14661e9e292b23a3bba90170c445cdfdfb0bbee5139"
     ],
     "pull": "never"
   },
@@ -1181,7 +1183,7 @@ The dry run is read-only and prints the exact server argv/env. Never stop a daem
 pid/name belonging to another project; every stop in this plan is
 `remote daemon lab --project mock --stop <that project's id>`.
 
-### j.3 Command files and the twelve live rows
+### j.3 Command files and the live rows
 
 Write each argv as a JSON list under `$ws\cmds\<row>.json`. It is argv, not a shell line. Every
 submit below uses the same validated `$cfg`; `--name` is the exact job name and `--family` is
@@ -1189,6 +1191,8 @@ shown explicitly. Append `--dry-run` to any one for its read-only preflight. The
 commands are queue writes on the lab and run only after the user's go.
 
 ```powershell
+# M00: argv ["wakey-m00-command-does-not-exist"] (replaces the image CMD, so exec fails)
+& $w submit --project-file $cfg --family smoke --cpu-only --name smoke_m00_missing_cmd --cmd-file "$ws\cmds\m00.json"
 # M01: argv ["python3","/mock/mock_scenarios.py","ok","--steps","8","--step-seconds","1","--linger-seconds","1"]
 & $w submit --project-file $cfg --family smoke --cpu-only --name smoke_m01_ok --cmd-file "$ws\cmds\m01.json"
 # M02: argv ["python3","/mock/mock_scenarios.py","too_fast","--linger-seconds","1"]
@@ -1205,8 +1209,9 @@ commands are queue writes on the lab and run only after the user's go.
 & $w submit --project-file $cfg --family smoke --cpu-only --name smoke_m07_silent --cmd-file "$ws\cmds\m07.json"
 ```
 
-M01–M07 all use config A and are owned by session A. Wait for each row's expected wake and
-`held`/status observation before the next submit. M06 needs the direct command below instead
+M00–M07 all use config A and are owned by session A. Submit M00 first and wait for its one
+`launch_failed` wake and terminal row before M01. Wait for each subsequent row's expected wake
+and `held`/status observation before the next submit. M06 needs the direct command below instead
 of waiting for a smoke launch; its queue row is deliberately family `probe`, not launchable
 by smoke-only. After submit, read the returned row id verbatim into `$pgjob` and wait until
 the row appears as `ready`/would-launch. Then print the resolved Docker argv (no secrets) for
@@ -1353,6 +1358,7 @@ measured results. “Wake” is an active project wake delivered to the named li
 
 | row | what runs | expected wake / label | duration budget | pass condition |
 | --- | --- | --- | --- | --- |
+| M00 | `smoke_m00_missing_cmd`, argv `["wakey-m00-command-does-not-exist"]` on `python:latest` (no entrypoint; the argv replaces `CMD ["python3"]`) | A: one immediate `launch_failed` wake with the Docker exec error | docker run fails before a process starts; wake and `launch_failed` row ≤ ~11 s; two more poll intervals to confirm no retry | row is terminal `launch_failed` (not `ready`/`running`/`failed`), `launch_exit_code=127`, digest `[wakey] launch_failed mock_smoke_m00_missing_cmd: … executable file not found …`, delivered not held; Docker created then-failed container removed after exact name+owner+project+job checks; no retry, no extra wake, held unchanged |
 | M01 | `smoke_m01_ok`, ~8 s | none; clean success journaled/held | body ~8–9 s; held seen within ~20 s | exit 0, no warning, `held mock` lists only it, no active wake |
 | M02 | `smoke_m02_fast`, ~1 s | A: `container_exited` / `completed` with the too-fast pace note | body ~1 s; wake ≤ ~11 s | exit 0, duration below 6 s (10% of 1 min); note `finished in 0 min, expected ~1 min: check the job ran what was intended`; delivered, **not held**, held still only M01 |
 | M03 | `smoke_m03_exception`, ~1 s | A: `container_exited` / `exception` | body ~1 s; wake ≤ ~11 s | exit 1, RuntimeError traceback, no `early_error`, no extra held release |
@@ -1373,10 +1379,10 @@ M08 and M09 are dropped from the live matrix. `monitor.py` already implements
 both configs. All other rules (stall, OOMKilled-reported, disk, restart, lost/stream replay,
 pin/guard, lease takeover) remain unit/integration coverage, not live mock rows.
 
-**Wake budget.** Session A receives seven active project wakes in phase A: M02 one, M03 one,
+**Wake budget.** Session A receives eight active project wakes in phase A: M00 one, M02 one, M03 one,
 M04 one, M05 one, M06 two (progress + exit), M07 one. M01 is held, and M07's terminal is held
 after its one `log_silent`; thus two held remain. The A→B `session_replaced` notice is a
-control notice, not one of these seven. Session B receives five active project wakes: M10
+control notice, not one of these eight. Session B receives five active project wakes: M10
 held-timeout one, M14 exception one, M12 failure-with-held one, M13 held release one, M11
 queue_empty-with-held one. Each is below the 20-wake session cap. Any extra/duplicate or
 missing wake is recorded with time, seq and label and further submissions stop; it is not

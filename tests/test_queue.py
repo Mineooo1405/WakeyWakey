@@ -100,6 +100,22 @@ def test_a_job_behind_an_active_dep_is_pending_and_a_failed_dep_skips_it():
     assert first["job_id"] in third["reason"]
 
 
+def test_a_launch_failed_dep_is_terminal_failure_for_new_dependents_and_chains():
+    first = row("dense-20261211-1200-0013", chain="launch_failed_chain")
+    path = queue.row_path("dense", first["job_id"])
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    stored["status"] = "launch_failed"
+    path.write_text(json.dumps(stored), encoding="utf-8")
+    assert "launch_failed" in queue.STATUSES and "launch_failed" in queue.TERMINAL
+    dependent = queue.add_job(config(), spec("dense-20261211-1200-0014",
+                                              name="smoke_after_launch",
+                                              deps=[first["job_id"]]),
+                              preflight_ok(), wakey_dir_text="/data/michael/wakeywakey")
+    assert dependent["status"] == "skipped"
+    assert first["job_id"] in dependent["reason"]
+    assert queue.chain_status("dense", dependent["chain"])["state"] == "failed"
+
+
 def test_an_unknown_dep_blocks_instead_of_skipping_and_is_not_a_failure():
     """A dep with no exit code is terminal but not failed (2026-12-14)."""
     first = row("dense-20261211-1200-0011")

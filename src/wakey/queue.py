@@ -21,11 +21,13 @@ from wakey.util import read_json, write_json
 QUEUE_DIR = "queue"
 PROJECTS_DIR = "projects"
 STATUSES = ("pending", "ready", "blocked", "launching", "running",
-            "done", "failed", "timed_out", "cancelled", "skipped", "unknown")
+            "done", "failed", "timed_out", "cancelled", "skipped", "unknown",
+            "launch_failed")
 ACTIVE = ("pending", "ready", "blocked", "launching", "running")
 # "unknown" ends a row that finished with no exit code anywhere (container gone,
 # no status-table row, no event); it is terminal but never a failure.
-TERMINAL = ("done", "failed", "timed_out", "cancelled", "skipped", "unknown")
+TERMINAL = ("done", "failed", "timed_out", "cancelled", "skipped", "unknown",
+            "launch_failed")
 LOG_MAX_BYTES = 20 * 1024 * 1024
 
 Shell = Callable[[str], "tuple[int, str, str]"]
@@ -392,7 +394,8 @@ def add_job(config: dict[str, Any], spec: dict[str, Any], preflight: dict[str, A
                 spec = {**spec, "chain": str(item["chain"])}
                 break
     failed = [dep for dep, item in dep_rows.items()
-              if item.get("status") in ("failed", "timed_out", "cancelled", "skipped")]
+              if item.get("status") in ("failed", "timed_out", "cancelled", "skipped",
+                                        "launch_failed")]
     unknown = [dep for dep, item in dep_rows.items()
                if item.get("status") == "unknown"]
     waiting = [dep for dep, item in dep_rows.items()
@@ -470,7 +473,7 @@ def chain_status(project_name: str, chain: str) -> dict[str, Any]:
         members.append({"job_id": job_id, "status": row.get("status", "missing"),
                         "name": row.get("name", "")})
     states = {member["status"] for member in members}
-    if states & {"failed", "timed_out"}:
+    if states & {"failed", "timed_out", "launch_failed"}:
         state_name = "failed"
     elif "cancelled" in states:
         state_name = "cancelled"

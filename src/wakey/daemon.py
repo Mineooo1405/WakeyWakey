@@ -46,7 +46,8 @@ SMOKE_WORKDIR = project.SMOKE_WORKDIR
 GPU_ENV_KEYS = ("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES")
 # "unknown" is terminal for a row whose exit code no source could supply; it is
 # not a failure and must not be counted as one.
-TERMINAL = ("done", "failed", "timed_out", "cancelled", "skipped", "unknown")
+TERMINAL = ("done", "failed", "timed_out", "cancelled", "skipped", "unknown",
+            "launch_failed")
 ACTIVE = ("launching", "running")
 SUMMARY_SECONDS = 3600.0
 
@@ -794,6 +795,8 @@ class Daemon:
         """Start one smoke container, or refuse and record why (AGENTS 6.4, 6.6)."""
         job = str(row.get("job_id") or "")
         name = str(row.get("name") or "")
+        if str(row.get("status")) in ACTIVE or str(row.get("status")) in TERMINAL:
+            return None
         family = self._row_family(row)
         gpus = [int(item) for item in (row.get("gpus") or [])]
         prefix = project.name_prefix(self.config)
@@ -833,9 +836,32 @@ class Daemon:
         if owner_label not in argv:
             return self._refuse(job, f"the argv lacks the {owner_label} label")
         script = " ".join(shlex.quote(part) for part in ["docker", *argv])
+        # A name conflict must never turn into permission to remove a container
+        # that existed before this launch attempt, even if it carries our labels.
+        probe_rc, _probe_out, _probe_err = self.shell(
+            "docker inspect -f '{{.Name}}' " + shlex.quote(container))
+        preexisting = probe_rc == 0
         rc, out, err = self.shell(script)
         if rc != 0:
-            return self._refuse(job, f"docker run failed: {(err or out).strip()[-200:]}")
+            detail = ((err or out).strip() or f"docker run exited {rc}")[-4000:]
+            cleanup = ("preexisting" if preexisting
+                       else self._remove_launch_container(row, container))
+            row.update({"status": "launch_failed", "ended_at": now, "container": container,
+                        "launched": False, "launch_exit_code": rc, "launch_error": detail,
+                        "launch_cleanup": cleanup,
+                        "reason": f"launch_failed: docker run exited {rc}: {detail}"})
+            row.setdefault("history", []).append(
+                {"at": queue.iso(now), "status": "launch_failed",
+                 "reason": f"docker run exited {rc}", "docker_rc": rc,
+                 "error": detail, "cleanup": cleanup, "container": container})
+            queue.write_row(row)
+            queue.append_log(self.project, "launch-failed", job=job, container=container,
+                             docker_rc=rc, error=detail, cleanup=cleanup,
+                             daemon=self.job_id, mode=self.mode)
+            guard.audit("launch-failed", f"job={job} container={container} docker_rc={rc} "
+                        f"cleanup={cleanup}")
+            self._emit_launch_failed(row, rc, detail, container, cleanup)
+            return None
         row.update({"status": "running", "started_at": now, "container": container,
                     "launched": True, "launched_by": self.job_id,
                     "reason": "launched by the queue (smoke-only)"})
@@ -887,6 +913,40 @@ class Daemon:
         queue.append_log(self.project, "remove", container=name, daemon=self.job_id)
         guard.audit("remove", f"container={name}")
         return True
+
+    def _remove_launch_container(self, row: dict[str, Any], name: str) -> str:
+        """Remove a failed launch's container only after checking our name and labels.
+
+        The caller has already checked that no container with this name existed
+        before ``docker run``.  A failed inspect means ``docker run`` created
+        nothing (for example a missing image), so there is nothing to remove.
+        Return ``removed``, ``absent``, or ``refused`` for the row's audit trail.
+        """
+        if not name.startswith(project.name_prefix(self.config) + SMOKE_JOB_PREFIX):
+            self._remove_refused(name, "name prefix")
+            return "refused"
+        rc, out, _err = self.shell(
+            "docker inspect -f '{{json .Config.Labels}}' " + shlex.quote(name))
+        if rc != 0:
+            return "absent"
+        try:
+            labels = json.loads((out or "").strip() or "{}")
+        except ValueError:
+            labels = None
+        expected = {"wakey.owner": str(self.config.get("owner") or ""),
+                    "wakey.project": self.project,
+                    "wakey.job": str(row.get("name") or "")}
+        if not isinstance(labels, dict) or any(
+                labels.get(key) != value for key, value in expected.items()):
+            self._remove_refused(name, f"failed-launch labels {labels!r}")
+            return "refused"
+        rc, out, err = self.shell("docker rm " + shlex.quote(name))
+        if rc != 0:
+            self._remove_refused(name, f"docker rm failed: {(err or out).strip()[-120:]}")
+            return "refused"
+        queue.append_log(self.project, "remove", container=name, daemon=self.job_id)
+        guard.audit("remove", f"container={name}")
+        return "removed"
 
     def _remove_refused(self, name: str, reason: str) -> None:
         queue.append_log(self.project, "remove-refused", container=name, reason=reason,
@@ -1165,6 +1225,24 @@ class Daemon:
                  "log_tail": scan[-20:], "log_scan": scan}
         if seq is not None:
             event["seq"] = seq
+        event["digest"] = digest.render_monitor_event(event)
+        self.emit(event)
+        return event
+
+    def _emit_launch_failed(self, row: dict[str, Any], rc: int, detail: str,
+                            container: str, cleanup: str) -> dict[str, Any]:
+        """Publish one immediate, never-held wake for a container Docker did not start."""
+        job = str(row.get("name") or "")
+        evidence = {"container": container, "docker_rc": rc, "error": detail,
+                    "cleanup": cleanup}
+        if cleanup == "preexisting":
+            evidence["preexisting"] = True
+        event = {"rule": "launch_failed", "label": "launch_failed",
+                 "job": job, "job_name": job,
+                 "target": str(self.config.get("target") or ""),
+                 "project": self.project, "monitor_id": self.job_id,
+                 "source": "docker run", "evidence": evidence,
+                 "log_tail": detail.splitlines()[-20:], "log_scan": []}
         event["digest"] = digest.render_monitor_event(event)
         self.emit(event)
         return event

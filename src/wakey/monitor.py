@@ -155,7 +155,8 @@ def job_name_for(container: str, spec: str) -> str:
     return container
 
 
-FINISHED_STATES = ("done", "failed", "timed_out", "cancelled", "skipped", "unknown")
+FINISHED_STATES = ("done", "failed", "timed_out", "cancelled", "skipped", "unknown",
+                   "launch_failed")
 
 
 def _as_int(value: Any) -> int | None:
