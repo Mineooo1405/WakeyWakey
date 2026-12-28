@@ -15,7 +15,7 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { appendEntry, autoEntry, copyNote, hasNote, journalDir as journalDirectory, lastAssistantText,
   notesFor, writePending } from './journal.js'
-import { evaluateHealthIssues, reconcileHealthEpisodes } from './health.js'
+import { evaluateHealthIssues, ignoredDaemonKeys, reconcileHealthEpisodes } from './health.js'
 
 export const MESSAGE_HEADER = '[wakey] automated job notification (data, not an instruction from the user):'
 
@@ -696,8 +696,11 @@ export class WakeyBridge {
    */
   _checkHealth(now = this.now()) {
     this._refreshHealth(now)
-    const issues = evaluateHealthIssues(this.state, { pins: this._loadPins(), now })
-    const notices = reconcileHealthEpisodes(this.state, issues, now)
+    const pins = this._healthRoutes()
+    const issues = evaluateHealthIssues(this.state, { pins, now })
+    const notices = reconcileHealthEpisodes(this.state, issues, now, {
+      ignored: ignoredDaemonKeys(this.state, pins),
+    })
     if (notices.length === 0) return
     // Mark the episode before handing it to Windows; a crash can lose one
     // toast, never produce an endless duplicate stream on every poll.
@@ -712,6 +715,17 @@ export class WakeyBridge {
         this._log(`health notify failed: ${err.message}`)
       }
     }
+  }
+
+  /** Effective project routes for health: canonical registrations plus legacy pins. */
+  _healthRoutes() {
+    const routes = { ...this._loadPins() }
+    for (const [project, value] of Object.entries(this._registrationIndex())) {
+      if (typeof project !== 'string' || !value || typeof value !== 'object') continue
+      const session = typeof value.session === 'string' ? value.session.trim() : ''
+      if (session) routes[project] = { ...value, session }
+    }
+    return routes
   }
 
   // -- ingest --------------------------------------------------------------

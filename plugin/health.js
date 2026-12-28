@@ -25,6 +25,23 @@ function pinSession(value) {
 }
 
 /**
+ * Planned stops for projects with no registered route are deliberately
+ * retired, not unhealthy. Keep this key set separate from issues so closing
+ * an old episode for that state is silent (retirement is not a recovery).
+ */
+export function ignoredDaemonKeys(state, pins = {}) {
+  const ignored = new Set()
+  const health = state && state.health && typeof state.health === 'object' ? state.health : {}
+  const daemons = health.daemons && typeof health.daemons === 'object' ? health.daemons : {}
+  for (const [project, daemon] of Object.entries(daemons)) {
+    if (!daemon || typeof daemon !== 'object') continue
+    const stopped = String(daemon.status ?? '').trim().toLowerCase() === 'stopped'
+    if (stopped && !pinSession(pins && pins[project])) ignored.add(`daemon:${project}`)
+  }
+  return ignored
+}
+
+/**
  * Derive the three notification conditions from persisted plugin telemetry.
  * The returned map is keyed by stable episode identity.
  */
@@ -32,8 +49,10 @@ export function evaluateHealthIssues(state, { pins = {}, now = Date.now(), stale
   const issues = {}
   const health = state && state.health && typeof state.health === 'object' ? state.health : {}
   const daemons = health.daemons && typeof health.daemons === 'object' ? health.daemons : {}
+  const ignored = ignoredDaemonKeys(state, pins)
   for (const [project, daemon] of Object.entries(daemons)) {
     if (!daemon || typeof daemon !== 'object') continue
+    if (ignored.has(`daemon:${project}`)) continue
     const last = Number(daemon.last_tick_at)
     const age = Number.isFinite(last) ? Math.max(0, now - last) : Infinity
     if (age <= staleMs) continue
@@ -106,7 +125,7 @@ export function evaluateHealthIssues(state, { pins = {}, now = Date.now(), stale
  * Persist one episode per condition. Return the active notice when an episode
  * opens and one recovery notice when it closes; all other ticks return none.
  */
-export function reconcileHealthEpisodes(state, issues, now = Date.now()) {
+export function reconcileHealthEpisodes(state, issues, now = Date.now(), { ignored = new Set() } = {}) {
   if (!state.health || typeof state.health !== 'object') state.health = {}
   const health = state.health
   if (!health.episodes || typeof health.episodes !== 'object' || Array.isArray(health.episodes)) {
@@ -126,6 +145,7 @@ export function reconcileHealthEpisodes(state, issues, now = Date.now()) {
     if (issues && issues[key]) continue
     const episode = episodes[key]
     delete episodes[key]
+    if (ignored && ignored.has(key)) continue
     notifications.push({
       key, active: false, title: 'WakeyWakey health recovered',
       body: episode.recovery || `${episode.kind || 'condition'} recovered`,

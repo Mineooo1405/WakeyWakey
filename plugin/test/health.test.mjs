@@ -9,7 +9,7 @@ import { EventEmitter } from 'node:events'
 import { WakeyBridge } from '../wakey-bridge.js'
 import { RemoteStreams } from '../remotes.js'
 import {
-  HEALTH_STALE_MS, evaluateHealthIssues, formatAge, reconcileHealthEpisodes,
+  HEALTH_STALE_MS, evaluateHealthIssues, formatAge, ignoredDaemonKeys, reconcileHealthEpisodes,
 } from '../health.js'
 import { showWindowsToast, toastScript, toastXml } from '../notify.js'
 
@@ -94,6 +94,100 @@ test('workspace-pending wakes count when the pinned session is offline', () => {
   }
   const issues = evaluateHealthIssues(state, { pins: { dense: 'offline-pin' }, now: NOW })
   assert.equal(issues['pending:dense'].count, 1)
+})
+
+test('a planned stop without a route is ignored; a route or a crash still reports a problem', () => {
+  const stale = NOW - HEALTH_STALE_MS - 1
+  const state = {
+    health: {
+      daemons: {
+        dense: { pid_alive: false, status: 'stopped', last_tick_at: stale },
+      },
+    },
+  }
+  assert.equal(evaluateHealthIssues(state, { pins: {}, now: NOW })['daemon:dense'], undefined)
+  assert.ok(evaluateHealthIssues(state, {
+    pins: { dense: { session: 'dense-live' } }, now: NOW,
+  })['daemon:dense'])
+  assert.deepEqual([...ignoredDaemonKeys(state, {})], ['daemon:dense'])
+  assert.equal(ignoredDaemonKeys(state, { dense: 'dense-live' }).size, 0)
+
+  state.health.daemons.dense.status = 'running' // crashed: pid gone, not a planned stop
+  const crashed = evaluateHealthIssues(state, { pins: {}, now: NOW })['daemon:dense']
+  assert.ok(crashed)
+  assert.match(crashed.body, /daemon dense tick is stale/)
+})
+
+test('retiring a stopped daemon closes its old episode silently, without recovery', () => {
+  const state = {
+    health: {
+      daemons: {
+        dense: { pid_alive: false, status: 'stopped', last_tick_at: NOW - HEALTH_STALE_MS - 1 },
+      },
+      episodes: { 'daemon:dense': { since: NOW - 60_000, kind: 'daemon', project: 'dense',
+        recovery: 'daemon dense recovered: tick is fresh again' } },
+    },
+  }
+  const issues = evaluateHealthIssues(state, { pins: {}, now: NOW })
+  const ignored = ignoredDaemonKeys(state, {})
+  assert.deepEqual(reconcileHealthEpisodes(state, issues, NOW, { ignored }), [])
+  assert.deepEqual(state.health.episodes, {})
+  assert.deepEqual(reconcileHealthEpisodes(state, issues, NOW + 1000, { ignored }), [])
+})
+
+test('bridge pump silently clears a retired dense episode and does not toast', () => {
+  const home = tmpHome()
+  let now = NOW
+  writeState(home, {
+    health: {
+      updatedAt: now,
+      daemons: {
+        dense: { pid_alive: false, status: 'stopped', last_tick_at: now - HEALTH_STALE_MS - 1 },
+      },
+      streams: {},
+      episodes: {
+        'daemon:dense': { since: now - 60_000, kind: 'daemon', project: 'dense',
+          recovery: 'daemon dense recovered: tick is fresh again' },
+      },
+    },
+    liveSessions: [], pending: {}, workspacePending: [], held: {},
+  })
+  const notices = []
+  const bridge = new WakeyBridge({
+    home, getAgent: () => undefined, now: () => now,
+    notify: (note) => notices.push(note),
+  })
+  bridge.pump()
+  assert.deepEqual(notices, [])
+  assert.deepEqual(bridge.state.health.episodes, {})
+  assert.equal(readState(home).health.episodes['daemon:dense'], undefined)
+  bridge.stop()
+})
+
+test('a canonical registration keeps a stopped daemon unhealthy even without the pin mirror', () => {
+  const home = tmpHome()
+  const now = NOW
+  writeState(home, {
+    health: {
+      updatedAt: now, streams: {}, episodes: {},
+      daemons: {
+        dense: { pid_alive: false, status: 'stopped', last_tick_at: now - HEALTH_STALE_MS - 1 },
+      },
+    },
+    liveSessions: [], pending: {}, workspacePending: [], held: {},
+  })
+  fs.writeFileSync(path.join(home, 'registrations.json'), JSON.stringify({
+    dense: { session: 'session-dense', workspace: 'D:\\workspace\\DenseAnalysis' },
+  }))
+  const notices = []
+  const bridge = new WakeyBridge({
+    home, getAgent: () => undefined, now: () => now,
+    notify: (note) => notices.push(note),
+  })
+  bridge.pump()
+  assert.equal(notices.length, 1)
+  assert.match(notices[0].body, /daemon dense tick is stale/)
+  bridge.stop()
 })
 
 test('episode reconciliation opens once and closes once', () => {

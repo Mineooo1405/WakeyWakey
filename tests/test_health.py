@@ -72,6 +72,37 @@ def test_health_names_each_problem_and_still_reports_the_metrics():
     assert "stream=lab:disconnected,data_age=13m20s" in line
 
 
+def test_health_ignores_a_planned_stop_after_its_route_is_removed():
+    data = _healthy()
+    data["health"]["daemons"]["dense"].update(
+        {"pid_alive": False, "status": "stopped", "last_tick_at": NOW - 700_000})
+    report = health.assess(data, {}, _remotes(), now_ms=NOW)
+    assert report.ok
+    assert "daemon=dense:retired" in report.line()
+    assert "not alive" not in report.line()
+    assert "tick is stale" not in report.line()
+
+
+def test_health_still_flags_a_planned_stop_when_its_route_is_registered():
+    data = _healthy()
+    data["health"]["daemons"]["dense"].update(
+        {"pid_alive": False, "status": "stopped", "last_tick_at": NOW - 5_000})
+    report = health.assess(data, _pins(), _remotes(), now_ms=NOW)
+    assert not report.ok
+    assert "daemon dense: not alive" in report.line()
+    assert "daemon=dense:stopped" in report.line()
+
+
+def test_health_still_flags_a_crashed_daemon_without_a_route():
+    data = _healthy()
+    data["health"]["daemons"]["dense"].update(
+        {"pid_alive": False, "status": "running", "last_tick_at": NOW - 5_000})
+    report = health.assess(data, {}, _remotes(), now_ms=NOW)
+    assert not report.ok
+    assert "daemon dense: not alive" in report.line()
+    assert "daemon=dense:dead" in report.line()
+
+
 def test_health_flags_a_wrong_workspace_pin_and_missing_telemetry():
     data = _healthy()
     data["liveSessions"][0]["cwd"] = "D:\\WakeyWakey"

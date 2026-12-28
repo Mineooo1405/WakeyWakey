@@ -149,10 +149,17 @@ def assess(
     else:
         for project, raw in sorted(daemons.items()):
             row = _mapping(raw)
+            status = str(row.get("status") or "").strip().lower()
+            # A planned stop is not a failure once the project has no route.
+            # Keep a stopped daemon with a route, any crash, and all untracked
+            # states in the normal health checks.
+            if status == "stopped" and project not in pins_map:
+                metrics.append(f"daemon={project}:retired")
+                continue
             last_tick = _ms(row.get("last_tick_at"))
             age = max(0.0, (stamp - last_tick) / 1000.0) if last_tick is not None else None
-            alive = row.get("pid_alive") is True and str(row.get("status") or "") != "stopped"
-            state = "alive" if alive else ("stopped" if str(row.get("status") or "") == "stopped" else "dead")
+            alive = row.get("pid_alive") is True and status != "stopped"
+            state = "alive" if alive else ("stopped" if status == "stopped" else "dead")
             metrics.append(f"daemon={project}:{state},tick_age={format_age(age)}")
             if not alive:
                 problems.append(f"daemon {project}: not alive")
