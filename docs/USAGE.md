@@ -475,6 +475,19 @@ check), the stop path for real jobs, and a real-job wake end to end. `wakey daem
   preferred to poll wall time when present. The poll only bounds detection/delivery latency
   (for example M06's checkpoint is emitted by the worker at ~24–25 s and observed by the next
   10 s poll); it is not added to the job's reported duration.
+- A row's `ended_at` is also the container's endpoint, not the poll timestamp: Docker
+  `FinishedAt` first, else the `die` event time, else the status-table time or observing tick
+  as the last fallbacks. A job that exits between polls therefore has the same endpoint in its
+  row, event evidence and duration, even when the daemon notices it one tick later.
+- A daemon-launched row stays on the daemon's archive-and-remove path even after the monitor
+  has seen it run across several polls. The monitor still tracks the container for
+  `queue_empty`, but does not publish an earlier `container_exited` without the saved logs.
+  The daemon publishes the one exit only after saving stdout/stderr, and removes the container
+  only if that save succeeded.
+- Without an external watcher, the monitor counts **every matching project-prefix container**
+  as the queue. Any one running resets the `queue_empty` timer; the rule fires once only after
+  the last one has ended and the full `empty_min` has elapsed. An external watcher keeps its
+  job-scoped rule, so a hand-run container outside its launch log still does not count.
 - At `poll: 10`, a job wake arrives within about 25 s of the event (including delivery).
   A container launched by the daemon is removed only after its full stdout and stderr have
   been saved, each capped at the newest 1 MiB, under
@@ -1385,9 +1398,9 @@ measured results. “Wake” is an active project wake delivered to the named li
 | M04 | `smoke_m04_exit137`, <1 s | A: `container_exited` / `killed` | body <1 s; wake within ~25 s after exit | real child SIGKILL, parent exit 137, Docker `OOMKilled=false`; label `killed`, not unknown/oom; held unchanged |
 | M05 | `smoke_m05_nan`, ~8 s | A: `container_exited` / `nan_loss` | body ~8–9 s; wake within ~25 s after exit | final loss `nan`, exit 2, no `early_error`; held unchanged |
 | M06 | `probe_progress`, adopted, ~101 s | A: `progress_check` with progress/ETA digest; then `container_exited` / `completed` with too-fast note | step 25 at ~24–25 s; exit ~101 s; each wake within ~25 s after its event | real daemon checkpoint at 25%, exit 0, ~101 s is under 10% of 31 min (186 s); note says finished in 2 min, expected ~31 min; **both delivered, neither held** |
-| M07 | `smoke_m07_silent`, ~45 s | A: one `log_silent` wake for `smoke_m07_silent` carrying held M01; terminal success clean and held | silence 30 s detected ~30–40 s; exit ~45 s; held seen within ~25 s after exit | one `log_silent` wake (threshold 30 s) carries the project job name and the held M01 table; exit 0 terminal is held, no too-fast/eta note; held now M01+M07 |
+| M07 | `smoke_m07_silent`, ~45 s | A: one `log_silent` wake for `smoke_m07_silent` carrying held M01; terminal success clean and held | silence 30 s detected ~30–40 s; exit ~45 s; held seen within ~25 s after exit | one `log_silent` wake (threshold 30 s) carries the project job name and the held M01 table; exit 0 terminal is held, no too-fast/eta note; held now M01+M07; one `container_exited`, full stdout/stderr saved under the row's `container-logs` and its path in the digest |
 | M10 | B registers for mock; lower hold deadline | B: jobless `held` table | policy bump; delivery ≤ ~15 s | only the registration handoff; B owns route, one held wake lists exactly M01 and M07, reset deadline 120; A only informational `session_replaced`, no job wake |
-| M14 | `smoke_m14_restart_fail`, ~25 s; stop A, then one B daemon start | B: one `container_exited` / `exception` | launch poll ≤10 s + linger ~25 s + stop/check + first B tick ≤10 s + delivery ≤25 s; ≤ ~85 s | job visibly running when A stopped; exit1 while no daemon; B id differs; exactly one exception after reconcile; no early_error/log_silent/daemon_dead, no duplicate |
+| M14 | `smoke_m14_restart_fail`, ~25 s; stop A, then one B daemon start | B: one `container_exited` / `exception` | launch poll ≤10 s + linger ~25 s + stop/check + first B tick ≤10 s + delivery ≤25 s; ≤ ~85 s | job visibly running when A stopped; exit1 while no daemon; B id differs; exactly one exception after reconcile; no early_error/log_silent/daemon_dead, no duplicate; row `ended_at` is Docker `FinishedAt`, not B's later reconcile poll |
 | M12 | clean `smoke_m12_heldok` ~8 s, then failing `smoke_m12_fail` ~1 s | B: none at success; one `container_exited` / `exception` for fail carrying the held table | success ~8–9 s; fail ~1 s; combined ≤ ~30 s plus polls | success journaled/held and no active wake; failure wake includes one held success row and clears held; no separate held wake or duplicate |
 | M13 | clean `smoke_m13_restart_hold` ~8 s; operator app quit/reopen while held | none during restart; B: one jobless `held` release after deadline lowered | job ~8–9 s; operator downtime <120 s; release ≤ ~15 s | registration/held survive on disk; reopen still shows one held row; exactly one held wake containing only it; no replay; reset120 |
 | M11 | clean `smoke_m11_drain` ~8 s; idle until no containers 120 s | none at success; one jobless `queue_empty` wake carrying M11 held row | body ~8–9 s + >120 s idle + detection/delivery within ~25 s after the threshold; ≤ ~170 s | one drain only, table names M11 and only it, held empty; queue_empty not repeated while idle |

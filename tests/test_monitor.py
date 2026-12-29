@@ -276,6 +276,56 @@ def test_queue_empty_refires_after_a_watcher_launched_container(tmp_path) -> Non
     assert emitted[1]["idle_min"] >= 10.0
 
 
+def test_queue_empty_without_external_watcher_counts_all_project_containers() -> None:
+    """Mock has no external watcher: its own daemon-launched containers are the queue."""
+    docker = FakeDocker()
+    clock = Clock()
+    emitted: list = []
+    rules = _quiet_rules(queue_empty={"enabled": True, "empty_min": 10})
+    mon = make_monitor(docker, clock, emitted, rules=rules)
+    docker.logs = lambda name, argv: line_at(BASE, "running")
+
+    clock.now = BASE
+    mon.tick()
+    docker.names = ["da_any_job"]
+    docker.inspect["da_any_job"] = inspect_line(cid="cid-any")
+    clock.now = BASE + 60
+    mon.tick()
+    clock.now = BASE + 3600
+    mon.tick()
+    assert [event["rule"] for event in emitted] == [], (
+        "the empty timer must stay reset while any matching container runs")
+
+    docker.names = []
+    clock.now = BASE + 3610
+    mon.tick()
+    clock.now = BASE + 4209.9
+    mon.tick()
+    assert emitted == [], "ten empty minutes start when the last container ended"
+    clock.now = BASE + 4210
+    mon.tick()
+    assert [event["rule"] for event in emitted] == ["queue_empty"]
+    assert emitted[0]["idle_min"] == pytest.approx(10.0, abs=0.1)
+
+    docker.names = ["da_next_job"]
+    docker.inspect["da_next_job"] = inspect_line(cid="cid-next")
+    clock.now = BASE + 4220
+    mon.tick()
+    clock.now = BASE + 4500
+    mon.tick()
+    assert len(emitted) == 1, "a new matching container ends the empty episode"
+
+    docker.names = []
+    clock.now = BASE + 4510
+    mon.tick()
+    clock.now = BASE + 5109.9
+    mon.tick()
+    assert len(emitted) == 1
+    clock.now = BASE + 5110
+    mon.tick()
+    assert [event["rule"] for event in emitted] == ["queue_empty", "queue_empty"]
+
+
 def test_queue_empty_refire_gate_uses_the_drained_marker_mtime(tmp_path) -> None:
     marker = tmp_path / "watcher.drained"
     _write_at(marker, BASE)

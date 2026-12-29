@@ -1673,6 +1673,61 @@ def test_real_mock_exception_uses_stderr_and_is_labelled_and_shown(tmp_path):
     assert logs_at < rm_at
 
 
+def test_a_long_launched_job_is_archived_and_removed_once_before_its_wake():
+    """M07 r3: after two monitor ticks the exit path still saves both logs."""
+    cfg = config()
+    events: list[dict] = []
+    shell = SmokeShell()
+    docker = FakeDocker()
+    clock = [1_790_000_000.0]
+    inst = daemon.Daemon("dense", cfg, {"rules": {}, "poll": 10}, job_id="d-test",
+                         runner=docker, shell=shell, read_text=lambda path: None,
+                         emit=events.append, clock=lambda: clock[0],
+                         sleep=lambda seconds: None, mode="smoke-only")
+    item = queue_row("smoke_long", submitted_at="2026-12-14T04:36:02Z")
+    decisions = inst.tick()
+    assert [d["action"] for d in decisions if d["job"] == item["job_id"]] == ["launch"]
+    name = "da_smoke_long"
+    started = clock[0]
+    docker.names = [name]
+    docker.inspect[name] = inspect_line(running=True, started=monitor.iso_utc(started))
+
+    clock[0] += 10.0
+    inst.tick()
+    assert inst.monitor.state.running == [name], "the monitor saw the running container"
+    assert queue.read_row("dense", item["job_id"])["status"] == "running"
+
+    finished = started + 25.0
+    shell.containers[name] = {
+        "Running": False, "ExitCode": 7,
+        "StartedAt": monitor.iso_utc(started),
+        "FinishedAt": monitor.iso_utc(finished),
+    }
+    shell.logs[name] = "worker stdout\n"
+    shell.log_errors[name] = "worker stderr\n"
+    docker.names = []
+    docker.inspect[name] = inspect_line(
+        running=False, exit_code=7, started=monitor.iso_utc(started),
+        finished=monitor.iso_utc(finished))
+    clock[0] = started + 31.33
+    inst.tick()
+
+    exited = [event for event in events if event.get("rule") == "container_exited"]
+    assert len(exited) == 1
+    event = exited[0]
+    saved = queue.read_row("dense", item["job_id"])
+    assert saved["status"] == "failed" and saved["exit_code"] == 7
+    assert saved["duration_s"] == pytest.approx(25.0)
+    assert saved["ended_at"] == pytest.approx(finished)
+    logs = saved["container_logs"]
+    assert Path(logs["logs_stdout"]).read_text(encoding="utf-8") == "worker stdout\n"
+    assert Path(logs["logs_stderr"]).read_text(encoding="utf-8") == "worker stderr\n"
+    assert event["evidence"]["logs_dir"] == logs["logs_dir"]
+    assert event["evidence"]["ended_at"] == pytest.approx(finished)
+    assert logs["logs_dir"] in event["digest"]
+    assert shell.removed == [name], "the archive path removes the container once"
+
+
 def test_real_mock_nan_output_is_labeled_nan_loss(tmp_path):
     """M05: a standard WAKEY loss=nan line must not end as unknown_failure."""
     output = _scenario_output("nan")
@@ -1769,6 +1824,7 @@ def test_a_one_second_launched_job_seen_at_poll_ten_keeps_docker_duration(tmp_pa
     saved = queue.read_row("dense", item["job_id"])
     event = events[0]
     assert saved["duration_s"] == pytest.approx(1.0)
+    assert saved["ended_at"] == pytest.approx(tick + 1.0)
     assert event["evidence"]["duration_s"] == saved["duration_s"]
     assert "[wakey] finished in 0 min, expected ~1 min" in event["digest"]
 
@@ -1793,6 +1849,7 @@ def test_launched_container_gone_uses_die_event_time_for_duration(tmp_path):
     saved = queue.read_row("dense", item["job_id"])
     event = events[0]
     assert saved["duration_s"] == pytest.approx(1.25)
+    assert saved["ended_at"] == pytest.approx(tick + 1.25)
     assert event["evidence"]["duration_s"] == saved["duration_s"]
     assert event["source"].startswith("docker events die")
     assert "[wakey] finished in 0 min, expected ~1 min" in event["digest"]
@@ -1814,11 +1871,12 @@ def test_tsv_fallback_duration_is_not_the_tick_elapsed():
     inst = make(config())
     table = {"job": {"job": "job", "exit": "0", "state": "done",
                      "duration_s": "60"}}
-    exit_code, state_text, _source, duration = inst._exit_info(
+    exit_code, state_text, _source, duration, ended_at = inst._exit_info(
         "da_job", "job", table, None, started_at=1_790_000_000.0,
         now=1_790_000_600.0)
     assert exit_code == 0 and state_text == "done"
     assert duration == pytest.approx(60.0)
+    assert ended_at == pytest.approx(1_790_000_600.0)
 
 
 def test_adopted_too_fast_wake_carries_duration_and_expectation(tmp_path):

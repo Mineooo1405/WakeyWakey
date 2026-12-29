@@ -193,7 +193,8 @@ class Daemon:
         self.poll = float(rules_cfg.get("poll") or 60)
         self.monitor = monitor.Monitor(rules_cfg, self.job_id, runner=self.runner,
                                        emit=self.emit, clock=self.clock, sleep=self.sleep,
-                                       die=lambda name: self.state.die.get(name))
+                                       die=lambda name: self.state.die.get(name),
+                                       skip_exit=self._launched_by_daemon)
         self.reconciled = False
         self.since: float | None = None
         # The docker-events cursor, the last-seen containers and the exits
@@ -997,6 +998,13 @@ class Daemon:
                 "logs_stderr": str(targets["logs_stderr"]),
                 **({"logs_truncated": True} if truncated else {})}
 
+    def _launched_by_daemon(self, name: str) -> bool:
+        """An active row this daemon launched owns its archive-then-close path."""
+        return any(
+            str(row.get("status")) in ACTIVE and row.get("launched")
+            and str(row.get("container") or "") == name
+            for row in queue.all_rows(self.project))
+
     def _close_launched(self, now: float) -> None:
         """Close and remove the smoke containers this daemon launched."""
         for row in queue.all_rows(self.project):
@@ -1014,7 +1022,9 @@ class Daemon:
                 self._close_row(row, now, resolved["exit_code"], resolved["state"],
                                 resolved["source"], name, emit=True,
                                 label=resolved["label"],
-                                duration=resolved["duration_s"])
+                                duration=resolved["duration_s"],
+                                ended_at=resolved["ended_at"])
+                self._mark_delivered(str(row.get("name") or ""), name)
                 continue
             if state_now.get("Running"):
                 continue
@@ -1050,7 +1060,9 @@ class Daemon:
             self._close_row(row, now, resolved["exit_code"], resolved["state"],
                             resolved["source"], name, emit=True,
                             label=resolved["label"],
-                            duration=resolved["duration_s"], scan=scan)
+                            duration=resolved["duration_s"], scan=scan,
+                            ended_at=resolved["ended_at"])
+            self._mark_delivered(str(row.get("name") or ""), name)
             if archive.get("logs_error"):
                 self._remove_refused(name, "container logs were not saved: "
                                      + str(archive["logs_error"]))
@@ -1093,15 +1105,16 @@ class Daemon:
         for name in finished:
             job = project.job_from_container(self.config, name)
             row = by_container.get(name) or (by_job.get(job) if job else None)
-            if row is None or str(row.get("status")) not in ACTIVE:
+            if (row is None or str(row.get("status")) not in ACTIVE
+                    or row.get("launched")):
                 continue
             event = exited.get(name) or {}
-            exit_code, state_text, source, duration = self._exit_info(
+            exit_code, state_text, source, duration, ended_at = self._exit_info(
                 name, str(row.get("name") or job or ""), table, event or None,
                 started_at=row.get("started_at"), now=now)
             self._close_row(row, now, exit_code, state_text, source, name,
                             duration=duration, seq=event.get("seq"),
-                            label=event.get("label"))
+                            label=event.get("label"), ended_at=ended_at)
             closed.add(str(row.get("job_id") or ""))
             self._mark_delivered(str(row.get("name") or job or ""), name)
 
@@ -1114,18 +1127,19 @@ class Daemon:
             if not name or name in current:
                 continue
             event = exited.get(name) or {}
-            exit_code, state_text, source, duration = self._exit_info(
+            exit_code, state_text, source, duration, ended_at = self._exit_info(
                 name, str(row.get("name") or ""), table, event or None,
                 started_at=row.get("started_at"), now=now)
             self._close_row(row, now, exit_code, state_text, source, name,
                             duration=duration, seq=event.get("seq"),
-                            label=event.get("label"))
+                            label=event.get("label"), ended_at=ended_at)
             self._mark_delivered(str(row.get("name") or ""), name)
 
     def _exit_info(self, name: str, job: str, table: dict[str, dict[str, str]],
                    event: dict[str, Any] | None, *,
                    started_at: Any = None,
-                   now: float | None = None) -> tuple[int | None, str, str, float | None]:
+                   now: float | None = None
+                   ) -> tuple[int | None, str, str, float | None, float | None]:
         """Exit code, status text and source for a container that is gone.
 
         Delegates to :func:`monitor.resolve_finished` so the row uses the same
@@ -1152,7 +1166,7 @@ class Daemon:
         if state_text == "removed":
             state_text = "unknown"
         return (resolved["exit_code"], state_text, resolved["source"],
-                resolved["duration_s"])
+                resolved["duration_s"], resolved["ended_at"])
 
     def _read_die_events(self, now: float) -> None:
         """Record exit codes from ``docker events … die`` for our containers only.
@@ -1227,7 +1241,8 @@ class Daemon:
                    state_text: str, source: str, container: str,
                    emit: bool = False, duration: float | None = None,
                    label: str | None = None, seq: int | None = None,
-                   scan: list[str] | None = None) -> dict[str, Any] | None:
+                   scan: list[str] | None = None,
+                   ended_at: float | None = None) -> dict[str, Any] | None:
         if exit_code is None and state_text in ("unknown", "removed"):
             status = "unknown"
         else:
@@ -1239,7 +1254,7 @@ class Daemon:
                              f"no exit code ({source})")
         else:
             row["reason"] = f"{status}: container {container or '?'} gone ({source})"
-        row["ended_at"] = now
+        row["ended_at"] = ended_at if ended_at is not None else now
         # The wake carried these from the start; the row kept neither, so a job
         # could not be inspected after the container was removed (2026-12-14).
         row["exit_code"] = exit_code
@@ -1300,6 +1315,8 @@ class Daemon:
         duration = row.get("duration_s")
         if duration is not None:
             evidence["duration_s"] = duration
+        if row.get("ended_at") is not None:
+            evidence["ended_at"] = row["ended_at"]
         expect = row.get("expect_min")
         if not expect:
             expect = self._family_expect_min(self._row_family(row))
@@ -1457,7 +1474,7 @@ class Daemon:
             if row is not None:
                 self._close_row(row, now, resolved["exit_code"], resolved["state"],
                                 resolved["source"], container, duration=resolved["duration_s"],
-                                label=resolved["label"])
+                                label=resolved["label"], ended_at=resolved["ended_at"])
                 row["correction_of"] = entry.get("seq")
                 queue.write_row(row)
         self._save_pending(keep)
