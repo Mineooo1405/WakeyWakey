@@ -438,7 +438,7 @@ local file whenever you edit it.
 | mode | what it does | status |
 | --- | --- | --- |
 | `--shadow` | decides, mirrors the watcher's plan as shadow rows, records `would_launch` / `would_wait`, adopts running `da_*` containers, writes a heartbeat; launches nothing | working |
-| `--mode smoke-only` | the same, plus it may launch rows of family `smoke` only (`sh -c 'sleep 30'` style checks), close them, remove the container and publish `container_exited` | limited (see below) |
+| `--mode smoke-only` | the same, plus it may launch rows of family `smoke` only (`sh -c 'sleep 30'` style checks), close them, save their logs, then remove the container and publish `container_exited` | limited (see below) |
 | live / owner | launches real job families on cards it decided are free | planned — there is no launch path for non-smoke families and the daemon's `migration.mode` value `owner` is only validated, not reachable from the CLI |
 
 What is missing before live: the GPU launch path (image, mounts, `--gpus '"device=…"'`, plan
@@ -475,6 +475,17 @@ check), the stop path for real jobs, and a real-job wake end to end. `wakey daem
   preferred to poll wall time when present. The poll only bounds detection/delivery latency
   (for example M06's checkpoint is emitted by the worker at ~24–25 s and observed by the next
   10 s poll); it is not added to the job's reported duration.
+- At `poll: 10`, a job wake arrives within about 25 s of the event (including delivery).
+  A container launched by the daemon is removed only after its full stdout and stderr have
+  been saved, each capped at the newest 1 MiB, under
+  `<WAKEY_HOME>/jobs/<row job_id>/container-logs/` (`stdout.log`, `stderr.log`). The digest
+  evidence shows `logs_dir`, `logs_stdout`, `logs_stderr` and `logs_truncated` when clipped.
+  If saving fails the digest shows `logs_error`, the row still closes and wakes, and the
+  container is deliberately not removed.
+- Health/event rules carry the project job name on the event (`job` and `job_name`), not
+  only the container or daemon id. `progress_check` sends its rendered digest, and
+  `log_silent` and the other per-job monitor rules resolve the name by stripping the
+  project's container prefix. Pass that `job:` value to `wakey_note`.
 - The existing optional rules are implemented: `log_silent` (`monitor.py:1125-1149`, CPU log
   activity), `eta_exceeded` (`monitor.py:1151-1180`, actual Docker start time), and
   `results_ready` (`monitor.py:1673-1692`, host-side glob). They are off in the generic
@@ -725,7 +736,8 @@ to its own live id and current registration.
 
 ### The loop
 
-1. Wake arrives: `[wakey] <rule> <job>: <essentials>` plus the digest.
+1. Wake arrives (within about 25 s at `poll: 10`): `[wakey] <rule> <job>: <essentials>` plus
+   the digest and, for an active wake while other successes are held, their table.
 2. Act on the digest (status, label, error line, hint, last log lines). Open the full log only if
    the digest is not enough.
 3. `wakey_note` once per woken job: result, decision, next step.
@@ -1368,17 +1380,17 @@ measured results. “Wake” is an active project wake delivered to the named li
 | --- | --- | --- | --- | --- |
 | M00 | `smoke_m00_missing_cmd`, argv `["wakey-m00-command-does-not-exist"]` on `python:latest` (no entrypoint; the argv replaces `CMD ["python3"]`) | A: one immediate `launch_failed` wake with the Docker exec error | docker run fails before a process starts; wake and `launch_failed` row ≤ ~11 s; two more poll intervals to confirm no retry | row is terminal `launch_failed` (not `ready`/`running`/`failed`), `launch_exit_code=127`, digest `[wakey] launch_failed mock_smoke_m00_missing_cmd: … executable file not found …`, delivered not held; Docker created then-failed container removed after exact name+owner+project+job checks; no retry, no extra wake, held unchanged |
 | M01 | `smoke_m01_ok`, ~8 s | none; clean success journaled/held | body ~8–9 s; held seen within ~20 s | exit 0, no warning, `held mock` lists only it, no active wake |
-| M02 | `smoke_m02_fast`, ~1 s | A: `container_exited` / `completed` with the too-fast pace note | body ~1 s; wake ≤ ~11 s | exit 0, duration below 6 s (10% of 1 min); note `finished in 0 min, expected ~1 min: check the job ran what was intended`; delivered, **not held**, held still only M01 |
-| M03 | `smoke_m03_exception`, ~1 s | A: `container_exited` / `exception` | body ~1 s; wake ≤ ~11 s | exit 1, RuntimeError traceback, no `early_error`, no extra held release |
-| M04 | `smoke_m04_exit137`, <1 s | A: `container_exited` / `killed` | body <1 s; wake ≤ ~11 s | real child SIGKILL, parent exit 137, Docker `OOMKilled=false`; label `killed`, not unknown/oom; held unchanged |
-| M05 | `smoke_m05_nan`, ~8 s | A: `container_exited` / `nan_loss` | body ~8–9 s; wake ≤ ~18 s | final loss `nan`, exit 2, no `early_error`; held unchanged |
-| M06 | `probe_progress`, adopted, ~101 s | A: `progress_check`; then `container_exited` / `completed` with too-fast note | step 25 at ~24–25 s; exit ~101 s; each wake ≤ ~10 s later | real daemon checkpoint at 25%, exit 0, ~101 s is under 10% of 31 min (186 s); note says finished in 2 min, expected ~31 min; **both delivered, neither held** |
-| M07 | `smoke_m07_silent`, ~45 s | A: `log_silent`; terminal success clean and held | silence 30 s detected ~30–40 s; exit ~45 s; held ≤ ~55 s | one `log_silent` wake (threshold 30 s), exit 0 terminal is held, no too-fast/eta note; held now M01+M07 |
+| M02 | `smoke_m02_fast`, ~1 s | A: `container_exited` / `completed` with the too-fast pace note; the wake also lists currently held M01 | body ~1 s; wake within ~25 s after exit | exit 0, duration below 6 s (10% of 1 min); note `finished in 0 min, expected ~1 min: check the job ran what was intended`; delivered, **not held**, held still only M01 (its row in the wake is informational, not a second release) |
+| M03 | `smoke_m03_exception`, ~1 s | A: `container_exited` / `exception` | body ~1 s; wake within ~25 s after exit | exit 1, digest shows the RuntimeError traceback from stderr, no `early_error`, no extra held release |
+| M04 | `smoke_m04_exit137`, <1 s | A: `container_exited` / `killed` | body <1 s; wake within ~25 s after exit | real child SIGKILL, parent exit 137, Docker `OOMKilled=false`; label `killed`, not unknown/oom; held unchanged |
+| M05 | `smoke_m05_nan`, ~8 s | A: `container_exited` / `nan_loss` | body ~8–9 s; wake within ~25 s after exit | final loss `nan`, exit 2, no `early_error`; held unchanged |
+| M06 | `probe_progress`, adopted, ~101 s | A: `progress_check` with progress/ETA digest; then `container_exited` / `completed` with too-fast note | step 25 at ~24–25 s; exit ~101 s; each wake within ~25 s after its event | real daemon checkpoint at 25%, exit 0, ~101 s is under 10% of 31 min (186 s); note says finished in 2 min, expected ~31 min; **both delivered, neither held** |
+| M07 | `smoke_m07_silent`, ~45 s | A: one `log_silent` wake for `smoke_m07_silent` carrying held M01; terminal success clean and held | silence 30 s detected ~30–40 s; exit ~45 s; held seen within ~25 s after exit | one `log_silent` wake (threshold 30 s) carries the project job name and the held M01 table; exit 0 terminal is held, no too-fast/eta note; held now M01+M07 |
 | M10 | B registers for mock; lower hold deadline | B: jobless `held` table | policy bump; delivery ≤ ~15 s | only the registration handoff; B owns route, one held wake lists exactly M01 and M07, reset deadline 120; A only informational `session_replaced`, no job wake |
-| M14 | `smoke_m14_restart_fail`, ~25 s; stop A, then one B daemon start | B: one `container_exited` / `exception` | launch poll ≤10 s + linger ~25 s + stop/check + first B tick ≤10 s; ≤ ~60 s | job visibly running when A stopped; exit1 while no daemon; B id differs; exactly one exception after reconcile; no early_error/log_silent/daemon_dead, no duplicate |
+| M14 | `smoke_m14_restart_fail`, ~25 s; stop A, then one B daemon start | B: one `container_exited` / `exception` | launch poll ≤10 s + linger ~25 s + stop/check + first B tick ≤10 s + delivery ≤25 s; ≤ ~85 s | job visibly running when A stopped; exit1 while no daemon; B id differs; exactly one exception after reconcile; no early_error/log_silent/daemon_dead, no duplicate |
 | M12 | clean `smoke_m12_heldok` ~8 s, then failing `smoke_m12_fail` ~1 s | B: none at success; one `container_exited` / `exception` for fail carrying the held table | success ~8–9 s; fail ~1 s; combined ≤ ~30 s plus polls | success journaled/held and no active wake; failure wake includes one held success row and clears held; no separate held wake or duplicate |
 | M13 | clean `smoke_m13_restart_hold` ~8 s; operator app quit/reopen while held | none during restart; B: one jobless `held` release after deadline lowered | job ~8–9 s; operator downtime <120 s; release ≤ ~15 s | registration/held survive on disk; reopen still shows one held row; exactly one held wake containing only it; no replay; reset120 |
-| M11 | clean `smoke_m11_drain` ~8 s; idle until no containers 120 s | none at success; one jobless `queue_empty` wake carrying M11 held row | body ~8–9 s + >120 s idle + poll/delivery ≤10 s; ≤ ~140–150 s | one drain only, table names M11 and only it, held empty; queue_empty not repeated while idle |
+| M11 | clean `smoke_m11_drain` ~8 s; idle until no containers 120 s | none at success; one jobless `queue_empty` wake carrying M11 held row | body ~8–9 s + >120 s idle + detection/delivery within ~25 s after the threshold; ≤ ~170 s | one drain only, table names M11 and only it, held empty; queue_empty not repeated while idle |
 | M15 | local isolated `WakeyBridge` with synthetic failing stream for 12 real minutes, then stable; `scripts/m15_fake_stream_toast.mjs`; no network/lab/job/real `.wakey` | none (two local Windows toasts only) | first toast just over 10 min; second at ~12 min; script exits 0 only for exactly two dispatched notices | one PROBLEM toast then one recovery toast in Win+N; log timestamps check the 10/12 min thresholds and no third notice; real `wakey health` and mock project are untouched |
 
 M08 and M09 are dropped from the live matrix. `monitor.py` already implements
@@ -1400,7 +1412,8 @@ changing a queue or restarting anything.
 ### j.5 Evidence and exit
 
 The fresh agent reports per row: job id, container name, status/exit code, wake seq and
-received/event time, digest label/first line, held before→after, and measured duration. Keep
+received/event time, digest label/first line, held before→after, measured duration, and the
+`logs_dir` shown by the digest before a launched container was removed. Keep
 raw logs, rows and containers for audit; never delete, prune or use `--rm`. DenseAnalysis
 remains on its pinned pyz and untouched. Final stopping of the mock daemon is a separate
 explicitly approved `remote daemon lab --project mock --stop <new id>`; no cleanup is

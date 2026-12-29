@@ -6,6 +6,8 @@ import json
 import os
 import shlex
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -118,6 +120,9 @@ class SmokeShell(FakeShell):
         self.owner: dict[str, str] = {}
         self.labels: dict[str, dict[str, str]] = {}
         self.removed: list[str] = []
+        self.logs: dict[str, str] = {}
+        self.log_errors: dict[str, str] = {}
+        self.log_failures: set[str] = set()
 
     def __call__(self, script: str) -> tuple[int, str, str]:
         if script.startswith("docker "):
@@ -156,12 +161,10 @@ class SmokeShell(FakeShell):
             name = parts[-1]
             if name not in self.containers:
                 return 1, "", f"Error: No such container: {name}"
-            return 0, "smoke line one\nsmoke line two\n", ""
-        if parts[:2] == ["docker", "logs"]:
-            name = parts[-1]
-            if name not in self.containers:
-                return 1, "", f"Error: No such container: {name}"
-            return 0, "smoke line one\nsmoke line two\n", ""
+            if name in self.log_failures:
+                return 1, "", "Error: log driver unavailable"
+            return (0, self.logs.get(name, "smoke line one\nsmoke line two\n"),
+                    self.log_errors.get(name, ""))
         if parts[:2] == ["docker", "rm"]:
             name = parts[2]
             self.removed.append(name)
@@ -1148,6 +1151,8 @@ def test_checkpoint_wakes_at_once_when_the_loss_is_nan(tmp_path):
     assert len(events) == 1
     assert events[0]["label"] == "nan_loss"
     assert events[0]["job_name"] == "e_both_s0"
+    assert events[0]["job"] == "e_both_s0"
+    assert events[0]["digest"].startswith("[wakey] nan_loss e_both_s0 at step 5.0:")
     assert events[0]["evidence"]["expect"] == "eval qf on 1e4"
     from wakey import digest
     head = digest.render_monitor_event({**events[0], "project": "dense"}).splitlines()[0]
@@ -1195,6 +1200,9 @@ def test_checkpoint_fires_at_the_family_fraction(tmp_path):
     assert len(events) == 1
     assert events[0]["evidence"]["percent"] == pytest.approx(10.07, rel=1e-3)
     assert events[0]["evidence"]["step"] == 151.0
+    assert events[0]["job"] == "e_both_s0" and events[0]["job_name"] == "e_both_s0"
+    assert events[0]["digest"].startswith("[wakey] progress_check e_both_s0:")
+    assert "job: e_both_s0" in events[0]["digest"]
 
 
 def test_an_adopted_job_takes_its_family_from_its_name():
@@ -1605,6 +1613,115 @@ def test_a_launched_smoke_exit_publishes_one_container_exited(tmp_path):
     assert event["evidence"]["source"] == "docker inspect"
     assert ["docker", "logs"] in [call.split()[:2] for call in shell.calls]
     assert shell.removed == ["da_smoke_c"]
+
+
+def _scenario_output(mode: str, *extra: str) -> subprocess.CompletedProcess:
+    script = Path(__file__).resolve().parents[1] / "scripts" / "mock_scenarios.py"
+    return subprocess.run(
+        [sys.executable, str(script), mode, "--steps", "8", "--step-seconds", "0",
+         "--linger-seconds", "0", *extra],
+        capture_output=True, text=True, timeout=15)
+
+
+def _launched_exit_for_output(name: str, output: subprocess.CompletedProcess):
+    """Close one real launched smoke row with the worker's separate streams."""
+    cfg = config()
+    events: list[dict] = []
+    shell = SmokeShell()
+    inst = daemon.Daemon("dense", cfg, {"rules": {}, "poll": 10}, job_id="d-test",
+                         runner=FakeDocker(), shell=shell, read_text=lambda path: None,
+                         emit=events.append, clock=daemon._wall_clock,
+                         sleep=lambda seconds: None, mode="smoke-only")
+    item = queue_row(name, submitted_at="2026-12-14T04:36:02Z")
+    item["expect_min"] = 1.0
+    queue.write_row(item)
+    tick = 1_790_000_000.0
+    inst._launch(item, tick)
+    container = f"da_{name}"
+    shell.containers[container] = {"Running": False, "ExitCode": output.returncode}
+    shell.logs[container] = output.stdout
+    shell.log_errors[container] = output.stderr
+    inst._close_launched(tick + 11.33)
+    return item, inst, shell, events
+
+
+def test_real_mock_exception_uses_stderr_and_is_labelled_and_shown(tmp_path):
+    """M03: the real worker prints its traceback on stderr; both channels count."""
+    output = _scenario_output("exception")
+    assert output.returncode == 1
+    assert "RuntimeError: mock_exception" not in output.stdout
+    assert "Traceback (most recent call last)" in output.stderr
+    assert "RuntimeError: mock_exception: deliberate failure" in output.stderr
+    item, _inst, shell, events = _launched_exit_for_output(
+        "smoke_exception_real", output)
+    event = events[0]
+    assert event["label"] == "exception"
+    assert event["digest"].startswith(
+        "[wakey] container_exited da_smoke_exception_real exit=1 [exception]:")
+    assert "RuntimeError: mock_exception: deliberate failure" in event["digest"]
+    logs = event["evidence"]
+    assert Path(logs["logs_stdout"]).read_text(encoding="utf-8") == output.stdout
+    assert Path(logs["logs_stderr"]).read_text(encoding="utf-8") == output.stderr
+    assert Path(logs["logs_dir"]) == state.job_dir(item["job_id"]) / "container-logs"
+    assert logs["logs_dir"] in event["digest"]
+    saved = queue.read_row("dense", item["job_id"])
+    assert saved["container_logs"] == {
+        key: logs[key] for key in ("logs_dir", "logs_stdout", "logs_stderr")}
+    assert shell.removed == ["da_smoke_exception_real"]
+    logs_at = next(i for i, call in enumerate(shell.calls) if call.startswith("docker logs"))
+    rm_at = next(i for i, call in enumerate(shell.calls) if call.startswith("docker rm"))
+    assert logs_at < rm_at
+
+
+def test_real_mock_nan_output_is_labeled_nan_loss(tmp_path):
+    """M05: a standard WAKEY loss=nan line must not end as unknown_failure."""
+    output = _scenario_output("nan")
+    assert output.returncode == 2
+    assert "WAKEY step=8 total=8 loss=nan" in output.stdout.splitlines()[-1]
+    _item, _inst, shell, events = _launched_exit_for_output("smoke_nan_real", output)
+    event = events[0]
+    assert event["label"] == "nan_loss"
+    assert "[nan_loss]" in event["digest"].splitlines()[0]
+    assert "loss=nan" in event["digest"]
+    assert shell.removed == ["da_smoke_nan_real"]
+
+
+def test_logs_are_truncated_to_the_newest_capped_bytes(tmp_path, monkeypatch):
+    monkeypatch.setattr(daemon, "CONTAINER_LOG_MAX_BYTES", 12)
+    out = "OLD-STDOUT-" + "o" * 30 + "TAIL"
+    err = "OLD-STDERR-" + "e" * 30 + "TRACE"
+    item, _inst, _shell, events = _launched_exit_for_output(
+        "smoke_big_logs", subprocess.CompletedProcess([], 3, out, err))
+    evidence = events[0]["evidence"]
+    assert evidence["logs_truncated"] is True
+    assert Path(evidence["logs_stdout"]).read_bytes() == out.encode()[-12:]
+    assert Path(evidence["logs_stderr"]).read_bytes() == err.encode()[-12:]
+    saved = queue.read_row("dense", item["job_id"])["container_logs"]
+    assert saved["logs_truncated"] is True
+    assert saved["logs_stdout"] == evidence["logs_stdout"]
+
+
+def test_a_failed_log_save_never_removes_the_container(tmp_path):
+    cfg = config()
+    events: list[dict] = []
+    shell = SmokeShell()
+    inst = daemon.Daemon("dense", cfg, {"rules": {}, "poll": 10}, job_id="d-test",
+                         runner=FakeDocker(), shell=shell, read_text=lambda path: None,
+                         emit=events.append, clock=daemon._wall_clock,
+                         sleep=lambda seconds: None, mode="smoke-only")
+    item = queue_row("smoke_no_archive", submitted_at="2026-12-14T04:36:02Z")
+    inst._launch(item, 1_790_000_000.0)
+    container = "da_smoke_no_archive"
+    shell.containers[container] = {"Running": False, "ExitCode": 2}
+    shell.log_failures.add(container)
+    inst._close_launched(1_790_000_010.0)
+    assert shell.removed == []
+    assert queue.read_row("dense", item["job_id"])["status"] == "failed"
+    assert len(events) == 1 and events[0]["rule"] == "container_exited"
+    assert "logs_error" in events[0]["evidence"]
+    assert "log driver unavailable" in events[0]["digest"]
+    assert "remove-refused" in log_actions()
+    assert not (state.job_dir(item["job_id"]) / "container-logs" / "stdout.log").exists()
 
 
 def test_launched_too_fast_wake_carries_duration_and_expectation(tmp_path):

@@ -50,6 +50,8 @@ TERMINAL = ("done", "failed", "timed_out", "cancelled", "skipped", "unknown",
             "launch_failed")
 ACTIVE = ("launching", "running")
 SUMMARY_SECONDS = 3600.0
+# Per-stream cap for the container logs kept in the job folder on the lab.
+CONTAINER_LOG_MAX_BYTES = 1024 * 1024
 
 
 class DaemonError(RuntimeError):
@@ -678,6 +680,7 @@ class Daemon:
                 "target": target,
                 "project": self.project,
                 "monitor_id": self.job_id,
+                "job": name,
                 "job_name": name,
                 "expect": checkpoint_one_line(row.get("expect")),
                 "evidence": {**summary, "job": name, "expect": checkpoint_one_line(
@@ -692,6 +695,7 @@ class Daemon:
                                  shadow=True, daemon=self.job_id)
                 self._log_skip(job, f"shadow: would_progress_check reason={kind}")
                 continue
+            event["digest"] = digest.render_monitor_event(event)
             self.emit(event)
             guard.audit("progress_check", f"job={job} reason={kind}")
             queue.append_log(self.project, "progress_check", job=job, reason=kind,
@@ -953,6 +957,46 @@ class Daemon:
                          daemon=self.job_id)
         guard.audit("remove-refused", f"container={name} reason={reason}")
 
+    def _save_container_logs(self, row: dict[str, Any], *, rc: int, stdout: Any,
+                             stderr: Any) -> dict[str, Any]:
+        """Keep stdout and stderr in the queue job folder before removing a container.
+
+        Keep the newest bytes of each stream up to ``CONTAINER_LOG_MAX_BYTES``.
+        Any failure is returned as evidence and tells the caller not to remove the
+        container: its logs are the only remaining diagnostic copy.
+        """
+        if rc != 0:
+            detail = " ".join(str(stderr or stdout or "").split())[-240:]
+            return {"logs_error": f"docker logs rc={rc}: {detail or 'no detail'}"}
+        job_id = str(row.get("job_id") or "")
+        if not job_id or "/" in job_id or "\\" in job_id or job_id in (".", ".."):
+            return {"logs_error": f"invalid job_id for log folder: {job_id!r}"}
+        directory = state.job_dir(job_id) / "container-logs"
+        targets = {
+            "logs_stdout": directory / "stdout.log",
+            "logs_stderr": directory / "stderr.log",
+        }
+        streams = {"logs_stdout": stdout, "logs_stderr": stderr}
+        truncated = False
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            for key, target in targets.items():
+                value = streams[key]
+                if isinstance(value, bytes):
+                    raw = value
+                else:
+                    raw = str(value or "").encode("utf-8", "replace")
+                if len(raw) > CONTAINER_LOG_MAX_BYTES:
+                    raw = raw[-CONTAINER_LOG_MAX_BYTES:]
+                    truncated = True
+                target.write_bytes(raw)
+        except (OSError, ValueError) as err:
+            return {"logs_error": f"{type(err).__name__}: {str(err)[:200]}"}
+        return {"logs_dir": str(directory),
+                "logs_stdout": str(targets["logs_stdout"]),
+                "logs_stderr": str(targets["logs_stderr"]),
+                **({"logs_truncated": True} if truncated else {})}
+
     def _close_launched(self, now: float) -> None:
         """Close and remove the smoke containers this daemon launched."""
         for row in queue.all_rows(self.project):
@@ -979,18 +1023,39 @@ class Daemon:
                 exit_code = int(code) if code is not None else None
             except (TypeError, ValueError):
                 exit_code = None
+            # Read both channels from the same full ``docker logs`` call.  The
+            # old path classified stdout alone, losing the traceback on stderr;
+            # it also passed an empty scan to resolve_finished, so a WAKEY
+            # loss=nan line was labelled unknown_failure.
+            log_rc, log_out, log_err = self.shell(
+                "docker logs " + shlex.quote(name))
+            log_text = "".join(
+                item.decode("utf-8", "replace") if isinstance(item, bytes) else str(item or "")
+                for item in (log_out, log_err))
+            scan = digest.clip_lines(log_text.splitlines()) if log_rc == 0 else []
+            archive = self._save_container_logs(
+                row, rc=log_rc, stdout=log_out, stderr=log_err)
+            if archive.get("logs_error"):
+                row["container_logs_error"] = archive["logs_error"]
+            else:
+                row["container_logs"] = archive
             resolved = monitor.resolve_finished(
                 name, str(row.get("name") or ""),
                 info={"exit_code": exit_code, "status": "exited",
                       "oom_killed": state_now.get("OOMKilled") is True,
                       "started_at": state_now.get("StartedAt"),
                       "finished_at": state_now.get("FinishedAt")},
-                started_at=row.get("started_at"), die_at=died.get("at"), tick=now)
+                scan=scan, started_at=row.get("started_at"),
+                die_at=died.get("at"), tick=now)
             self._close_row(row, now, resolved["exit_code"], resolved["state"],
                             resolved["source"], name, emit=True,
                             label=resolved["label"],
-                            duration=resolved["duration_s"])
-            self._remove_container(name)
+                            duration=resolved["duration_s"], scan=scan)
+            if archive.get("logs_error"):
+                self._remove_refused(name, "container logs were not saved: "
+                                     + str(archive["logs_error"]))
+            else:
+                self._remove_container(name)
 
     # -- adopt -------------------------------------------------------------
 
@@ -1161,7 +1226,8 @@ class Daemon:
     def _close_row(self, row: dict[str, Any], now: float, exit_code: int | None,
                    state_text: str, source: str, container: str,
                    emit: bool = False, duration: float | None = None,
-                   label: str | None = None, seq: int | None = None) -> dict[str, Any] | None:
+                   label: str | None = None, seq: int | None = None,
+                   scan: list[str] | None = None) -> dict[str, Any] | None:
         if exit_code is None and state_text in ("unknown", "removed"):
             status = "unknown"
         else:
@@ -1196,7 +1262,7 @@ class Daemon:
         event = None
         if emit:
             event = self._emit_exit(row, exit_code, state_text, source, container,
-                                    label=label, seq=seq)
+                                    label=label, seq=seq, scan=scan)
         if status == "unknown":
             self._add_pending(now, row, container,
                               seq if seq is not None else (event or {}).get("seq"))
@@ -1204,7 +1270,7 @@ class Daemon:
 
     def _emit_exit(self, row: dict[str, Any], exit_code: int | None, state_text: str,
                    source: str, container: str, *, label: str | None = None,
-                   seq: int | None = None) -> dict[str, Any]:
+                   seq: int | None = None, scan: list[str] | None = None) -> dict[str, Any]:
         """Append the ``container_exited`` wake for a container this daemon launched.
 
         Containers the queue launched itself are not seen by the monitor (no
@@ -1215,13 +1281,22 @@ class Daemon:
         job = str(row.get("name") or "")
         glob = str((self.config.get("migration") or {}).get("job_log_glob") or "")
         job_log = glob.format(job=job) if (glob and job) else ""
-        scan: list[str] = []
-        if container:
-            rc, out, _err = self.shell("docker logs --tail 200 " + shlex.quote(container))
-            if rc == 0 and out:
-                scan = out.splitlines()
+        if scan is None:
+            scan = []
+            if container:
+                rc, out, err = self.shell(
+                    "docker logs --tail 200 " + shlex.quote(container))
+                if rc == 0:
+                    scan = (out + err).splitlines()
+        else:
+            scan = list(scan)
         evidence = {"container": container, "exit_code": exit_code,
                     "status": state_text, "source": source}
+        archive = row.get("container_logs")
+        if isinstance(archive, dict):
+            evidence.update(archive)
+        if row.get("container_logs_error"):
+            evidence["logs_error"] = str(row["container_logs_error"])
         duration = row.get("duration_s")
         if duration is not None:
             evidence["duration_s"] = duration

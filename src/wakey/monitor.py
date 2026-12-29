@@ -891,6 +891,13 @@ class Monitor:
             return None
         event: dict[str, Any] = {"label": rule, "rule": rule}
         event.update(fields)
+        if container and not event.get("job_name"):
+            # Per-job rules (log_silent, stall, early_error, ...) used to leave
+            # the daemon id as the event's job.  Keep the project job name on
+            # the event so wakey_note can attach the answer to that job.
+            job = job_name_for(container, str(self.config.get("container_to_job") or ""))
+            event["job_name"] = job
+            event.setdefault("job", job)
         event.setdefault("containers", list(self.state.containers))
         event.setdefault("gpus", {})
         event.setdefault("util", {})

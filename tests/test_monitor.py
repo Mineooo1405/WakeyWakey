@@ -342,7 +342,8 @@ def test_log_silent_is_cpu_only_and_rearms_on_new_line() -> None:
     docker.inspect["da_cpu"] = inspect_line(requests=[], env=[])
     clock = Clock()
     emitted: list = []
-    mon = make_monitor(docker, clock, emitted, rules=only("log_silent", silent_min=45))
+    mon = make_monitor(docker, clock, emitted, rules=only("log_silent", silent_min=45),
+                       extra={"container_to_job": "strip prefix: da_"})
     docker.logs = lambda name, argv: line_at(BASE, "phase 1")
     clock.now = BASE
     mon.tick()
@@ -353,6 +354,8 @@ def test_log_silent_is_cpu_only_and_rearms_on_new_line() -> None:
     mon.tick()
     assert len(emitted) == 1 and emitted[0]["rule"] == "log_silent"
     assert emitted[0]["evidence"]["container"] == "da_cpu"
+    assert emitted[0]["job"] == "cpu" and emitted[0]["job_name"] == "cpu"
+    assert "\njob: cpu\n" in emitted[0]["digest"]
     clock.now = BASE + 60 * 60.0
     mon.tick()
     assert len(emitted) == 1, "one event per silent episode"

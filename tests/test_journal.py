@@ -152,6 +152,23 @@ def test_note_accepts_a_remote_job_from_the_event_log(wakey_home: Path):
     assert "kind=note" in text
 
 
+@pytest.mark.parametrize("rule", ["log_silent", "progress_check"])
+def test_note_accepts_a_per_job_monitor_wake_with_its_job_name(wakey_home: Path,
+                                                                rule: str):
+    """M07/progress_check: the event and its note belong to the project job."""
+    from wakey import events
+
+    name = "smoke_or_probe"
+    events.append_stream("d20261229-022724-2ff0", "monitor", job=name, job_name=name,
+                         rule=rule, label=rule, project="mock",
+                         containers=["mock_smoke_or_probe"])
+    row = journal.note(name, "handled under its own job name", when=1798500000.0)
+    assert row["kind"] == "note" and row["path"].endswith(f"{name}.md")
+    text = Path(row["path"]).read_text(encoding="utf-8")
+    assert f"rule={rule}" in text and "handled under its own job name" in text
+    assert not journal.job_path("d20261229-022724-2ff0").exists()
+
+
 def test_note_survives_a_newer_pending_batch(wakey_home: Path):
     """#131 overwrites the pending file of #129: the event log still names the job."""
     _event("m20261214-113013-8426", "q256_romqa_3e4_002_s1", rule="container_exited",
