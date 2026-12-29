@@ -1,7 +1,7 @@
 # HANDOFF — v0.3.0 current state
 
-Updated 2026-12-29 (Asia/Seoul). The final live release check is in progress; this page and
-`docs/decisions/2026-12-29.md` are updated with its evidence when it finishes.
+Updated 2026-12-29 (Asia/Seoul). v0.3.0 finalization is complete; the live evidence and cleanup
+record are in D-20261229-07.
 
 ## Release state
 
@@ -15,22 +15,25 @@ Updated 2026-12-29 (Asia/Seoul). The final live release check is in progress; th
   containers are not removed by WakeyWakey.
 - **Live evidence before release finalization:** all mock rows passed — M00–M07 and M10–M15;
   M08/M09 were dropped. See USAGE §j and today's decisions D-01…D-05.
+- **Final release check:** `smoke_final_030` (`mock-20261229-0401-2ee6`) exited 1 in 1.462 s;
+  exactly one `container_exited` / `exception` event (seq 660) reached live session B at
+  `2026-12-29T04:02:05.100Z`, with both streams saved before the daemon removed its container.
+  Local and lab pyz match: size 199546, SHA-256
+  `d2aedf6505a195667eae489a6be1b6c21641c4c09ace88b5bb52fd235fa1d929`.
 
 ## Lab and routing
 
-- **Mock daemon:** `d20261229-124108-f079`, mode `smoke-only`, poll 10 s, target
-  `workspace:D:\workspace\wakey-mock`; it was running at the start of finalization. Only this
-  project may be used for the release check; stop it afterwards. Do not start one by default.
+- **Mock daemon:** `d20261229-124108-f079` was stopped, then the approved final smoke daemon
+  `d20261229-130124-b5eb` ran and was also stopped by id. No mock daemon is running; do not start
+  one by default.
 - **DenseAnalysis:** retired 2026-12-28. Old heartbeat `d20261216-130126-70b8`, pid 12082 is
   stale; its route was removed and it remains on its pinned old pyz. Do not start or touch it.
-- **Canonical route:** `registrations.json`; currently `mock` is registered to its live B session.
-  Dense has no live route. Treat the ID printed by `wakey pin --list` as authoritative.
-- **Final release action:** build from the release commit, upload-only (mock only), verify local =
-  lab sha256, stop the running mock daemon by id, start one fresh smoke-only daemon at poll 10,
-  submit `smoke_final_030` exception on CPU, confirm exactly one `container_exited` / `exception`
-  wake delivered to B with saved stdout/stderr, then stop the new daemon, remove the mock route,
-  and remove only exited `mock_*` containers after logs are saved. Keep mock config and scripts.
-  Tag and push only if the live check passes.
+- **Canonical routes:** none. The temporary `mock` route was removed after its final wake; Dense
+  has no live route. `wakey pin --list` shows only its header.
+- **Lab leftovers:** no `mock_*` container remains. The lab keeps `mock/mock_scenarios.py`,
+  `state/projects/mock.json`, 22 mock queue rows with their log, 13 mock job log folders, and
+  event seq 660. The final health snapshot after cleanup was:
+  `OK plugin_age=0.8s daemon=dense:retired daemon=mock:retired stream=lab:stable,data_age=13.6s pin=none pending=0 held=0 oldest_pending_held=none last_delivery=2026-12-29T04:02:05.099Z,age=2m23s`.
 
 ## Source map
 
@@ -54,4 +57,4 @@ Updated 2026-12-29 (Asia/Seoul). The final live release check is in progress; th
 - Python 3.10 test environment for this release is `D:\WakeyWakey\.tmp\venv310-release`
   (CPython 3.10.22, pytest 9.2.0) because the older `.venv310` now points at 3.12.
 - `.tmp/` and `wakey_report/` are untracked; do not commit them. Release commit/tag details and
-  final lab inventory are in D-20261229-07 once the live check completes.
+  final lab inventory are in D-20261229-07.
