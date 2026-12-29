@@ -42,6 +42,7 @@ TAIL_LINES = 20
 CAP_WINDOW_S = 3600.0
 LAUNCHED_RE = re.compile(r"\blaunched\s+(\S+)")
 QUEUE_LOG_SCAN_BYTES = 256 * 1024
+_MISSING = object()
 
 
 DEFAULT_WATCHER_GLOB = rules.DEFAULT_WATCHER_GLOB
@@ -649,7 +650,7 @@ class Episodes:
     """
 
     RULES = ("queue_empty", "queue_empty_last", "watcher_dead", "stall", "early_error",
-             "checkpointed_jobs", "containers")
+             "checkpointed_jobs", "containers", "container_exits")
 
     def __init__(self, path: Path | None):
         self.path = path
@@ -728,7 +729,9 @@ class Monitor:
                  clock: Callable[[], float] = None,
                  sleep: Callable[[float], None] = None,
                  die: Callable[[str], dict[str, Any] | None] | None = None,
-                 skip_exit: Callable[[str], bool] | None = None):
+                 skip_exit: Callable[[str], bool] | None = None,
+                 exit_row: Callable[[str, str], dict[str, Any] | None] | None = None,
+                 archive_exit: Callable[..., dict[str, Any]] | None = None):
         self.config = rules.normalize_rules(config)
         self.job_id = job_id
         self.runner = runner or Runner()
@@ -744,6 +747,12 @@ class Monitor:
         # tracks the name so queue_empty sees it, but publishes no earlier
         # container_exited without the archive.
         self.skip_exit = skip_exit or (lambda _name: False)
+        # The daemon owns queue rows and their log archive.  It gives the
+        # monitor these two small callbacks so the same exit emitter can use
+        # the best available Docker evidence without importing the daemon
+        # (which would be a cycle).  Standalone monitors leave both unset.
+        self.exit_row = exit_row
+        self.archive_exit = archive_exit
         # StartedAt last seen while each container was running.  A container
         # removed between polls cannot be inspected, but its start is still
         # known; together with the die event it gives the real wall time.
@@ -1857,150 +1866,170 @@ class Monitor:
                       "count": len(matches)})
         return [event] if event else []
 
-    def emit_status_exit(self, now: float, container: str, job: str,
-                         status: dict[str, Any] | None = None, *,
-                         source: str = "", note: str = "",
-                         started_at: Any = None,
-                         die_at: Any = None) -> dict[str, Any] | None:
-        """One ``container_exited`` event from the status file alone.
+    def _exit_ledger(self) -> dict[str, dict[str, Any]]:
+        """Project-level one-exit ledger, keyed by Docker's container id."""
+        bucket = self.episodes.data.get("container_exits")
+        if not isinstance(bucket, dict) or "fired" in bucket:
+            bucket = {}
+            self.episodes.data["container_exits"] = bucket
+        return bucket
 
-        A daemon's first tick uses this for jobs that ended while no monitor or
-        daemon was running: only the project's status table and job log describe
-        them then, and the digest says so.  ``status`` may be the already parsed
-        status row, so a caller does not read the table twice.
+    @staticmethod
+    def _id_key(container_id: str) -> str:
+        """Use the full id when Docker gave one; a name is only a last resort."""
+        value = str(container_id or "").strip().lower()
+        if value.startswith("sha256:"):
+            value = value[len("sha256:"):]
+        return value or ""
+
+    def _exit_key(self, container: str, *, info: dict[str, Any] | None = None,
+                  die_id: str = "", row: dict[str, Any] | None = None) -> str:
+        raw = ""
+        if info:
+            raw = str(info.get("id") or "")
+        if not raw:
+            raw = str(die_id or "")
+        if not raw and row:
+            raw = str(row.get("container_id") or "")
+        key = self._id_key(raw)
+        return key if key else f"name:{container}"
+
+    @staticmethod
+    def _stream_text(value: Any) -> str:
+        if isinstance(value, bytes):
+            return value.decode("utf-8", "replace")
+        return str(value or "")
+
+    def emit_container_exit(self, now: float, container: str, job: str = "", *,
+                            info: dict[str, Any] | None = None,
+                            probe: bool = True,
+                            status: dict[str, Any] | None = None,
+                            status_path: str | None = None,
+                            die_code: int | None = None,
+                            die_at: Any = None,
+                            die_id: str = "",
+                            started_at: Any = None,
+                            scan: list[str] | None = None,
+                            streams: tuple[Any, Any, Any] | None = None,
+                            row: dict[str, Any] | None = None,
+                            note: str = "", source: str = "",
+                            label: str | None = None,
+                            correction_of: Any = _MISSING,
+                            previous: str = "",
+                            extra: dict[str, Any] | None = None
+                            ) -> dict[str, Any] | None:
+        """The only publisher of ``container_exited``.
+
+        Reconcile, the live monitor, daemon close and a late correction all
+        enter here.  If Docker still has the container we inspect it and read
+        both log streams; die/TSV/job-log evidence is used only after inspect
+        says the container is gone.  The durable ledger lives in the project's
+        episode file and is keyed by the Docker container id, so a restart
+        cannot turn the same exit into a second wake.
         """
-        if status is None:
-            status, status_path = self._status_lookup_path(job)
-        else:
-            status_path = str(self.config.get("status_file") or "")
-        status = status or {}
-        job_log = self._job_log(job)
-        scan = self._tail_lines(job_log, digest.KEY_SCAN_LINES) if job_log else []
-        resolved = resolve_finished(container, job,
-                                    die_code=self._die_code(container),
-                                    status=status, status_path=status_path,
-                                    scan=scan, job_log=job_log,
-                                    started_at=started_at, die_at=die_at, tick=now)
-        evidence = {"container": container, "job": job,
-                    "exit_code": resolved["exit_code"],
-                    "status": resolved["state"] or "unknown",
-                    "note": note or "ended before this daemon started; from the status file"}
-        if resolved["status_time_utc"]:
-            evidence["status_time_utc"] = resolved["status_time_utc"]
-        if resolved["duration_s"] is not None:
-            evidence["duration_s"] = resolved["duration_s"]
-        expect = self._expect_min(job)
-        if expect:
-            evidence["expect_min"] = expect
-        out_source = resolved["source"] or source
-        return self._emit_rule("container_exited", now,
-                               label=resolved["label"],
-                               job=job, job_name=job, log=job_log or "", evidence=evidence,
-                               source=out_source, log_tail=resolved["scan"][-TAIL_LINES:],
-                               log_scan=resolved["scan"])
-
-    def _check_container_exited(self, now: float,
-                                matching: list[str]) -> list[dict[str, Any]]:
-        """A matching container that stopped running since the last tick.
-
-        Known exit: ``docker inspect`` evidence plus the key lines from the last
-        500 lines of the container log.  Vanished (``--rm``) or unknown exit: the
-        project's status file supplies exit/state and the job log supplies the
-        lines.  The event records which source was used.
-        """
-        previous = list(self.state.running)
-        self.state.running = list(matching)
-        if self._rule("container_exited") is None:
-            return []
-        strip_spec = str(self.config.get("container_to_job") or "")
-        emitted: list[dict[str, Any]] = []
-        for name in previous:
-            if name in matching:
-                continue
-            if self.skip_exit(name):
-                continue
-            job = job_name_for(name, strip_spec)
-            job_log = self._job_log(job)
-            die_code = self._die_code(name)
+        job = str(job or "")
+        if not job:
+            job = job_name_for(container, str(self.config.get("container_to_job") or ""))
+        if info is None and probe:
             try:
-                info = inspect_container(self.runner, name)
-            except MonitorError:
-                emitted.extend(self._report_vanished(now, name, job, job_log,
-                                                     die_code=die_code))
-                continue
-            if info.get("running"):
-                # inspect raced docker ps: it is still up, keep tracking it
-                self.state.running.append(name)
-                continue
-            entry = self.state.early_armed.pop(str(info.get("id") or ""), None)
-            early_count = int((entry or {}).get("count") or 0)
-            status = None
-            status_path = ""
-            if info.get("exit_code") is None:
-                status, status_path = self._status_lookup_path(job)
-            if info.get("exit_code") is not None or die_code is not None:
-                scan = self._scan(name)
-            elif status:
-                scan = self._tail_lines(job_log, digest.KEY_SCAN_LINES) if job_log else []
-            else:
-                scan = self._scan(name)
-            resolved = resolve_finished(name, job, info=info, die_code=die_code,
-                                        status=status, status_path=status_path,
-                                        scan=scan, job_log=job_log,
-                                        started_at=self._started_by_name.get(name),
-                                        die_at=self._die_at(name), tick=now)
-            evidence = {"container": name,
-                        "exit_code": resolved["exit_code"],
-                        "status": resolved["state"],
-                        "started_at": info.get("started_at"),
-                        "finished_at": info.get("finished_at"),
-                        "source": resolved["source"]}
-            if resolved["duration_s"] is not None:
-                evidence["duration_s"] = resolved["duration_s"]
-            if resolved["ended_at"] is not None:
-                evidence["ended_at"] = resolved["ended_at"]
+                info = inspect_container(self.runner, container)
+            except Exception:  # noqa: BLE001 - optional probe; gone is a valid answer
+                info = None
+        if info is not None and info.get("running"):
+            return None
+        try:
+            raw_die = self.die(container) or {}
+        except Exception:  # noqa: BLE001 - a lookup must not stop the exit path
+            raw_die = {}
+        if not isinstance(raw_die, dict):
+            raw_die = {}
+        if die_code is None:
+            die_code = _as_int(raw_die.get("exit"))
+        if die_at is None:
+            die_at = _epoch_seconds(raw_die.get("at"))
+        if not die_id:
+            die_id = str(raw_die.get("id") or "")
+        if row is None and self.exit_row is not None:
+            try:
+                row = self.exit_row(container, job)
+            except Exception:  # noqa: BLE001 - a broken queue row cannot stop a wake
+                row = None
+        started_at = started_at or (info.get("started_at") if info else None) \
+            or self._started_by_name.get(container)
+        job_log = self._job_log(job)
+        if status is None and (info is None or info.get("exit_code") is None):
+            status, status_path = self._status_lookup_path(job)
+        elif status is not None and status_path is None:
+            status_path = str(self.config.get("status_file") or "")
+        status_path = status_path or ""
+        status = status or {}
+
+        # Logs are part of the inspect evidence: only read them from Docker
+        # while the container exists.  A daemon row is archived before its
+        # container is removed; an adopted row is archived here as well.
+        log_error = ""
+        archive = row.get("container_logs") if isinstance(row, dict) else None
+        archive_error = str((row or {}).get("container_logs_error") or "")
+        if info is not None and not archive and not archive_error:
+            if row is not None and self.archive_exit is not None:
+                if streams is None:
+                    proc = self.runner.run(["docker", "logs", container])
+                    streams = (proc.returncode, proc.stdout, proc.stderr)
+                rc, stdout, stderr = streams
+                out_text = self._stream_text(stdout)
+                err_text = self._stream_text(stderr)
+                if rc != 0:
+                    log_error = (f"docker logs rc={rc}: "
+                                 f"{' '.join((err_text or out_text).split())[-240:]}")
+                else:
+                    scan = digest.clip_lines((out_text + err_text).splitlines())
+                    self.archive_exit(row, 0, stdout, stderr)
+                    archive = row.get("container_logs")
+                    archive_error = str(row.get("container_logs_error") or "")
+            elif scan is None:
+                scan = self._scan(container)
+        if info is None:
+            scan = scan if scan is not None else (
+                self._tail_lines(job_log, digest.KEY_SCAN_LINES) if job_log else [])
+        else:
+            scan = list(scan or [])
+
+        resolved = resolve_finished(
+            container, job, info=info, die_code=die_code,
+            status=status if status else None, status_path=status_path,
+            scan=scan, job_log=job_log, removed=info is None,
+            started_at=started_at, die_at=die_at, tick=now)
+        key = self._exit_key(container, info=info, die_id=die_id, row=row)
+        ledger = self._exit_ledger()
+        correcting = correction_of is not _MISSING
+        existing = ledger.get(key)
+        if correcting and existing is None:
+            # Upgrade path: an unknown emitted just before the ledger existed
+            # can still be corrected once, without opening a second ordinary
+            # exit event for that container.
+            matches = [entry for entry in ledger.values()
+                       if isinstance(entry, dict)
+                       and str(entry.get("container") or "") == container
+                       and str(entry.get("job") or "") == job]
+            existing = matches[-1] if matches else None
+            if existing is not None:
+                key = str(next(k for k, v in ledger.items() if v is existing))
+        if correcting:
+            if existing is not None and existing.get("correction"):
+                return None
+        elif existing is not None:
+            return None
+
+        evidence: dict[str, Any] = {
+            "container": container, "job": job,
+            "exit_code": resolved["exit_code"], "status": resolved["state"],
+            "source": resolved["source"] or source,
+        }
+        if info is not None:
+            evidence.update({"started_at": info.get("started_at"),
+                             "finished_at": info.get("finished_at")})
             if info.get("oom_killed"):
                 evidence["oom_killed"] = True
-            if resolved["exit_source"]:
-                evidence["exit_source"] = resolved["exit_source"]
-            if resolved["note"]:
-                evidence["note"] = resolved["note"]
-            if job != name:
-                evidence["job"] = job
-            if early_count:
-                evidence["early_error_matches"] = early_count
-            expect = self._expect_min(job)
-            if expect:
-                evidence["expect_min"] = expect
-            event = self._emit_rule(
-                "container_exited", now, label=resolved["label"], job=job,
-                job_name=job, log=job_log or "", evidence=evidence,
-                source=resolved["source"], log_tail=resolved["scan"][-TAIL_LINES:],
-                log_scan=resolved["scan"])
-            if event:
-                emitted.append(event)
-        return emitted
-
-    def _report_vanished(self, now: float, name: str, job: str,
-                         job_log: str, *, die_code: int | None = None,
-                         status: dict[str, Any] | None = None,
-                         status_path: str = "") -> list[dict[str, Any]]:
-        """A container that is already gone (``--rm``): ask the project's sources."""
-        if die_code is None:
-            die_code = self._die_code(name)
-        if status is None:
-            status, status_path = self._status_lookup_path(job)
-        scan = self._tail_lines(job_log, digest.KEY_SCAN_LINES) if job_log else []
-        resolved = resolve_finished(name, job, die_code=die_code, status=status,
-                                    status_path=status_path, scan=scan,
-                                    job_log=job_log, removed=True,
-                                    started_at=self._started_by_name.get(name),
-                                    die_at=self._die_at(name), tick=now)
-        evidence = {"container": name, "job": job,
-                    "exit_code": resolved["exit_code"],
-                    "status": resolved["state"], "source": resolved["source"]}
-        if resolved["note"]:
-            evidence["note"] = resolved["note"]
         if resolved["exit_source"]:
             evidence["exit_source"] = resolved["exit_source"]
         if resolved["status_time_utc"]:
@@ -2009,14 +2038,131 @@ class Monitor:
             evidence["duration_s"] = resolved["duration_s"]
         if resolved["ended_at"] is not None:
             evidence["ended_at"] = resolved["ended_at"]
+        if resolved["note"] and not note:
+            evidence["note"] = resolved["note"]
+        elif note:
+            evidence["note"] = note
+        if early := self.state.early_armed.pop(str((info or {}).get("id") or ""), None):
+            count = int((early or {}).get("count") or 0)
+            if count:
+                evidence["early_error_matches"] = count
+        if isinstance(archive, dict):
+            evidence.update(archive)
+        if archive_error:
+            evidence["logs_error"] = archive_error
+        if log_error:
+            evidence["logs_error"] = log_error
+        if extra:
+            evidence.update({k: v for k, v in extra.items() if v is not None})
         expect = self._expect_min(job)
+        if not expect and isinstance(row, dict):
+            try:
+                expect = float(row.get("expect_min") or 0.0)
+            except (TypeError, ValueError):
+                expect = 0.0
         if expect:
             evidence["expect_min"] = expect
-        event = self._emit_rule(
-            "container_exited", now, label=resolved["label"], job=job,
-            job_name=job, log=job_log or "", evidence=evidence,
-            source=resolved["source"], log_tail=resolved["scan"][-TAIL_LINES:],
-            log_scan=resolved["scan"])
+        out_label = label or resolved["label"]
+        if correcting:
+            evidence.update({"correction": True, "correction_of": correction_of,
+                             "previous": previous or "unknown",
+                             "note": note or "correction: previously reported unknown"})
+
+        entry = {"container_id": "" if key.startswith("name:") else key,
+                 "container": container, "job": job, "emitted_at": float(now),
+                 "label": out_label, "source": resolved["source"] or source}
+        if correcting:
+            dest = existing if existing is not None else {}
+            dest["correction"] = {"pending_at": float(now), "of": correction_of}
+            if existing is None:
+                dest.update(entry)
+                ledger[key] = dest
+        else:
+            ledger[key] = entry
+        self.episodes.touch()
+        # Write the claim before publishing.  A crash after this point can at
+        # worst lose that one wake, never send it twice.
+        self.episodes.save()
+        try:
+            event = self._emit_rule(
+                "container_exited", now, label=out_label, job=job,
+                job_name=job, log=job_log or "", evidence=evidence,
+                source=resolved["source"] or source,
+                log_tail=resolved["scan"][-TAIL_LINES:], log_scan=resolved["scan"])
+        except Exception:
+            if not correcting:
+                ledger.pop(key, None)
+            elif existing is not None:
+                existing["correction"].pop("pending_at", None)
+            self.episodes.touch()
+            self.episodes.save()
+            raise
+        if event is None:
+            if not correcting:
+                ledger.pop(key, None)
+            elif existing is not None:
+                existing["correction"].pop("pending_at", None)
+            self.episodes.touch()
+            self.episodes.save()
+            return None
+        if correcting:
+            dest["correction"] = {"at": float(now), "of": correction_of,
+                                  "seq": event.get("seq"), "label": out_label}
+        else:
+            entry["seq"] = event.get("seq")
+        self.episodes.touch()
+        self.episodes.save()
+        return event
+
+    def emit_status_exit(self, now: float, container: str, job: str,
+                         status: dict[str, Any] | None = None, *,
+                         source: str = "", note: str = "",
+                         started_at: Any = None,
+                         die_at: Any = None,
+                         die_code: int | None = None,
+                         die_id: str = "",
+                         row: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """Status-file entry point; the shared emitter upgrades it to inspect."""
+        return self.emit_container_exit(
+            now, container, job, status=status, source=source, note=note,
+            started_at=started_at, die_code=die_code, die_at=die_at,
+            die_id=die_id, row=row)
+
+    def _check_container_exited(self, now: float,
+                                matching: list[str]) -> list[dict[str, Any]]:
+        """A tracked container stopped: publish through the shared emitter."""
+        previous = list(self.state.running)
+        self.state.running = list(matching)
+        if self._rule("container_exited") is None:
+            return []
+        strip_spec = str(self.config.get("container_to_job") or "")
+        emitted: list[dict[str, Any]] = []
+        for name in previous:
+            if name in matching or self.skip_exit(name):
+                continue
+            job = job_name_for(name, strip_spec)
+            event = self.emit_container_exit(now, name, job)
+            if event:
+                emitted.append(event)
+            else:
+                # inspect may have raced docker ps: keep tracking it if it is
+                # a live container, not merely a duplicate of an old exit.
+                try:
+                    if inspect_container(self.runner, name).get("running"):
+                        self.state.running.append(name)
+                except MonitorError:
+                    pass
+        return emitted
+
+    def _report_vanished(self, now: float, name: str, job: str,
+                         job_log: str, *, die_code: int | None = None,
+                         status: dict[str, Any] | None = None,
+                         status_path: str = "") -> list[dict[str, Any]]:
+        """Compatibility wrapper: a removed container also uses the emitter."""
+        del job_log
+        event = self.emit_container_exit(
+            now, name, job, probe=False, die_code=die_code, die_at=self._die_at(name),
+            status=status, status_path=status_path)
         return [event] if event else []
 
     # -- loop --------------------------------------------------------------

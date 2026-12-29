@@ -75,7 +75,13 @@ class FakeDocker:
         if argv[:2] == ["docker", "inspect"]:
             if argv[-1] not in self.inspect:  # removed container: docker exits 1
                 return subprocess.CompletedProcess(argv, 1, "", "Error: No such object")
-            return ok(self.inspect[argv[-1]])
+            line = self.inspect[argv[-1]]
+            if isinstance(line, str) and line.endswith("|cid-1"):
+                # Docker ids are unique per container.  Keep the helper's
+                # early-error tests working while giving each name its own id
+                # to the project-level exit ledger.
+                line = line[:-len("cid-1")] + "cid-" + argv[-1]
+            return ok(line)
         if argv[:2] == ["docker", "logs"]:
             return ok(self.logs.get(argv[-1], ""))
         if argv[:2] == ["docker", "events"]:
@@ -150,6 +156,10 @@ class SmokeShell(FakeShell):
                 return 1, "", f"Error: No such object: {name}"
             if ".State" in template:
                 return 0, json.dumps(self.containers[name]), ""
+            if template == "{{.Id}}":
+                # One immutable id per name, like Docker; the abbreviated
+                # ``docker run`` reply is not an identity in this fake.
+                return 0, "cid-" + name + "\n", ""
             if "wakey.owner" in template:
                 return 0, "%s\n" % self.owner.get(name, ""), ""
             if "Config.Labels" in template:
@@ -2341,3 +2351,250 @@ def test_a_pending_unknown_expires_silently_after_five_ticks(tmp_path):
         inst.tick()
     assert [e for e in sent if (e.get("evidence") or {}).get("correction")] == []
     assert _pending() == []
+
+
+# -- one exit, one event: the restart-gap regression matrix ------------------
+
+def _gap_config(tmp_path=None):
+    cfg = config()
+    if tmp_path is not None:
+        # Config validation deliberately requires lab-style POSIX paths.  The
+        # test then points the already-normalized runtime dict at its tmp log.
+        cfg["migration"]["job_log_glob"] = str(
+            tmp_path / "runlogs" / "jobs" / "{job}.log")
+    return cfg
+
+
+def _gap_instance(docker, emitted, clock, job_id, *, shell=None, cfg=None):
+    cfg = cfg or _gap_config()
+    return daemon.Daemon(
+        "dense", cfg, project.monitor_rules(cfg), job_id=job_id,
+        runner=docker, shell=shell or free_cards(),
+        read_text=lambda path: {}, emit=emitted.append, clock=lambda: clock[0],
+        sleep=lambda seconds: None)
+
+
+def _warm_gap_cursor(docker, clock, *, tag="d-gap-cursor"):
+    """Leave a project cursor as the last daemon would before it stopped."""
+    first: list[dict] = []
+    before = _gap_instance(docker, first, clock, tag)
+    before._start_meta()
+    before.tick()
+    assert [e for e in first if e.get("rule") == "container_exited"] == []
+    return before
+
+
+def _adopt_gap_row(name: str, container: str, started_at: float) -> dict:
+    item = queue_row(name, submitted_at="2026-12-14T03:00:00Z", status="running")
+    item.update({"adopted": True, "container": container,
+                 "started_at": started_at, "expect_min": 5.0})
+    queue.write_row(item)
+    return item
+
+
+def _one_line_with_id(line: str, cid: str) -> str:
+    return line.rsplit("|", 1)[0] + "|" + cid
+
+
+def test_gap_launched_row_uses_inspect_and_logs_once(tmp_path):
+    clock = [1_797_000_000.0]
+    docker = FakeDocker()
+    _warm_gap_cursor(docker, clock)
+    started = clock[0] - 20.0
+    finished = started + 5.25
+    name = "smoke_gap_launched"
+    container = "da_" + name
+    item = queue_row(name, submitted_at="2026-12-14T03:00:00Z", status="running")
+    item.update({"launched": True, "container": container, "started_at": started,
+                 "expect_min": 5.0})
+    queue.write_row(item)
+    shell = SmokeShell()
+    shell.owner[container] = "michael"
+    shell.containers[container] = {
+        "Running": False, "ExitCode": 1,
+        "StartedAt": monitor.iso_utc(started), "FinishedAt": monitor.iso_utc(finished)}
+    shell.logs[container] = "stdout progress\n"
+    shell.log_errors[container] = (
+        "Traceback (most recent call last):\n"
+        "  File \"worker.py\", line 2, in <module>\n"
+        "RuntimeError: gap failure\n")
+    docker.die_events = [
+        f"{int(finished)}|{container}|1|{'a' * 64}"]
+    clock[0] = finished + 9.0
+    emitted: list[dict] = []
+    after = _gap_instance(docker, emitted, clock, "d-gap-launched", shell=shell)
+    after._start_meta()
+    after.tick()
+
+    exits = [e for e in emitted if e.get("rule") == "container_exited"]
+    assert len(exits) == 1
+    event = exits[0]
+    assert event["label"] == "exception"
+    assert event["evidence"]["exit_code"] == 1
+    assert event["evidence"]["duration_s"] == pytest.approx(5.25)
+    assert event["evidence"]["ended_at"] == pytest.approx(finished)
+    assert Path(event["evidence"]["logs_stdout"]).read_text(encoding="utf-8") == "stdout progress\n"
+    assert Path(event["evidence"]["logs_stderr"]).read_text(encoding="utf-8") == shell.log_errors[container]
+    saved = queue.read_row("dense", item["job_id"])
+    assert saved["status"] == "failed" and saved["exit_code"] == 1
+    assert saved["container_logs"]["logs_dir"] == event["evidence"]["logs_dir"]
+    assert shell.removed == [container]
+    assert len(after.monitor.episodes.data["container_exits"]) == 1
+
+
+def test_gap_adopted_container_still_present_uses_inspect_and_archives_logs(tmp_path):
+    clock = [1_797_010_000.0]
+    docker = FakeDocker()
+    _warm_gap_cursor(docker, clock)
+    started = clock[0] - 30.0
+    finished = started + 7.25
+    name = "adopted_gap_present"
+    container = "da_" + name
+    item = _adopt_gap_row(name, container, started)
+    cid = "b" * 64
+    docker.inspect[container] = _one_line_with_id(inspect_line(
+        running=False, status="exited", exit_code=2,
+        started=monitor.iso_utc(started), finished=monitor.iso_utc(finished)), cid)
+    docker.logs[container] = (
+        "Traceback (most recent call last):\n"
+        "RuntimeError: adopted gap failure\n")
+    docker.die_events = [f"{int(finished)}|{container}|2|{cid}"]
+    clock[0] = finished + 10.0
+    emitted: list[dict] = []
+    after = _gap_instance(docker, emitted, clock, "d-gap-adopted-present",
+                          cfg=_gap_config(tmp_path))
+    after._start_meta()
+    after.tick()
+
+    exits = [e for e in emitted if e.get("rule") == "container_exited"]
+    assert len(exits) == 1
+    event = exits[0]
+    assert event["label"] == "exception"
+    assert event["source"] == "docker inspect"
+    assert event["evidence"]["duration_s"] == pytest.approx(7.25)
+    assert event["evidence"]["ended_at"] == pytest.approx(finished)
+    assert Path(event["evidence"]["logs_dir"]) == state.job_dir(item["job_id"]) / "container-logs"
+    assert Path(event["evidence"]["logs_stdout"]).read_text(encoding="utf-8") == docker.logs[container]
+    assert Path(event["evidence"]["logs_stderr"]).is_file()
+    saved = queue.read_row("dense", item["job_id"])
+    assert saved["status"] == "failed"
+    assert saved["duration_s"] == pytest.approx(7.25)
+    assert saved["container_logs"]["logs_dir"] == event["evidence"]["logs_dir"]
+    assert cid in after.monitor.episodes.data["container_exits"]
+
+
+def test_gap_adopted_removed_container_uses_die_and_keeps_job_log_path(tmp_path):
+    clock = [1_797_020_000.0]
+    cfg = _gap_config(tmp_path)
+    docker = FakeDocker()
+    _warm_gap_cursor(docker, clock)
+    # Docker's die event time is whole seconds; land it exactly on ``finished``.
+    started = clock[0] - 30.5
+    finished = started + 2.5
+    name = "adopted_gap_gone"
+    container = "da_" + name
+    item = _adopt_gap_row(name, container, started)
+    job_log = tmp_path / "runlogs" / "jobs" / f"{name}.log"
+    job_log.parent.mkdir(parents=True, exist_ok=True)
+    job_log.write_text("worker progress\nstill no result\n", encoding="utf-8")
+    docker.die_events = [
+        f"{int(finished)}|{container}|137|{'c' * 64}"]
+    clock[0] = finished + 100.0
+    emitted: list[dict] = []
+    after = _gap_instance(docker, emitted, clock, "d-gap-adopted-gone", cfg=cfg)
+    after._start_meta()
+    after.tick()
+
+    exits = [e for e in emitted if e.get("rule") == "container_exited"]
+    assert len(exits) == 1
+    event = exits[0]
+    assert event["label"] == "killed"
+    assert event["evidence"]["exit_code"] == 137
+    assert event["source"].startswith("docker events die")
+    assert event["evidence"]["duration_s"] == pytest.approx(2.5)
+    assert event["evidence"]["ended_at"] == pytest.approx(finished)
+    assert event["log"] == str(job_log)
+    assert "logs_dir" not in event["evidence"]
+    assert queue.read_row("dense", item["job_id"])["status"] == "failed"
+    assert "c" * 64 in after.monitor.episodes.data["container_exits"]
+
+
+def test_gap_two_adopted_jobs_each_emit_once_in_the_same_tick(tmp_path):
+    clock = [1_797_030_000.0]
+    cfg = _gap_config(tmp_path)
+    docker = FakeDocker()
+    _warm_gap_cursor(docker, clock)
+    started = clock[0] - 30.0
+    first = _adopt_gap_row("adopted_pair_ok", "da_adopted_pair_ok", started)
+    second = _adopt_gap_row("adopted_pair_exc", "da_adopted_pair_exc", started)
+    ok_cid, exc_cid = "d" * 64, "e" * 64
+    ok_finish, exc_finish = started + 4.5, started + 8.0
+    docker.inspect["da_adopted_pair_ok"] = _one_line_with_id(inspect_line(
+        running=False, status="exited", exit_code=0, started=monitor.iso_utc(started),
+        finished=monitor.iso_utc(ok_finish)), ok_cid)
+    docker.inspect["da_adopted_pair_exc"] = _one_line_with_id(inspect_line(
+        running=False, status="exited", exit_code=2, started=monitor.iso_utc(started),
+        finished=monitor.iso_utc(exc_finish)), exc_cid)
+    docker.logs["da_adopted_pair_ok"] = "finished cleanly\n"
+    docker.logs["da_adopted_pair_exc"] = (
+        "Traceback (most recent call last):\n"
+        "ValueError: pair failure\n")
+    docker.die_events = [
+        f"{int(ok_finish)}|da_adopted_pair_ok|0|{ok_cid}",
+        f"{int(exc_finish)}|da_adopted_pair_exc|2|{exc_cid}",
+    ]
+    clock[0] = exc_finish + 10.0
+    emitted: list[dict] = []
+    after = _gap_instance(docker, emitted, clock, "d-gap-pair", cfg=cfg)
+    after._start_meta()
+    after.tick()
+
+    exits = [e for e in emitted if e.get("rule") == "container_exited"]
+    assert [e["job"] for e in exits] == ["adopted_pair_ok", "adopted_pair_exc"]
+    assert [e["label"] for e in exits] == ["completed", "exception"]
+    assert [e["evidence"]["duration_s"] for e in exits] == [
+        pytest.approx(4.5), pytest.approx(8.0)]
+    assert [e["evidence"]["exit_code"] for e in exits] == [0, 2]
+    assert Path(exits[0]["evidence"]["logs_stdout"]).is_file()
+    assert Path(exits[1]["evidence"]["logs_stdout"]).is_file()
+    assert queue.read_row("dense", first["job_id"])["status"] == "done"
+    assert queue.read_row("dense", second["job_id"])["status"] == "failed"
+    assert set(after.monitor.episodes.data["container_exits"]) == {ok_cid, exc_cid}
+
+
+def test_gap_two_restarts_in_a_row_emit_once_by_container_id(tmp_path):
+    clock = [1_797_040_000.0]
+    docker = FakeDocker()
+    _warm_gap_cursor(docker, clock)
+    started = clock[0] - 30.0
+    finished = started + 6.0
+    name = "adopted_two_restarts"
+    container = "da_" + name
+    item = _adopt_gap_row(name, container, started)
+    cid = "f" * 64
+    docker.inspect[container] = _one_line_with_id(inspect_line(
+        running=False, status="exited", exit_code=1, started=monitor.iso_utc(started),
+        finished=monitor.iso_utc(finished)), cid)
+    docker.logs[container] = "WAKEY step=8 total=8 loss=nan\n"
+    docker.die_events = [f"{int(finished)}|{container}|1|{cid}"]
+    clock[0] = finished + 10.0
+    first_events: list[dict] = []
+    first = _gap_instance(docker, first_events, clock, "d-restart-one",
+                          cfg=_gap_config(tmp_path))
+    first._start_meta()
+    first.tick()
+    one = [e for e in first_events if e.get("rule") == "container_exited"]
+    assert len(one) == 1 and one[0]["label"] == "nan_loss"
+    assert one[0]["evidence"]["duration_s"] == pytest.approx(6.0)
+
+    clock[0] += 20.0
+    second_events: list[dict] = []
+    second = _gap_instance(docker, second_events, clock, "d-restart-two",
+                           cfg=_gap_config(tmp_path))
+    second._start_meta()
+    second.tick()
+    assert [e for e in second_events if e.get("rule") == "container_exited"] == []
+    assert list(second.monitor.episodes.data["container_exits"]) == [cid]
+    assert second.monitor.episodes.data["container_exits"][cid]["emitted_at"] == pytest.approx(
+        finished + 10.0)
+    assert queue.read_row("dense", item["job_id"])["status"] == "failed"
