@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 from subprocess import CompletedProcess
 
 import pytest
@@ -34,6 +35,16 @@ def _raw(workspace: Path) -> dict:
     }
 
 
+def _observe_raw(workspace: Path, prefix: str = "fresh_") -> dict:
+    raw = copy.deepcopy(_raw(workspace))
+    raw["container"] = {"prefix": prefix}
+    raw["mounts"] = {"ro": [], "rw": [], "rw_by_family": {}}
+    raw["gpus"] = {"allowed": []}
+    raw["images"] = {"allow": []}
+    raw["permissions"] = {"submit": False}
+    return raw
+
+
 def _workspace(tmp_path, wakey_home, monkeypatch, session="s-live"):
     workspace = tmp_path / "project"
     workspace.mkdir()
@@ -51,6 +62,9 @@ class RemoteStub:
         self.raw = raw
         self.audits: list[tuple[str, str, str]] = []
         self.uploads: list[bytes] = []
+        self.created: list[bytes] = []
+        self.project_configs: dict[str, bytes] = {}
+        self.containers: list[str] = []
         self.started: list[dict] = []
         self.online = False
         self.mode = "observe"
@@ -65,6 +79,22 @@ class RemoteStub:
         self.uploads.append(bytes(raw))
         self.raw = bytes(raw)
         return hashlib.sha256(self.raw).hexdigest()
+
+    def create_project_config(self, remote, project_name, raw):
+        assert remote == "lab" and project_name == "p"
+        if self.raw is not None:
+            raise remote_mod_error("target already exists")
+        self.created.append(bytes(raw))
+        self.raw = bytes(raw)
+        return hashlib.sha256(self.raw).hexdigest()
+
+    def list_project_configs(self, remote):
+        assert remote == "lab"
+        return dict(self.project_configs)
+
+    def list_container_names(self, remote):
+        assert remote == "lab"
+        return list(self.containers)
 
     def audit_agent_call(self, remote, action, project_name, session=""):
         self.audits.append((action, project_name, session))
@@ -86,6 +116,11 @@ class RemoteStub:
         self.online = True
         self.daemon_id = "d-new"
         return {"job_id": "d-new"}
+
+
+def remote_mod_error(message):
+    """Local stand-in for remote.RemoteError without importing it at module top."""
+    return RuntimeError(message)
 
 
 def _good_health():
@@ -139,20 +174,24 @@ def test_up_refuses_nonlive_session_before_any_remote_action(
     assert "action=up-refused" in refused and "not live" in refused
 
 
-def test_up_refuses_missing_lab_bootstrap_without_publishing_or_starting(
+def test_up_refuses_unsafe_bootstrap_before_any_inventory_or_start(
         wakey_home, tmp_path, monkeypatch):
     workspace, _ = _workspace(tmp_path, wakey_home, monkeypatch)
     stub = RemoteStub()
     monkeypatch.setattr(selfservice.remote_mod, "fetch_project_config", stub.fetch_project_config)
     monkeypatch.setattr(selfservice.remote_mod, "upload_project_config", stub.upload_project_config)
+    monkeypatch.setattr(selfservice.remote_mod, "create_project_config", stub.create_project_config)
+    monkeypatch.setattr(selfservice.remote_mod, "list_project_configs", stub.list_project_configs)
+    monkeypatch.setattr(selfservice.remote_mod, "list_container_names", stub.list_container_names)
     monkeypatch.setattr(selfservice.remote_mod, "audit_agent_call", stub.audit_agent_call)
+    monkeypatch.setattr(selfservice.remote_mod, "daemon_status_rows", stub.daemon_status_rows)
     monkeypatch.setattr(selfservice.remote_mod, "start_daemon", stub.start_daemon)
-    with pytest.raises(selfservice.SelfServiceError, match="no lab config to diff against"):
+    with pytest.raises(selfservice.SelfServiceError, match="refuses GPU launch"):
         selfservice.up("p", wait_s=0.01)
-    assert stub.raw is None and not stub.uploads and not stub.started
+    assert stub.raw is None and not stub.created and not stub.uploads and not stub.started
     assert not (workspace / ".wakey" / "session.json").exists()
     refused = (state.home() / "audit.log").read_text(encoding="utf-8")
-    assert "action=up-refused" in refused and "no lab config" in refused
+    assert "action=up-refused" in refused and "refuses GPU launch" in refused
 
 
 def test_up_refuses_operator_only_config_change_without_upload_or_daemon(
@@ -165,6 +204,7 @@ def test_up_refuses_operator_only_config_change_without_upload_or_daemon(
     monkeypatch.setattr(selfservice.remote_mod, "fetch_project_config", stub.fetch_project_config)
     monkeypatch.setattr(selfservice.remote_mod, "upload_project_config", stub.upload_project_config)
     monkeypatch.setattr(selfservice.remote_mod, "audit_agent_call", stub.audit_agent_call)
+    monkeypatch.setattr(selfservice.remote_mod, "daemon_status_rows", stub.daemon_status_rows)
     monkeypatch.setattr(selfservice.remote_mod, "start_daemon", stub.start_daemon)
     with pytest.raises(selfservice.SelfServiceError, match="gpus.allowed"):
         selfservice.up("p", wait_s=0.01)
@@ -173,20 +213,173 @@ def test_up_refuses_operator_only_config_change_without_upload_or_daemon(
     assert stub.audits == [("up", "p", "s-live")]
 
 
+def test_up_bootstraps_observe_only_config_from_a_folder_with_only_project_file(
+        wakey_home, tmp_path, monkeypatch, capsys):
+    workspace = tmp_path / "brand-new"
+    workspace.mkdir()
+    project.save(workspace / project.FILE_NAME, _observe_raw(workspace))
+    # The fresh agent has live telemetry, but no prior registration, pin, or
+    # .wakey/session.json; the project folder contains only the config file.
+    _seed_plugin(state.home(), [{"id": "s-live", "cwd": str(workspace)}], {})
+    monkeypatch.setenv(state.ENV_SESSION, "s-live")
+    monkeypatch.chdir(workspace)
+    assert [path.name for path in workspace.iterdir()] == [project.FILE_NAME]
+
+    stub = RemoteStub()
+    monkeypatch.setattr(selfservice.remote_mod, "fetch_project_config", stub.fetch_project_config)
+    monkeypatch.setattr(selfservice.remote_mod, "upload_project_config", stub.upload_project_config)
+    monkeypatch.setattr(selfservice.remote_mod, "create_project_config", stub.create_project_config)
+    monkeypatch.setattr(selfservice.remote_mod, "list_project_configs", stub.list_project_configs)
+    monkeypatch.setattr(selfservice.remote_mod, "list_container_names", stub.list_container_names)
+    monkeypatch.setattr(selfservice.remote_mod, "audit_agent_call", stub.audit_agent_call)
+    monkeypatch.setattr(selfservice.remote_mod, "daemon_status_rows", stub.daemon_status_rows)
+    monkeypatch.setattr(selfservice.remote_mod, "start_daemon", stub.start_daemon)
+    monkeypatch.setattr(selfservice.health, "assess_home", lambda home: _good_health())
+
+    assert cli.main(["up", "--project", "p"]) == 0
+    assert capsys.readouterr().out.strip() == "coverage ready"
+    assert len(stub.created) == 1 and not stub.uploads
+    created = json.loads(stub.raw.decode("utf-8"))
+    assert created["permissions"] == {"submit": False}
+    assert created["gpus"]["allowed"] == [] and created["plans"] == {}
+    assert created["mounts"] == {"ro": [], "rw": [], "rw_by_family": {}}
+    assert stub.started == [{"project": "p", "shadow": False, "mode": "observe"}]
+    assert stub.audits == [("up", "p", "s-live")]
+    assert (workspace / ".wakey" / "session.json").is_file()
+    assert json.loads((state.home() / "registrations.json").read_text(encoding="utf-8"))[
+        "p"]["session"] == "s-live"
+
+
+def test_up_bootstraps_refuse_lab_prefix_overlap_before_create(
+        wakey_home, tmp_path, monkeypatch):
+    workspace = tmp_path / "brand-new"
+    workspace.mkdir()
+    project.save(workspace / project.FILE_NAME, _observe_raw(workspace))
+    _seed_plugin(state.home(), [{"id": "s-live", "cwd": str(workspace)}], {})
+    monkeypatch.setenv(state.ENV_SESSION, "s-live")
+    monkeypatch.chdir(workspace)
+    other = project.normalize(_observe_raw(workspace, "fresh_old_"))
+    stub = RemoteStub()
+    stub.project_configs = {"other": json.dumps(other).encode("utf-8")}
+    monkeypatch.setattr(selfservice.remote_mod, "fetch_project_config", stub.fetch_project_config)
+    monkeypatch.setattr(selfservice.remote_mod, "create_project_config", stub.create_project_config)
+    monkeypatch.setattr(selfservice.remote_mod, "list_project_configs", stub.list_project_configs)
+    monkeypatch.setattr(selfservice.remote_mod, "list_container_names", stub.list_container_names)
+    monkeypatch.setattr(selfservice.remote_mod, "audit_agent_call", stub.audit_agent_call)
+    monkeypatch.setattr(selfservice.remote_mod, "daemon_status_rows", stub.daemon_status_rows)
+    monkeypatch.setattr(selfservice.remote_mod, "start_daemon", stub.start_daemon)
+    with pytest.raises(selfservice.SelfServiceError, match="overlaps project 'other'"):
+        selfservice.up("p", wait_s=0.01)
+    assert stub.raw is None and not stub.created and not stub.started
+
+
+def test_up_bootstraps_refuse_existing_container_with_prefix_before_create(
+        wakey_home, tmp_path, monkeypatch):
+    workspace = tmp_path / "brand-new"
+    workspace.mkdir()
+    project.save(workspace / project.FILE_NAME, _observe_raw(workspace))
+    _seed_plugin(state.home(), [{"id": "s-live", "cwd": str(workspace)}], {})
+    monkeypatch.setenv(state.ENV_SESSION, "s-live")
+    monkeypatch.chdir(workspace)
+    stub = RemoteStub()
+    stub.containers = ["fresh_job"]
+    monkeypatch.setattr(selfservice.remote_mod, "fetch_project_config", stub.fetch_project_config)
+    monkeypatch.setattr(selfservice.remote_mod, "create_project_config", stub.create_project_config)
+    monkeypatch.setattr(selfservice.remote_mod, "list_project_configs", stub.list_project_configs)
+    monkeypatch.setattr(selfservice.remote_mod, "list_container_names", stub.list_container_names)
+    monkeypatch.setattr(selfservice.remote_mod, "audit_agent_call", stub.audit_agent_call)
+    monkeypatch.setattr(selfservice.remote_mod, "daemon_status_rows", stub.daemon_status_rows)
+    monkeypatch.setattr(selfservice.remote_mod, "start_daemon", stub.start_daemon)
+    with pytest.raises(selfservice.SelfServiceError, match="already exists on the lab"):
+        selfservice.up("p", wait_s=0.01)
+    assert stub.raw is None and not stub.created and not stub.started
+
+
+def test_up_without_project_file_prints_next_step_without_remote_or_registration(
+        wakey_home, tmp_path, monkeypatch, capsys):
+    workspace = tmp_path / "empty-project"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv(state.ENV_SESSION, "s-live")
+    assert cli.main(["up", "--project", "p"]) == 1
+    err = capsys.readouterr().err
+    assert "next:" in err and "wakey.project.json" in err
+    assert "docs/self-service.md" in err
+    assert list(workspace.iterdir()) == []
+
+
+def test_bootstrap_refusal_gives_the_exact_local_rights_or_prefix_reason(tmp_path):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    good = project.normalize(_observe_raw(workspace))
+    assert selfservice.bootstrap_refusal(good) == ""
+    cases = []
+    short = copy.deepcopy(good)
+    short["container"]["prefix"] = "a_"
+    cases.append((short, "too short", "at least 3 characters"))
+    dashed = copy.deepcopy(good)
+    dashed["container"]["prefix"] = "fresh-"
+    cases.append((dashed, "end with '_'", "fresh-"))
+    submit = copy.deepcopy(good)
+    submit["permissions"] = {"submit": True}
+    cases.append((submit, "refuses submit rights", "permissions.submit"))
+    gpu = copy.deepcopy(good)
+    gpu["gpus"]["allowed"] = [0]
+    cases.append((gpu, "refuses GPU launch", "gpus.allowed"))
+    plans = copy.deepcopy(good)
+    plans["plans"] = {"approved": {"family": "train"}}
+    cases.append((plans, "refuses GPU launch", "plans"))
+    mount = copy.deepcopy(good)
+    mount["mounts"]["ro"] = ["/data/michael/p:/data/p"]
+    cases.append((mount, "refuses mounts", "no mounts"))
+    for config, reason, detail in cases:
+        problem = selfservice.bootstrap_refusal(config)
+        assert reason in problem and detail in problem
+
+
+@pytest.mark.parametrize("prefix,other", [
+    ("fresh_", "fresh_lab_"), ("fresh_lab_", "fresh_"), ("fresh_", "fresh_"),
+])
+def test_bootstrap_prefix_overlap_is_refused_in_both_directions(prefix, other):
+    problem = selfservice.bootstrap_conflict_refusal(
+        {"container": {"prefix": prefix}}, {"existing": other}, [])
+    assert "overlaps project 'existing'" in problem
+    assert other in problem and prefix in problem
+    assert selfservice.bootstrap_conflict_refusal(
+        {"container": {"prefix": "fresh_"}}, {"existing": "other_"}, ["unrelated_1"]) == ""
+    assert "container 'fresh_job'" in selfservice.bootstrap_conflict_refusal(
+        {"container": {"prefix": "fresh_"}}, {"existing": "other_"}, ["fresh_job"])
+
+
+def test_agent_config_diff_cannot_grant_submit_rights_after_bootstrap(tmp_path):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    old = project.normalize(_observe_raw(workspace))
+    wide = copy.deepcopy(old)
+    wide["permissions"] = {"submit": True}
+    refused = configchange.refusal(old, wide)
+    assert "operator approval required" in refused and "permissions.submit" in refused
+
+
 def test_up_refuses_existing_smoke_daemon_and_never_starts_a_second(
         wakey_home, tmp_path, monkeypatch):
     workspace, _ = _workspace(tmp_path, wakey_home, monkeypatch)
-    stub = RemoteStub((workspace / project.FILE_NAME).read_bytes())
+    old_bytes = (workspace / project.FILE_NAME).read_bytes()
+    updated, _, _ = selfservice.add_family_config(
+        project.load(workspace / project.FILE_NAME), "train_", steps=10)
+    project.save(workspace / project.FILE_NAME, updated)
+    stub = RemoteStub(old_bytes)
     stub.online = True
     stub.mode = "smoke-only"
     monkeypatch.setattr(selfservice.remote_mod, "fetch_project_config", stub.fetch_project_config)
     monkeypatch.setattr(selfservice.remote_mod, "upload_project_config", stub.upload_project_config)
+    monkeypatch.setattr(selfservice.remote_mod, "create_project_config", stub.create_project_config)
     monkeypatch.setattr(selfservice.remote_mod, "audit_agent_call", stub.audit_agent_call)
     monkeypatch.setattr(selfservice.remote_mod, "daemon_status_rows", stub.daemon_status_rows)
     monkeypatch.setattr(selfservice.remote_mod, "start_daemon", stub.start_daemon)
     with pytest.raises(selfservice.SelfServiceError, match="smoke-only"):
         selfservice.up("p", wait_s=0.01)
-    assert not stub.started
+    assert stub.raw == old_bytes and not stub.uploads and not stub.created and not stub.started
     assert not (workspace / ".wakey" / "session.json").exists()
 
 
@@ -651,3 +844,51 @@ def test_remote_agent_audit_sanitizes_fields_and_requires_success(monkeypatch):
     monkeypatch.setattr(remote, "ssh_shell", lambda *a, **k: CompletedProcess(["ssh"], 1, "", "denied"))
     with pytest.raises(remote.RemoteError, match="audit append failed"):
         remote.audit_agent_call("lab", "up", "p", "s")
+
+
+def test_self_service_docs_observe_template_is_valid_and_has_operator_command():
+    docs = (Path(__file__).resolve().parents[1] / "docs" / "self-service.md").read_text(
+        encoding="utf-8")
+    match = re.search(r"```json\n(.*?)\n```", docs, re.S)
+    assert match is not None
+    raw = json.loads(match.group(1))
+    cfg = project.normalize(raw)
+    assert cfg["permissions"]["submit"] is False
+    assert selfservice.bootstrap_refusal(cfg) == ""
+    assert cfg["mounts"] == {"ro": [], "rw": [], "rw_by_family": {}}
+    assert cfg["gpus"]["allowed"] == [] and cfg["images"]["allow"] == []
+    assert "**Only the operator widens rights.**" in docs
+    assert "wakey.exe' project widen 'D:\\workspace\\PROJECT\\wakey.project.json'" in docs
+    assert "Paste-ready global rule text for `~/.dsh/rules/wakey.md`" in docs
+
+
+def test_project_widen_cli_is_operator_command_and_requires_submit_in_local_file(
+        tmp_path, monkeypatch, capsys):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    path = workspace / project.FILE_NAME
+    project.save(path, project.normalize(_raw(workspace)))  # default submit=true
+    calls: list[tuple[str, str, bytes, float]] = []
+
+    def fake_widen(remote_name, name, data, *, wait_s):
+        calls.append((remote_name, name, data, wait_s))
+        return {"stopped": ["observer-old"], "upload": {
+            "path": "/lab/state/projects/p.json",
+            "sha256": hashlib.sha256(data).hexdigest()}}
+
+    monkeypatch.setattr(remote, "get", lambda name: {"name": name, "dir": "/data/michael/wakeywakey"})
+    monkeypatch.setattr(remote, "project_config_command", lambda *a: "DISPLAY-ONLY")
+    monkeypatch.setattr(remote, "widen_project_config", fake_widen)
+    code = cli.cmd_project(["widen", str(path)])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert calls and calls[0][1:] == ("p", path.read_bytes(), 30.0)
+    assert "old observer(s) stopped: observer-old" in out
+    assert "next `wakey up` starts a fresh observer" in out
+
+    calls.clear()
+    observe = _observe_raw(workspace)
+    project.save(path, project.normalize(observe))
+    assert cli.cmd_project(["widen", str(path)]) == 2
+    assert "widen needs permissions.submit=true" in capsys.readouterr().err
+    assert calls == []

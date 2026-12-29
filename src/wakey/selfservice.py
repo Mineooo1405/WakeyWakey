@@ -68,7 +68,9 @@ def _resolve(project_name: str, cwd: str | Path | None = None,
     path = project.find(here)
     if path is None:
         raise SelfServiceError(
-            f"project {project_name}: no {project.FILE_NAME} in {here} or its parents")
+            f"project {project_name}: no {project.FILE_NAME} in {here} or its parents; "
+            f"next: create {here / project.FILE_NAME} (observe-only template in "
+            f"docs/self-service.md), then run `wakey up --project {project_name}` again")
     try:
         config = project.load(path)
     except (project.ProjectError, OSError) as err:
@@ -139,19 +141,105 @@ def _fetch_checked(ctx: Context) -> bytes | None:
         raise SelfServiceError(f"cannot read lab project config: {_one_line(exc)}") from exc
 
 
-def _sync_config(ctx: Context) -> dict[str, Any]:
-    """Push the local config only when its bytes differ, with a change allowlist."""
+def bootstrap_refusal(config: dict[str, Any]) -> str:
+    """Local-only safety rules for the very first lab config of a project.
+
+    The first publication grants no execution powers at all.  Widening an
+    existing project remains an operator action; an agent cannot bootstrap a
+    launcher, a mount or a queue right.
+    """
+    prefix = str((config.get("container") or {}).get("prefix") or "")
+    if len(prefix) < 3:
+        return (f"new-project bootstrap refuses prefix {prefix!r}: it is too short; "
+                "it must be at least 3 characters and end with '_'")
+    if not prefix.endswith("_"):
+        return (f"new-project bootstrap refuses prefix {prefix!r}: it does not end with '_'; "
+                "prefix must be at least 3 characters and end with '_'")
+    if (config.get("gpus") or {}).get("allowed") or (config.get("plans") or {}):
+        return ("new-project bootstrap refuses GPU launch: gpus.allowed and plans must be empty")
+    mounts = config.get("mounts") or {}
+    if mounts.get("ro") or mounts.get("rw") or mounts.get("rw_by_family"):
+        return "new-project bootstrap refuses mounts: the first lab config must have no mounts"
+    if project.submit_allowed(config):
+        return ("new-project bootstrap refuses submit rights: permissions.submit must be "
+                "false for the first lab config")
+    return ""
+
+
+def bootstrap_conflict_refusal(config: dict[str, Any], other_prefixes: dict[str, str],
+                               containers: list[str]) -> str:
+    """Lab-only safety rules: a new prefix must be disjoint and unused."""
+    prefix = str((config.get("container") or {}).get("prefix") or "")
+    for other in sorted(other_prefixes):
+        other_prefix = str(other_prefixes[other] or "")
+        # Both directions matter: "new_" overlaps an existing "new_lab_" and
+        # "n_" overlaps "new_"; selecting the shortest or longest is not enough.
+        if prefix.startswith(other_prefix) or other_prefix.startswith(prefix):
+            return (f"new-project bootstrap refuses prefix {prefix!r}: it overlaps "
+                    f"project {other!r} prefix {other_prefix!r} on the lab")
+    for container in sorted(containers):
+        if container.startswith(prefix):
+            return (f"new-project bootstrap refuses prefix {prefix!r}: container "
+                    f"{container!r} already exists on the lab")
+    return ""
+
+
+def _lab_project_prefixes(ctx: Context) -> dict[str, str]:
+    try:
+        inventory = remote_mod.list_project_configs(ctx.remote)
+    except Exception as exc:
+        raise SelfServiceError(
+            f"cannot verify lab project prefixes for {ctx.remote}: {_one_line(exc)}") from exc
+    found: dict[str, str] = {}
+    for name, raw in inventory.items():
+        try:
+            other = project.normalize(json.loads(raw.decode("utf-8")))
+        except (UnicodeDecodeError, ValueError, project.ProjectError) as exc:
+            raise SelfServiceError(
+                f"cannot verify prefix overlap: lab project config {name!r} is invalid "
+                f"({_one_line(exc)}); refusing to overwrite or guess") from exc
+        found[name] = str(other["container"]["prefix"])
+    return found
+
+
+def _sync_config(ctx: Context, *, allow_bootstrap: bool = False) -> dict[str, Any]:
+    """Push the local config only when its bytes differ, with a change allowlist.
+
+    ``allow_bootstrap`` is passed only by ``up``.  With no server baseline it
+    may create the first config after the observe-only safety checks and the
+    lab prefix/container collision checks.  ``family add`` never bootstraps.
+    """
     raw = ctx.path.read_bytes()
     old_raw = _fetch_checked(ctx)
     uploaded = False
     if old_raw is None:
-        # With no baseline snapshot there is no way to tell an agent-added
-        # family from an arbitrary mount/GPU policy.  First publication is an
-        # operator action; self-service only applies a diff to an existing
-        # operator-published project.
-        raise SelfServiceError(
-            f"project {ctx.project} has no lab config to diff against; "
-            "ask the operator to publish the initial project config first")
+        if not allow_bootstrap:
+            raise SelfServiceError(
+                f"project {ctx.project} has no lab config to diff against; "
+                "only `wakey up` may publish a safe observe-only first config")
+        blocked = bootstrap_refusal(ctx.config)
+        if blocked:
+            raise SelfServiceError(blocked)
+        prefixes = _lab_project_prefixes(ctx)
+        try:
+            containers = remote_mod.list_container_names(ctx.remote)
+        except Exception as exc:
+            raise SelfServiceError(
+                f"cannot verify lab containers for prefix {ctx.config['container']['prefix']!r}: "
+                f"{_one_line(exc)}") from exc
+        blocked = bootstrap_conflict_refusal(ctx.config, prefixes, containers)
+        if blocked:
+            raise SelfServiceError(blocked)
+        try:
+            remote_mod.create_project_config(ctx.remote, ctx.project, raw)
+        except Exception as exc:
+            raise SelfServiceError(f"cannot create first lab project config: {_one_line(exc)}") from exc
+        uploaded = True
+        check = _fetch_checked(ctx)
+        if check != raw:
+            raise SelfServiceError("sha256 check after config upload did not match local bytes")
+        return {"uploaded": uploaded, "sha256": hashlib.sha256(raw).hexdigest(),
+                "bootstrapped": True}
     if old_raw != raw:
         try:
             old = project.normalize(json.loads(old_raw.decode("utf-8")))
@@ -293,7 +381,6 @@ def _up_flow(project_name: str, cwd: str | Path | None, root: Path, *,
     ctx = _resolve(project_name, cwd, root)
     _check_live(ctx)
     _remote_audit(ctx, "up")
-    synced = _sync_config(ctx)
     rows = _rows(ctx)
     alive = [row for row in rows if row.get("pid_alive") is True]
     unsafe = next((row for row in alive if _non_observer(row)), None)
@@ -301,6 +388,9 @@ def _up_flow(project_name: str, cwd: str | Path | None, root: Path, *,
         raise SelfServiceError(
             f"daemon {unsafe.get('id')} is alive in mode {unsafe.get('mode')}; "
             "project agents may not stop it or start a launcher")
+    # Leave a running smoke-only daemon (and even its config) untouched.  The
+    # check above precedes any upload, start or registration.
+    synced = _sync_config(ctx, allow_bootstrap=True)
     if alive:
         current = sorted(alive, key=lambda row: str(row.get("id") or ""))[-1]
         daemon_id = str(current.get("id") or "")

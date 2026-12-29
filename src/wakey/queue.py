@@ -283,6 +283,10 @@ def normalize_spec(config: dict[str, Any], spec: dict[str, Any], *,
     """Validate one submission and fill the recorded defaults."""
     if not isinstance(spec, dict):
         raise QueueError("spec must be a JSON object")
+    if not project.submit_allowed(config):
+        raise QueueError(
+            f"refused: project {config.get('project')!r} has no submit rights "
+            "(permissions.submit is false); the operator must widen it", 3)
     command = _as_str_list(spec.get("command"), "command")
     if not command:
         raise QueueError("spec.command is empty")
@@ -373,8 +377,8 @@ def add_job(config: dict[str, Any], spec: dict[str, Any], preflight: dict[str, A
             wakey_dir_text: str, now: float | None = None) -> dict[str, Any]:
     """Record one submission. Never launches; the status is pending/ready/blocked."""
     project_name = config["project"]
-    ensure_dirs(project_name)
     spec = normalize_spec(config, spec, now=now)
+    ensure_dirs(project_name)
     wakey_dir_path = Path(wakey_dir_text or wakey_dir())
     ok, plan_reason = project.plan_check(config, spec["command"], spec["gpus"],
                                         spec["family"])
@@ -626,6 +630,10 @@ def _q(text: Any) -> str:
 def submit(shell: Shell, run: Args, config: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
     """Upload the envelope over *shell*, add the row with *run*, return its JSON."""
     import base64
+    if not project.submit_allowed(config):
+        raise QueueError(
+            f"refused: project {config.get('project')!r} has no submit rights "
+            "(permissions.submit is false); the operator must widen it", 3)
     payload = envelope(config, spec)
     job_id = str(spec["job_id"])
     project_name = config["project"]

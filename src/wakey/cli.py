@@ -701,7 +701,7 @@ def cmd_project(argv: list[str]) -> int:
     from wakey import project
 
     if not argv or argv[0] in ("-h", "--help", "help"):
-        print("usage: wakey project init|show|validate|set|approve|push [options]")
+        print("usage: wakey project init|show|validate|set|approve|push|widen [options]")
         return 0
     action, rest = argv[0], argv[1:]
     if action == "init":
@@ -1001,7 +1001,52 @@ def cmd_project(argv: list[str]) -> int:
             return 1
         print(f"uploaded: {result['path']}  sha256 {result['sha256']}")
         print(f"local:    {path}  sha256 {remote_mod.sha256_bytes(data)}")
-        print("project push: done (the daemon reads it at its next start)")
+        print("project push: done (a new daemon reads it at start; a running observer "
+              "only hot-reloads allowed family changes; use `project widen` for an operator change)")
+        return 0
+
+    if action == "widen":
+        from wakey import remote as remote_mod
+
+        parser = argparse.ArgumentParser(prog="wakey project widen")
+        parser.add_argument("file", nargs="?", default=None)
+        parser.add_argument("--remote", default=None, metavar="HOST")
+        parser.add_argument("--wait-s", type=float, default=30.0,
+                            help="seconds to wait for the old observer to exit (default 30)")
+        args = parser.parse_args(rest)
+        path = Path(args.file) if args.file else project.find()
+        if path is None or not Path(path).is_file():
+            print("project: no wakey.project.json found (pass a path)", file=sys.stderr)
+            return 2
+        try:
+            config = project.load(path)
+            name = str(config.get("project") or "")
+            if not name:
+                raise project.ProjectError("the file has no project name")
+            if not project.submit_allowed(config):
+                raise project.ProjectError(
+                    "widen needs permissions.submit=true in the local file; nothing changed")
+            remote_name = args.remote or str(config.get("remote") or "")
+            if not remote_name:
+                raise project.ProjectError("pass --remote HOST (the file names no remote)")
+            data = path.read_bytes()
+            displayed = remote_mod.project_config_command(
+                remote_mod.get(remote_name), str(remote_mod.get(remote_name)["dir"]), name)
+            print("operator widen: " + displayed)
+            result = remote_mod.widen_project_config(
+                remote_name, name, data, wait_s=args.wait_s)
+        except remote_mod.RemoteError as err:
+            print(f"project: {err}", file=sys.stderr)
+            return 1
+        except project.ProjectError as err:
+            print(f"project: {err}", file=sys.stderr)
+            return 2
+        uploaded = result["upload"]
+        print("old observer(s) stopped: " + (", ".join(result["stopped"]) or "none"))
+        print(f"uploaded: {uploaded['path']}  sha256 {uploaded['sha256']}")
+        print(f"local:    {path}  sha256 {remote_mod.sha256_bytes(data)}")
+        print("project widen: done; the project agent's next `wakey up` starts "
+              "a fresh observer from this config")
         return 0
 
     if action in ("show", "validate"):
@@ -1096,6 +1141,12 @@ def cmd_submit(argv: list[str]) -> int:
     except (project.ProjectError, ValueError) as err:
         print(f"submit: {err}", file=sys.stderr)
         return 2
+    if not project.submit_allowed(config):
+        print(
+            f"submit: refused: project {config['project']!r} has no submit rights "
+            "(permissions.submit is false); the operator must widen it with `wakey project widen`",
+            file=sys.stderr)
+        return 3
     if args.cpu_only:
         gpus = []
     try:

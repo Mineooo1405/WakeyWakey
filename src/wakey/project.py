@@ -175,6 +175,31 @@ def _parse_family(name: str, raw: Any) -> dict[str, Any]:
     return family
 
 
+def _parse_permissions(raw: Any) -> dict[str, bool]:
+    """Project-agent capabilities.  Only queue submission is gated today."""
+    if raw is None:
+        return {"submit": True}
+    if not isinstance(raw, dict):
+        raise ProjectError("permissions must be an object with submit (true or false)")
+    unknown = sorted(set(raw) - {"submit"})
+    if unknown:
+        raise ProjectError(f"permissions has unknown field(s): {', '.join(unknown)}")
+    submit = raw.get("submit", True)
+    if not isinstance(submit, bool):
+        raise ProjectError("permissions.submit must be true or false")
+    return {"submit": submit}
+
+
+def submit_allowed(config: dict[str, Any]) -> bool:
+    """Whether this project may accept jobs.  Absent section keeps the old default."""
+    raw = config.get("permissions")
+    if raw is None:
+        return True
+    if not isinstance(raw, dict):
+        return False
+    return raw.get("submit", True) is True
+
+
 def normalize(config: Any) -> dict[str, Any]:
     """Validate one project file and fill in every default."""
     if not isinstance(config, dict):
@@ -198,6 +223,10 @@ def normalize(config: Any) -> dict[str, Any]:
         "repo": _as_str(config.get("repo") or "", "repo"),
         "remote": _as_str(config.get("remote") or "", "remote"),
         "target": _as_str(config.get("target") or "", "target"),
+        # Existing operator configs predate this gate and remain unchanged in
+        # meaning (submit allowed).  A self-service bootstrap must set it to
+        # false explicitly; queue admission and the daemon both enforce it.
+        "permissions": _parse_permissions(config.get("permissions")),
     }
 
     data_root = _abs_posix(_as_str(config.get("data_root") or "", "data_root"), "data_root")
@@ -245,7 +274,12 @@ def normalize(config: Any) -> dict[str, Any]:
         raise ProjectError("mounts.rw_by_family must be an object of family: [mount, ...]")
     rw_by_family = {str(name): _parse_mounts(value, f"rw_by_family.{name}")
                     for name, value in rw_by_family_raw.items()}
-    if not ro and not rw and not rw_by_family:
+    if not out["permissions"]["submit"]:
+        # A new observer-only project has nothing to launch or mount yet.  Its
+        # first lab config is deliberately valid without a mount or an image;
+        # both become mandatory again as soon as the operator grants submit.
+        pass
+    elif not ro and not rw and not rw_by_family:
         raise ProjectError(
             "mounts.ro must declare at least one host:target pair; the queue never mounts "
             "data_root as a whole (it contains the wakey dir)")
@@ -273,7 +307,8 @@ def normalize(config: Any) -> dict[str, Any]:
                     f"{spec['target']} ({seen[spec['target']]} and {spec['host']})"
                     + (f" for family {family_name}" if family_name else ""))
             seen[spec["target"]] = spec["host"]
-    if not any(_under(out["workdir"], spec["target"]) for spec in ro + rw):
+    if out["permissions"]["submit"] and not any(
+            _under(out["workdir"], spec["target"]) for spec in ro + rw):
         raise ProjectError(
             f"workdir {out['workdir']} is not visible through any mount; "
             "add a mount whose target contains it")
@@ -365,7 +400,7 @@ def normalize(config: Any) -> dict[str, Any]:
     if not isinstance(images, dict):
         raise ProjectError("images must be an object")
     allow = _str_list(images.get("allow"), "images.allow")
-    if not allow:
+    if not allow and out["permissions"]["submit"]:
         raise ProjectError("images.allow must list at least one image already on the server")
     for image in allow:
         if not IMAGE_ID_RE.match(image):
@@ -1037,6 +1072,7 @@ def summary(config: dict[str, Any]) -> list[str]:
         f"project: {config['project']}",
         f"remote: {config['remote'] or '-'}  owner: {config['owner']}",
         f"target: {config['target'] or '-'}",
+        f"permissions: submit {'allowed' if submit_allowed(config) else 'disabled'}",
         f"data_root: {config['data_root']}  workdir: {config['workdir']}",
         f"container: {name_prefix(config)}<job>  regex {container_regex(config)}",
         f"gpus: {config['gpus']['allowed'] or 'none'}  "

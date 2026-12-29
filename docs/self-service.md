@@ -1,9 +1,10 @@
 # Project self-service (coverage and job families)
 
 This is the one-page contract for a project agent that needs wake coverage. The
-operator keeps the privileged commands; the agent gets two workflow commands:
-`wakey up` and `wakey family add`. No daemon restart, direct edit on the lab or
-hand-written heartbeat is needed.
+agent gets two workflow commands, `wakey up` and `wakey family add`. A new
+project needs no operator round trip for registration or observer-only
+coverage. The operator alone can widen the first config into a launcher; the
+project agent always stays inside its observe-only configuration.
 
 ## What the agent runs
 
@@ -23,18 +24,20 @@ wakey status --project PROJECT
    this live session's cwd. `DSH_SESSION_ID` and the plugin's fresh live-session
    snapshot must agree. A WakeyWakey-workspace session is never accepted for
    another project. A refusal does not touch the lab.
-2. The lab already has an operator-published copy of this project. A missing
-   lab file is refused: without a baseline, self-service cannot distinguish an
-   agent-added family from an arbitrary mount or GPU policy. When the lab copy
-   exists, self-service may publish **new job families**, insert new `family_match`
-   rules (existing rules keep their relative order), and tune progress
-   metadata. Mounts, GPUs, images, target, daemon/resources, wake policy and
-   every other field are operator-only. An unsafe diff is refused before upload;
-   a half-edited remote file is overwritten only when the change is allowed.
+2. The project config in the lab is either a safe first bootstrap or an allowed
+   change to the existing file. Normally `up` may publish only **new job
+   families**, insert new `family_match` rules (existing rules keep their
+   relative order), and tune progress metadata. Mounts, GPUs, images, target,
+   permissions, daemon/resources, wake policy and every other field are
+   operator-only. An unsafe diff is refused before upload; a half-edited remote
+   file is overwritten only when the change is allowed. The one bootstrap
+   exception is described below.
 3. One observer daemon for the project is alive. If none exists, `up` starts
    one in `observe` mode, which never launches, stops or signals containers.
-   It refuses to start beside a `smoke-only` or other unsafe alive daemon and
-   never stops one. Its heartbeat must show the config sha256 just published.
+   A live `smoke-only` (or other non-observer) daemon is checked **before** any
+   upload, start or registration. In that case `up` refuses and leaves the
+   daemon, its rows and the lab config untouched; it never stops one. The
+   observer's heartbeat must show the config sha256 just published.
 4. This session is registered for the project. Success is audited; a replaced
    registered session gets the normal `session_replaced` notice.
 5. Plugin telemetry (`wakey health`) reports this project's pin live, observer
@@ -45,6 +48,75 @@ wakey status --project PROJECT
 If an existing daemon predates `observe` there is no new heartbeat sha and
 `up` reports a timeout rather than starting a second daemon. The operator
 installs the new pyz and restarts that old daemon once.
+
+### First config: observe-only bootstrap
+
+The first lab file for a project can be created by the project agent, with no
+operator command. Put this template in the project workspace as
+`wakey.project.json`, replacing only the project name, workspace and prefix:
+
+```json
+{
+  "version": 2,
+  "project": "myproj",
+  "owner": "michael",
+  "repo": "D:\\workspace\\myproj",
+  "remote": "lab",
+  "target": "workspace:D:\\workspace\\myproj",
+  "data_root": "/data/michael",
+  "workdir": "/data/myproj",
+  "container": {"prefix": "myproj_"},
+  "mounts": {"ro": [], "rw": [], "rw_by_family": {}},
+  "gpus": {"allowed": [], "max_concurrent": 0},
+  "images": {"allow": [], "pull": "never"},
+  "families": {"default": {"timeout_min": 10, "output_gb": 0.01, "max_concurrent": 1}},
+  "permissions": {"submit": false},
+  "monitor": {"poll": 10}
+}
+```
+
+Run `wakey project validate .\wakey.project.json`, then
+`wakey up --project myproj` **from that workspace**. The config intentionally
+has no data mounts, no images and no GPU allocation, and its
+`permissions.submit: false` is required. `images.allow` may be empty only for
+this observe-only config; old files without `permissions` keep submit allowed.
+
+Only `up`, never `family add`, may use a missing lab baseline. Before creating
+the first file it also requires:
+
+- prefix at least 3 characters and ending with `_`;
+- no other lab project's prefix overlaps in either direction;
+- no existing lab container, of anyone, whose name starts with the prefix;
+- a valid observe-only config with `gpus.allowed=[]`, `plans={}`, no mounts,
+  no images and `permissions.submit=false`.
+
+The laptop generates the bytes and sha256. The lab atomically creates the file
+only if it is still absent (a unique temporary hard link in the WakeyWakey
+trash area; it never overwrites a baseline that appeared concurrently), then
+the laptop re-fetches it and requires identical bytes. The bootstrap is a
+local-plus-upload safety boundary, not a claim to use a privileged shell.
+
+This first file grants **no execution power**. `wakey submit`, the project
+queue and the daemon all enforce `permissions.submit=false`: submit/add is
+refused before a row or job folder exists, and a non-shadow launch is refused.
+The observer still watches real `PROJECT_*` containers that someone else
+started, so it can send real progress and exit wakes. A running smoke-only
+daemon is never replaced by the bootstrap observer.
+
+To let the project launch its own jobs, stop after `coverage ready` and tell
+the user what remains operator-only. The user can then widen the config as
+described under Operator notes. Widening retires the old observer; the project
+agent runs `wakey up` again from the same workspace and session. That starts a
+fresh observer on the widened file and keeps the same session registration.
+
+If `wakey.project.json` is missing, `wakey up` exits with the path to create
+and a pointer to this section. If a live session is missing, its cwd differs
+from the declared workspace, or the snapshot does not name that live session,
+`up` names the blocker before touching the lab.
+
+The offline, not-yet-approved live acceptance sequence for project `mock`
+(operator-only widening, real progress in observe mode, and the smoke-only
+refusal) is in [self-service-live-test-plan.md](self-service-live-test-plan.md).
 
 ## Family fields and matching
 
@@ -105,9 +177,30 @@ This never stops a container.
 To start an observer manually: `wakey remote daemon lab --project PROJECT
 --mode observe [--dry-run]` (the normal path is the agent's `wakey up`).
 Existing `shadow` and `smoke-only` behaviour is unchanged. Deploy/build is a
-normal operator release; this feature does not itself deploy anything. The
-operator also does the one-time initial publication of each project's config;
-after that, agents can add families without another operator round trip.
+normal operator release; this feature does not itself deploy anything.
+
+**Only the operator widens rights.** After reviewing the proposed local
+`wakey.project.json`, fill in the desired execution resources (for example
+`permissions.submit: true`, a real data mount or mounted rw output, pinned
+image IDs, approval plans and any GPU allow-list; validation rejects an
+incomplete launcher). From any PowerShell on the laptop, with no WakeyWakey
+session or `wakey up` needed, the one operator command is:
+
+```powershell
+& 'D:\WakeyWakey\.venv\Scripts\wakey.exe' project widen 'D:\workspace\PROJECT\wakey.project.json'
+```
+
+`project widen` is for the human operator only. It first checks that any live
+daemon for the project is an `observe`/`shadow` observer, asks only those exact
+ids to stop through their job-scoped STOP files, waits up to 30 seconds for
+them to exit, and only then uploads the reviewed local bytes atomically with a
+sha256 check. A live `smoke-only` daemon is never signalled: widening refuses
+and changes nothing. The ordinary `project push` command still only uploads
+and does not retire an observer; protected fields in it still require a
+restart and are refused by hot reload. After a successful `project widen`,
+the project agent runs `wakey up` again (same workspace and session) to start
+one fresh observer from the widened file; it must not need any new operator
+action for ordinary family add.
 
 Events are append-only; attempts are never erased:
 
@@ -119,3 +212,60 @@ Events are append-only; attempts are never erased:
 No audit line contains a command environment, credentials or secret values.
 The local audit is best-effort like the existing lifecycle log; the remote
 `up`/`family-add` audit write must succeed before the operation proceeds.
+
+## Paste-ready global rule text for `~/.dsh/rules/wakey.md`
+
+Replace the current **Session registration** and **Before the first launch of
+a new set of jobs** sections with the following block. Leave the other rule
+sections in place. This is text for the operator to paste; WakeyWakey does not
+edit the global rules.
+
+```markdown
+**Session registration and project onboarding**
+
+At the start of a session in a project that uses WakeyWakey, the main session
+runs from that project's workspace, in its own shell and with its own
+`$env:DSH_SESSION_ID`:
+`D:\WakeyWakey\.venv\Scripts\wakey.exe up --project <p>`.
+This validates the workspace project file, registers exactly this live session
+for `<p>`, and starts an observer daemon only when none is alive. Never copy a
+session id from chat, a handoff or another shell. If `up` refuses, report its
+exact reason and do not bypass it by editing pin files, calling operator
+commands or starting a daemon yourself.
+
+If the project file is missing, `up` prints the path to create. A fresh agent
+may create the observe-only first config from the template in
+`D:\WakeyWakey\docs\self-service.md`, choosing a prefix of at least 3
+characters ending in `_`. Validate it with `wakey project validate`, then run
+`up`. The first config is allowed only when every one of these is true:
+`permissions.submit=false`; no mounts; no image allow-list; no GPU
+allow-list/plans; the prefix overlaps no other project's prefix in either
+direction; and no lab container already starts with it. `up` checks these and
+creates the lab file atomically only when it is absent. It never overwrites a
+concurrent baseline. This first file grants no right to launch or submit a
+job; an observer wake does not grant one either. A live smoke-only or other
+non-observer daemon is not touched: `up` refuses before upload, start or
+registration. Do not stop it.
+
+If the lab already has the project config, `up` may publish only the normal
+self-service diff (new job families and their progress metadata/rules).
+Mounts, images, GPUs, target, permissions, resources and wake policy are
+operator-only. `wakey family add` never bootstraps a project.
+
+Only the user may widen the project for submission. The agent proposes the
+local file and exact changes; the user reviews and runs, in PowerShell outside
+the agent:
+`& 'D:\WakeyWakey\.venv\Scripts\wakey.exe' project widen 'D:\workspace\<p>\wakey.project.json'`.
+The agent never runs that widening command. After the user says it is done,
+the agent may run `wakey up --project <p>` again from the same workspace.
+
+**Before the first launch of a new set of jobs**
+
+- `wakey up` printing `coverage ready` confirms registration and observation;
+  it is not approval for a job. Report to the user: container prefix, job
+  count, total steps and expected minutes per job. Take minutes from stored
+  timings and name the source; if there are none, label an estimate.
+- Launch nothing until the user approves that job and the coverage report.
+  An observe-only config cannot submit at all. A changed prefix, step count or
+  job length needs a new report and approval.
+```

@@ -1109,10 +1109,10 @@ def checkpoint_config(tmp_path, *, total=1500, regex=STEP_RE):
     return config(families=families, migration=migration)
 
 
-def make_checkpoint(cfg, tmp_path, *, shadow=True, emitted=None):
+def make_checkpoint(cfg, tmp_path, *, shadow=True, emitted=None, mode=None):
     """The daemon reads its job log through the injected tail, not the real path."""
     return daemon.Daemon("dense", cfg, {"rules": {}, "poll": 60}, job_id="d-test",
-                         mode="shadow" if shadow else "smoke-only",
+                         mode=mode or ("shadow" if shadow else "smoke-only"),
                          runner=FakeDocker(), shell=free_cards(),
                          read_text=lambda path: None,
                          emit=(emitted.append if emitted is not None else (lambda event: None)),
@@ -1148,6 +1148,30 @@ def test_checkpoint_records_a_would_checkpoint_at_a_quarter_in_shadow_mode(tmp_p
     assert logged[0]["percent_source"] == "steps"
     inst.tick()
     assert len([line for line in log_rows() if line["action"] == "would_progress_check"]) == 1
+
+
+def test_checkpoint_observe_mode_sends_a_real_progress_check_wake(tmp_path):
+    cfg = checkpoint_config(tmp_path)
+    running_row(expect_min=300.0)
+    (tmp_path / "e_both_s0.log").write_text(
+        "\n".join(step_line(step) for step in (10, 200, 400)) + "\n", encoding="utf-8")
+    emitted: list[dict] = []
+    inst = make_checkpoint(cfg, tmp_path, mode="observe", emitted=emitted)
+    assert inst.shadow is True and inst.mode == "observe"  # still never dispatches
+    inst.tick()
+    events = [event for event in emitted if event.get("rule") == "progress_check"]
+    assert len(events) == 1
+    event = events[0]
+    assert event["label"] == "progress_check" and event["job"] == "e_both_s0"
+    assert event["job_name"] == "e_both_s0"
+    assert event["digest"].startswith("[wakey] progress_check e_both_s0:")
+    assert "step: 400.0" in event["digest"] and "job: e_both_s0" in event["digest"]
+    assert [line for line in log_rows() if line["action"] == "would_progress_check"] == []
+    logged = [line for line in log_rows() if line["action"] == "progress_check"]
+    assert len(logged) == 1 and logged[0]["job"] == "dense-e_both_s0"
+    assert logged[0]["reason"] == "pace"
+    inst.tick()
+    assert len([event for event in emitted if event.get("rule") == "progress_check"]) == 1
 
 
 def test_checkpoint_wakes_at_once_when_the_loss_is_nan(tmp_path):

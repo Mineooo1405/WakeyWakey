@@ -187,6 +187,36 @@ def test_a_gpu_submit_without_an_approved_plan_is_refused_and_writes_nothing():
     assert "action=queue-refuse" in audit
 
 
+def test_submit_rights_disabled_refuses_admission_before_writing_job_state():
+    cfg = config(permissions={"submit": False})
+    assert project.submit_allowed(cfg) is False
+    with pytest.raises(queue.QueueError) as caught:
+        queue.add_job(cfg, spec(name="new_job"), preflight_ok(),
+                      wakey_dir_text="/data/michael/wakeywakey")
+    assert caught.value.code == 3
+    assert "no submit rights" in str(caught.value)
+    assert "permissions.submit is false" in str(caught.value)
+    assert not queue.queue_root("dense").exists()
+    assert queue.list_rows("dense") == []
+
+
+@pytest.mark.parametrize("value", ["false", 0, None])
+def test_only_boolean_false_grants_no_rights_and_invalid_types_fail_closed(value):
+    cfg = config()
+    cfg["permissions"] = {"submit": value}
+    assert project.submit_allowed(cfg) is False
+    with pytest.raises(queue.QueueError) as caught:
+        queue.normalize_spec(cfg, spec())
+    assert caught.value.code == 3
+
+
+def test_old_operator_config_without_permissions_keeps_submit_rights():
+    cfg = config()
+    cfg.pop("permissions", None)
+    assert project.submit_allowed(cfg) is True
+    assert queue.normalize_spec(cfg, spec())["name"] == "smoke"
+
+
 def test_a_gpu_submit_matching_the_approved_plan_is_ready():
     base = config()
     command = ["python", "scripts/run_grid.py", "--name", "grid"]
@@ -233,6 +263,16 @@ def test_summary_and_render_list_the_rows():
     assert data["counts"]["ready"] == 1
     text = queue.render_status(data)
     assert "dense-20261211-1200-0001" in text and "ready" in text
+
+
+def test_remote_submit_refuses_before_upload_or_server_call_when_rights_are_off():
+    calls: list[str] = []
+    cfg = config(permissions={"submit": False})
+    with pytest.raises(queue.QueueError) as caught:
+        queue.submit(lambda script: calls.append("shell"), lambda argv: calls.append("run"),
+                     cfg, spec())
+    assert caught.value.code == 3 and "no submit rights" in str(caught.value)
+    assert calls == []
 
 
 def test_submit_uploads_the_envelope_then_adds_it_on_the_server():

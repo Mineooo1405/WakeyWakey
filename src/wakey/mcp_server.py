@@ -406,6 +406,9 @@ def _tool_submit(feed: RemoteFeed | None, arguments: dict[str, Any]) -> str:
         return f"error: no wakey.project.json at {path} (pass project_file)"
     try:
         config = project.load(path)
+        if not project.submit_allowed(config):
+            return (f"error: project {config.get('project')!r} has no submit rights "
+                    "(permissions.submit is false); the operator must widen it")
         command = remote_mod.read_cmd_file(cmd_file)
         gpus = arguments.get("gpus")
         if gpus is not None and not isinstance(gpus, list):

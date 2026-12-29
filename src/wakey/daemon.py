@@ -636,6 +636,9 @@ class Daemon:
                 out.append({**base, "action": "launch", "reason": reason,
                             "shadow": True})
                 continue
+            if not project.submit_allowed(self.config):
+                out.append({**base, "action": "wait", "reason": "submit-disabled"})
+                continue
             blocked = self._deps_block(row, status_by_id)
             if blocked:
                 out.append({**base, "action": "wait", "reason": "deps"})
@@ -824,7 +827,12 @@ class Daemon:
                 "evidence": {**summary, "job": name, "expect": checkpoint_one_line(
                     row.get("expect"))},
             }
-            if self.shadow or row.get("shadow"):
+            # Legacy shadow mode is dry-run only.  An observe daemon is also
+            # self.shadow for launch decisions (it never dispatches), but its
+            # adopted rows are real project containers: their progress_check is
+            # a real wake.  Only the legacy shadow mode / watcher shadow rows
+            # keep the would_progress_check preview.
+            if self.mode == "shadow" or row.get("shadow"):
                 queue.append_log(self.project, "would_progress_check", job=job,
                                  reason=kind, percent=summary.get("percent"),
                                  percent_source=summary.get("percent_source"),
@@ -922,6 +930,8 @@ class Daemon:
 
     def _dispatch(self, now: float, decisions: list[dict[str, Any]]) -> None:
         """Start the family smoke rows the decision marked for launch."""
+        if not project.submit_allowed(self.config):
+            return
         for decision in decisions:
             if decision["action"] != "launch" or decision.get("shadow"):
                 continue
@@ -935,6 +945,8 @@ class Daemon:
 
     def _launch(self, row: dict[str, Any], now: float) -> dict[str, Any] | None:
         """Start one smoke container, or refuse and record why (AGENTS 6.4, 6.6)."""
+        if not project.submit_allowed(self.config):
+            return None
         job = str(row.get("job_id") or "")
         name = str(row.get("name") or "")
         if str(row.get("status")) in ACTIVE or str(row.get("status")) in TERMINAL:

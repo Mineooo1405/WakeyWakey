@@ -147,6 +147,45 @@ def test_cli_submit_refuses_a_gpu_job_without_a_plan(tmp_path, capsys):
     assert queue.list_rows("dense") == []
 
 
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_cli_submit_refuses_disabled_submit_before_reading_remote_or_preflighting(
+        tmp_path, capsys, monkeypatch, dry_run):
+    from wakey import remote as remote_mod
+
+    cfg = config()
+    cfg["permissions"] = {"submit": False}
+    path = tmp_path / project.FILE_NAME
+    project.save(path, cfg)
+    cmd = tmp_path / "cmd.json"
+    cmd.write_text(json.dumps(["python", "should-never-run.py"]), encoding="utf-8")
+    monkeypatch.setattr(remote_mod, "get", lambda name: pytest.fail("remote must not be read"))
+    argv = ["submit", "--project-file", str(path), "--cmd-file", str(cmd),
+            "--family", "smoke", "--cpu-only", "--name", "refused"]
+    if dry_run:
+        argv.append("--dry-run")
+    assert cli.main(argv) == 3
+    err = capsys.readouterr().err
+    assert "refused: project 'dense' has no submit rights" in err
+    assert "permissions.submit is false" in err
+    assert queue.list_rows("dense") == []
+
+
+def test_mcp_submit_refuses_disabled_submit_before_dry_run_or_upload(tmp_path):
+    from wakey import mcp_server
+
+    cfg = config()
+    cfg["permissions"] = {"submit": False}
+    path = tmp_path / project.FILE_NAME
+    project.save(path, cfg)
+    answer = mcp_server._tool_submit(object(), {
+        "project_file": str(path), "cmd_file": str(tmp_path / "never-read.json"),
+        "family": "smoke", "gpus": [], "dry_run": False,
+    })
+    assert answer.startswith("error: project 'dense' has no submit rights")
+    assert "permissions.submit is false" in answer
+    assert queue.list_rows("dense") == []
+
+
 def test_mcp_lists_the_queue_tools_and_serves_status_and_cancel(tmp_path):
     from wakey import mcp_server
 

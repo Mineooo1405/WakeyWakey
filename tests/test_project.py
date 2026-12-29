@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import copy
 from pathlib import Path
 
 import pytest
@@ -712,3 +713,32 @@ def test_progress_check_at_is_canonical_and_checkpoint_at_is_still_read(tmp_path
     assert '"progress_check_at": 0.4' in text and '"checkpoint_at"' not in text
     loaded = project.load(saved)
     assert loaded["families"]["qf"]["progress_check_at"] == 0.40
+
+
+def test_permissions_default_to_submit_and_old_operator_configs_keep_their_meaning():
+    cfg = project.normalize(copy.deepcopy(DENSE))
+    assert cfg["permissions"] == {"submit": True}
+    assert project.submit_allowed(cfg) is True
+    assert "permissions: submit allowed" in "\n".join(project.summary(cfg))
+
+
+def test_observe_only_permissions_allow_a_config_without_mounts_gpus_or_images():
+    raw = copy.deepcopy(DENSE)
+    raw["mounts"] = {"ro": [], "rw": [], "rw_by_family": {}}
+    raw["gpus"]["allowed"] = []
+    raw["images"] = {"allow": []}
+    raw["permissions"] = {"submit": False}
+    cfg = project.normalize(raw)
+    assert cfg["permissions"] == {"submit": False}
+    assert project.submit_allowed(cfg) is False
+    assert project.effective_gpus(cfg, [0, 1]) == []
+    assert "permissions: submit disabled" in "\n".join(project.summary(cfg))
+
+
+@pytest.mark.parametrize("permissions", ["nope", [], {"submit": "false"},
+                                          {"submit": 0}, {"submit": True, "gpu": True}])
+def test_permissions_reject_invalid_values_and_unknown_fields(permissions):
+    raw = copy.deepcopy(DENSE)
+    raw["permissions"] = permissions
+    with pytest.raises(project.ProjectError, match="permissions"):
+        project.normalize(raw)

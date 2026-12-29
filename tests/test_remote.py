@@ -7,6 +7,8 @@ real CLI against the fake remote's state directory.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import re
@@ -588,3 +590,138 @@ def test_queue_rows_reads_the_summary_shape(monkeypatch):
     monkeypatch.setattr(remote, "ssh_exec",
                         lambda spec, args, timeout=120: Proc())
     assert remote.queue_rows("lab") == [{"name": "pn_k4_s1"}]
+
+
+def test_lab_project_inventory_reads_exact_bytes_for_every_json_config(monkeypatch):
+    wanted = {"dense": b'{"project":"dense"}\r\n', "mock": b'{"project":"mock"}\n'}
+    payload = "".join(
+        f"{name}.json\t{base64.b64encode(raw).decode('ascii')}\n"
+        for name, raw in wanted.items()).encode("ascii")
+    seen: dict = {}
+
+    def fake_shell(record, script, *, data=None, timeout=120.0):
+        seen.update(script=script, data=data, timeout=timeout)
+        return cp(0, payload, b"")
+
+    monkeypatch.setattr(remote, "get", lambda name: {"name": name, "dir": "/data/michael/wakeywakey"})
+    monkeypatch.setattr(remote, "ssh_shell", fake_shell)
+    assert remote.list_project_configs("lab") == wanted
+    assert seen["data"] == b""  # byte mode, no newline conversion
+    assert "base64 <" in seen["script"] and "for f in" in seen["script"]
+    assert "mv " not in seen["script"] and "rm " not in seen["script"]
+
+
+@pytest.mark.parametrize("stdout,errcode", [(b"not-a-line", 0), (b"", 7)])
+def test_lab_project_inventory_fails_closed_on_transport_or_format_error(
+        monkeypatch, stdout, errcode):
+    monkeypatch.setattr(remote, "get", lambda name: {"name": name, "dir": "/w`/wakey"})
+    monkeypatch.setattr(
+        remote, "ssh_shell",
+        lambda *args, **kwargs: cp(errcode, stdout, b"permission denied" if errcode else b""))
+    with pytest.raises(remote.RemoteError,
+                       match="cannot (list project configs|decode lab project config)|unexpected project config inventory"):
+        remote.list_project_configs("lab")
+
+
+def test_lab_container_names_include_stopped_and_ignore_blank_lines(monkeypatch):
+    monkeypatch.setattr(remote, "get", lambda name: {"name": name})
+    monkeypatch.setattr(remote, "ssh_shell", lambda *args, **kwargs: cp(0, "fresh_job\n\nold_stopped\n"))
+    assert remote.list_container_names("lab") == ["fresh_job", "old_stopped"]
+    monkeypatch.setattr(remote, "ssh_shell", lambda *args, **kwargs: cp(1, "", "docker unavailable"))
+    with pytest.raises(remote.RemoteError, match="docker unavailable"):
+        remote.list_container_names("lab")
+
+
+def test_create_project_config_is_write_once_and_never_uses_replace_upload(monkeypatch):
+    data = b'{"project":"fresh"}\n'
+    digest = hashlib.sha256(data).hexdigest()
+    calls: list[tuple[str, bytes | None]] = []
+
+    def fake_shell(record, script, *, data=None, timeout=120.0):
+        calls.append((script, data))
+        if len(calls) == 1:
+            assert "ln " in script and "cat >" in script and ".trash" in script
+            assert "mv " not in script and "rm " not in script
+            return cp(0)
+        if len(calls) == 2:
+            assert script.startswith("sha256sum ") and data is None
+            return cp(0, f"{digest}  /data/michael/wakeywakey/state/projects/fresh.json\n")
+        return cp(1)
+    monkeypatch.setattr(remote, "get", lambda name: {"name": name, "dir": "/data/michael/wakeywakey"})
+    monkeypatch.setattr(remote, "ssh_shell", fake_shell)
+    created = remote.create_project_config("lab", "fresh", data)
+    assert created["sha256"] == digest
+    assert len(calls) == 2  # create attempt + sha verification, no replace
+
+    calls.clear()
+    monkeypatch.setattr(remote, "ssh_shell",
+                        lambda *args, **kwargs: (calls.append((args[1], kwargs.get("data"))), cp(1, "", "target exists"))[1])
+    with pytest.raises(remote.RemoteError, match="target exists"):
+        remote.create_project_config("lab", "fresh", data)
+    assert len(calls) == 1  # failed create never proceeds to sha or a replace
+
+
+def test_create_project_config_sha_mismatch_is_loud(monkeypatch):
+    def fake_shell(record, script, *, data=None, timeout=120.0):
+        if script.startswith("sha256sum "):
+            return cp(0, "0" * 64 + "  //target\n")
+        return cp(0)
+    monkeypatch.setattr(remote, "get", lambda name: {"name": name, "dir": "/data/michael/wakeywakey"})
+    monkeypatch.setattr(remote, "ssh_shell", fake_shell)
+    with pytest.raises(remote.RemoteError, match="sha256 mismatch after first config create"):
+        remote.create_project_config("lab", "fresh", b"payload")
+
+
+def test_operator_widen_stops_only_the_old_observer_then_uploads(monkeypatch):
+    rows = [{"id": "obs-1", "project": "mock", "pid_alive": True, "mode": "observe"}]
+    stopped: list[str] = []
+    uploaded: list[tuple[str, str, bytes]] = []
+
+    def fake_stop(name, daemon_ref):
+        stopped.append(daemon_ref)
+        rows[0]["pid_alive"] = False
+        return "/home/jobs/obs-1/STOP"
+
+    def fake_upload(name, project_name, data):
+        uploaded.append((name, project_name, data))
+        return {"path": "/lab/state/projects/mock.json",
+                "sha256": hashlib.sha256(data).hexdigest()}
+
+    monkeypatch.setattr(remote, "get", lambda name: {"name": name})
+    monkeypatch.setattr(remote, "daemon_status_rows", lambda name, project: [dict(r) for r in rows])
+    monkeypatch.setattr(remote, "stop_daemon", fake_stop)
+    monkeypatch.setattr(remote, "upload_project_config", fake_upload)
+    result = remote.widen_project_config("lab", "mock", b"widened")
+    assert stopped == ["obs-1"]
+    assert uploaded == [("lab", "mock", b"widened")]
+    assert result["stopped"] == ["obs-1"]
+    assert result["upload"]["sha256"] == hashlib.sha256(b"widened").hexdigest()
+
+
+def test_operator_widen_never_signals_smoke_only_or_uploads(monkeypatch):
+    rows = [{"id": "smoke-1", "project": "mock", "pid_alive": True, "mode": "smoke-only"}]
+    touched: list[str] = []
+    monkeypatch.setattr(remote, "get", lambda name: {"name": name})
+    monkeypatch.setattr(remote, "daemon_status_rows", lambda name, project: [dict(r) for r in rows])
+    monkeypatch.setattr(remote, "stop_daemon", lambda *a: touched.append("stop"))
+    monkeypatch.setattr(remote, "upload_project_config", lambda *a: touched.append("upload"))
+    with pytest.raises(remote.RemoteError, match="mode smoke-only; it was not stopped"):
+        remote.widen_project_config("lab", "mock", b"widened")
+    assert touched == []
+    assert rows[0]["pid_alive"] is True
+
+
+def test_operator_widen_waits_for_exit_before_upload_and_fails_loud_on_timeout(monkeypatch):
+    rows = [{"id": "obs-1", "project": "mock", "pid_alive": True, "mode": "observe"}]
+    stopped: list[str] = []
+    uploaded: list[bytes] = []
+    monkeypatch.setattr(remote, "get", lambda name: {"name": name})
+    monkeypatch.setattr(remote, "daemon_status_rows", lambda name, project: [dict(r) for r in rows])
+    monkeypatch.setattr(remote, "stop_daemon", lambda name, daemon_ref: stopped.append(daemon_ref))
+    monkeypatch.setattr(remote, "upload_project_config", lambda *a: uploaded.append(a[-1]))
+    ticks = iter([0.0, 1.0])
+    with pytest.raises(remote.RemoteError, match="still alive; no config was uploaded"):
+        remote.widen_project_config("lab", "mock", b"widened", wait_s=1.0,
+                                    interval=0.0, clock=lambda: next(ticks), sleep=lambda s: None)
+    assert stopped == ["obs-1"]  # STOP was requested for the exact observed id
+    assert uploaded == []       # but a still-running observer causes a loud refusal

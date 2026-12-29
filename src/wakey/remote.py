@@ -495,6 +495,46 @@ def upload_project_config(name: str, project_name: str, data: bytes) -> dict[str
     return {"remote": remote["name"], "path": target, "sha256": actual}
 
 
+def create_project_config(name: str, project_name: str, data: bytes) -> dict[str, Any]:
+    """Create a first project config without ever replacing an existing one.
+
+    ``upload_project_config`` intentionally replaces (and trashes) an existing
+    config.  Bootstrap needs create-if-absent semantics: another session may
+    have won a race after the prefix inventory was read.  The payload is first
+    written under ``.trash`` and hard-linked into place, so a failed create
+    never touches the winning config and leaves no file in ``projects/``.
+    """
+    remote = get(name)
+    directory = str(remote["dir"])
+    root = _join(directory, STATE_NAME, "projects")
+    trash = _join(directory, TRASH)
+    target = _join(root, f"{project_name}.json")
+    nonce = f"{time.time_ns()}-{secrets.token_hex(4)}"
+    staged = _join(trash, f"{project_name}.json.bootstrap-{nonce}")
+    audit = _join(directory, AUDIT_NAME)
+    script = (
+        f"mkdir -p {shlex.quote(root)} {shlex.quote(trash)}; "
+        f"printf '%s session=- action=project-config-bootstrap target=%s\\n' "
+        f"\"$(date -u +%FT%TZ)\" {shlex.quote(target)} >> {shlex.quote(audit)}; "
+        f"if cat > {shlex.quote(staged)} && ln {shlex.quote(staged)} {shlex.quote(target)}; "
+        "then exit 0; else echo 'target exists or remote create failed' >&2; exit 1; fi"
+    )
+    proc = ssh_shell(remote, script, data=data, timeout=120.0)
+    if proc.returncode != 0:
+        err = proc.stderr if isinstance(proc.stderr, str) else proc.stderr.decode(errors="replace")
+        raise RemoteError(
+            f"first config create for {target} refused/failed: "
+            f"{err.strip()[-400:] or f'exit {proc.returncode}'}")
+    expected = sha256_bytes(data)
+    check = ssh_shell(remote, f"sha256sum {shlex.quote(target)}", timeout=30.0)
+    out = check.stdout if isinstance(check.stdout, str) else check.stdout.decode(errors="replace")
+    actual = parse_sha256sum(out)
+    if check.returncode != 0 or actual != expected:
+        raise RemoteError(f"sha256 mismatch after first config create at {target}: "
+                          f"expected {expected}, got {actual or 'nothing'}")
+    return {"remote": remote["name"], "path": target, "sha256": actual}
+
+
 def fetch_project_config(name: str, project_name: str) -> bytes | None:
     """Read the server's exact project-config bytes; None if it is not there yet."""
     remote = get(name)
@@ -513,6 +553,60 @@ def fetch_project_config(name: str, project_name: str) -> bytes | None:
             f"cannot read project config for {project_name!r} on {remote['name']}: "
             f"{err.decode(errors='replace').strip()[-400:]}")
     return out
+
+
+def list_project_configs(name: str) -> dict[str, bytes]:
+    """Read every lab project config (for collision checks and operator views).
+
+    The lab is the authority: callers must not derive the set of taken prefixes
+    from local files.  Output is ``filename<TAB>base64(raw bytes)`` per line so
+    embedded newlines and Windows/Linux newline differences survive intact.
+    This is a read-only command.
+    """
+    remote = get(name)
+    root = _join(str(remote["dir"]), STATE_NAME, "projects")
+    script = (
+        f"if [ -d {shlex.quote(root)} ]; then "
+        f"for f in {shlex.quote(root)}/*.json; do "
+        "[ -f \"$f\" ] || continue; "
+        "printf '%s\\t' \"${f##*/}\"; base64 < \"$f\" | tr -d '\\n'; printf '\\n'; "
+        "done; fi"
+    )
+    proc = ssh_shell(remote, script, data=b"", timeout=60.0)
+    out = proc.stdout if isinstance(proc.stdout, bytes) else str(proc.stdout).encode()
+    err = proc.stderr if isinstance(proc.stderr, bytes) else str(proc.stderr).encode()
+    if proc.returncode != 0:
+        raise RemoteError(
+            f"cannot list project configs on {name!r}: "
+            f"{err.decode(errors='replace').strip()[-400:] or f'exit {proc.returncode}'}")
+    found: dict[str, bytes] = {}
+    for line in out.decode("ascii", errors="strict").splitlines():
+        if not line.strip():
+            continue
+        filename, sep, payload = line.partition("\t")
+        if not sep or not filename.endswith(".json") or "/" in filename or "\\" in filename:
+            raise RemoteError(f"unexpected project config inventory line from {name!r}")
+        project_name = filename[:-5]
+        try:
+            raw = base64.b64decode(payload, validate=True)
+        except ValueError as exc:
+            raise RemoteError(
+                f"cannot decode lab project config {project_name!r} on {name!r}") from exc
+        found[project_name] = raw
+    return found
+
+
+def list_container_names(name: str) -> list[str]:
+    """All Docker container names on the lab, including stopped ones (read-only)."""
+    remote = get(name)
+    proc = ssh_shell(remote, "docker ps -a --format '{{.Names}}'", timeout=60.0)
+    out = proc.stdout if isinstance(proc.stdout, str) else proc.stdout.decode(errors="replace")
+    err = proc.stderr if isinstance(proc.stderr, str) else proc.stderr.decode(errors="replace")
+    if proc.returncode != 0:
+        raise RemoteError(
+            f"cannot list lab containers on {name!r}: "
+            f"{(err or out).strip()[-400:] or f'exit {proc.returncode}'}")
+    return [line.strip() for line in out.splitlines() if line.strip()]
 
 
 def audit_agent_call(name: str, action: str, project: str, session: str = "") -> str:
@@ -966,6 +1060,59 @@ def stop_daemon(name: str, daemon_ref: str) -> str:
     if proc.returncode != 0:
         raise RemoteError(f"remote daemon stop failed: {(err or out).strip()[-400:]}")
     return path
+
+
+def widen_project_config(name: str, project_name: str, data: bytes, *,
+                         wait_s: float = 30.0, interval: float = 0.5,
+                         sleep=time.sleep, clock=time.monotonic) -> dict[str, Any]:
+    """Operator-only: replace a project config and retire its old observer.
+
+    A running observer deliberately refuses operator-owned changes such as
+    submit rights, mounts or GPUs.  The widening command therefore stops only
+    the exact alive observer ids it just read, waits for them to exit, and
+    only then uploads the reviewed local bytes.  The project agent's next
+    ``wakey up`` starts a fresh observer that reads the widened file.  A live
+    smoke-only daemon is never signalled and blocks the operation.
+    """
+    remote = get(name)
+    rows = daemon_status_rows(name, project_name)
+    alive = [row for row in rows
+             if str(row.get("project") or "") == project_name
+             and row.get("pid_alive") is True]
+    unsafe = next((row for row in alive
+                   if str(row.get("mode") or "") not in ("observe", "shadow")), None)
+    if unsafe is not None:
+        raise RemoteError(
+            f"cannot widen {project_name}: daemon {unsafe.get('id')} is alive in "
+            f"mode {unsafe.get('mode')}; it was not stopped and no config was uploaded")
+    stopped: list[str] = []
+    for row in sorted(alive, key=lambda item: str(item.get("id") or "")):
+        daemon_ref = str(row.get("id") or "")
+        if not daemon_ref:
+            raise RemoteError(f"cannot widen {project_name}: alive observer has no id")
+        stop_daemon(name, daemon_ref)
+        stopped.append(daemon_ref)
+    if stopped:
+        deadline = clock() + max(0.0, float(wait_s))
+        while True:
+            try:
+                current = daemon_status_rows(name, project_name)
+            except RemoteError:
+                raise
+            still = [row for row in current
+                     if str(row.get("project") or "") == project_name
+                     and row.get("pid_alive") is True]
+            if not still:
+                break
+            now = clock()
+            if now >= deadline:
+                names = ", ".join(str(row.get("id") or "?") for row in still)
+                raise RemoteError(
+                    f"cannot widen {project_name}: observer {names} is still alive; "
+                    "no config was uploaded")
+            sleep(max(0.0, min(float(interval), deadline - now)))
+    result = upload_project_config(name, project_name, data)
+    return {"upload": result, "stopped": stopped}
 
 
 if __name__ == "__main__":  # pragma: no cover - manual helper
