@@ -768,6 +768,26 @@ class Monitor:
         self._apply_episodes()
         self._recover_pending_exits(now=self.clock())
 
+    def reload_config(self, config: dict[str, Any]) -> bool:
+        """Replace only the rules view; keep all observed state and episodes.
+
+        Called by the daemon at a tick boundary for the project-agent-owned
+        family fields.  Never reconstruct the object here: its cursors,
+        pending-exit claims and container history are what prevent a repeated
+        or lost event across a config change.
+        """
+        normalized = rules.normalize_rules(config)
+        stable = ("project", "name_regex", "exclude", "container_to_job", "target",
+                  "status_file", "plan_file", "watchers", "watcher_glob",
+                  "watcher_pid_file", "watcher_max_age_min", "poll")
+        changed = [key for key in stable if normalized.get(key) != self.config.get(key)]
+        if changed:
+            raise ValueError("not hot-reloadable monitor fields: " + ", ".join(changed))
+        if normalized == self.config:
+            return False
+        self.config = normalized
+        return True
+
     # -- persistence -------------------------------------------------------
 
     def _state_path(self) -> Path:

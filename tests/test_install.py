@@ -99,7 +99,7 @@ def test_install_writes_rows_and_backup(tmp_path, monkeypatch, capsys):
     patch = _patch(profile)
     assert "      wakey:" in patch
     assert 'transport: stdio' in patch
-    assert 'WAKEY_HOME: "D:/WakeyWakey/.wakey"' in patch
+    assert f'WAKEY_HOME: "{installer.REPO_ROOT.as_posix()}/.wakey"' in patch
     assert 'WAKEY_MAX_WAIT: "590"' in patch
     # the other server and the unrelated row survive
     assert "other:" in patch and '"other.exe"' in patch

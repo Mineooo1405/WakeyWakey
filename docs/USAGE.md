@@ -10,6 +10,8 @@ M10–M15 all passed; M08/M09 were dropped. GPU jobs through `wakey submit` in l
 delivered while the DSH app is closed or the PC sleeps**; the server event waits and can arrive
 late after the app/bridge resumes. See the completed acceptance record in [j](#j-mock-project--acceptance-record).
 The short new-project walkthrough is in [README.md](../README.md#start-a-new-project).
+For the project-agent workflow (`wakey up`, `wakey family add`, observe mode and
+hot reload), see [self-service.md](self-service.md).
 
 Contents
 

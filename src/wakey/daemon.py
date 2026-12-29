@@ -24,6 +24,7 @@ are adopted as ``running`` rows.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import signal
@@ -33,12 +34,17 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from wakey import (checkpoint, digest, events, guard, monitor, preflight, project, queue,
-                   state)
+from wakey import (checkpoint, configchange, digest, events, guard, monitor, preflight, project,
+                   queue, state)
 from wakey.util import pid_alive, proc_start, read_json, write_json
 
 SHADOW_REASON = "shadow mode: decisions only"
-MODES = ("shadow", "smoke-only")
+MODES = ("shadow", "smoke-only", "observe")
+# ``observe`` is the self-service project mode: it only watches containers and
+# never launches or removes one.  Unlike the legacy shadow/smoke-only modes it
+# can stop itself when there has been no project container for seven days; the
+# next ``wakey up`` starts a new observer with a fresh idle window.
+IDLE_STOP_SECONDS = 7 * 24 * 60 * 60
 SMOKE_FAMILY = "smoke"
 SMOKE_JOB_PREFIX = "smoke_"
 SMOKE_LIMITS = dict(project.SMOKE_LIMITS)
@@ -60,6 +66,10 @@ class DaemonError(RuntimeError):
 
 class DaemonStopped(RuntimeError):
     """STOP present, or SIGTERM/SIGINT."""
+
+
+class DaemonIdle(DaemonStopped):
+    """An observer has had no project container for seven days."""
 
 
 def _wall_clock() -> float:
@@ -94,7 +104,8 @@ class DaemonState:
     """Small, persisted tick memory: card polls, reserved sets, warned keys."""
 
     FIELDS = ("polls", "cards", "free_cards", "ticks", "skipped", "decisions",
-              "checkpointed", "last_summary_at", "progress", "events_since", "die")
+              "checkpointed", "last_summary_at", "progress", "events_since", "die",
+              "idle_since")
 
     def __init__(self) -> None:
         self.polls: dict[str, int] = {}
@@ -111,6 +122,10 @@ class DaemonState:
         self.events_since = 0.0
         # container -> {"exit": code, "at": epoch} from ``docker events … die``
         self.die: dict[str, dict[str, Any]] = {}
+        # Observe-only lifetime window.  None until the first tick has checked
+        # the container list; then it is the last tick that saw a container (or
+        # the first empty tick).  It is persisted, not derived from process age.
+        self.idle_since: float | None = None
 
     def load(self, data: dict[str, Any]) -> None:
         if not isinstance(data, dict):
@@ -137,6 +152,11 @@ class DaemonState:
             self.last_summary_at = float(data.get("last_summary_at") or 0.0)
         except (TypeError, ValueError):
             self.last_summary_at = 0.0
+        value = data.get("idle_since")
+        try:
+            self.idle_since = float(value) if value is not None else None
+        except (TypeError, ValueError):
+            self.idle_since = None
 
     def as_dict(self) -> dict[str, Any]:
         return {"polls": self.polls, "cards": self.cards, "ticks": self.ticks,
@@ -145,7 +165,8 @@ class DaemonState:
                 "checkpointed": self.checkpointed,
                 "progress": self.progress, "events_since": self.events_since,
                 "die": self.die,
-                "last_summary_at": self.last_summary_at}
+                "last_summary_at": self.last_summary_at,
+                "idle_since": self.idle_since}
 
 
 # ---------------------------------------------------------------------------
@@ -162,7 +183,8 @@ class Daemon:
                  log_tail: Callable[[str], str] | None = None,
                  emit: Callable[[dict[str, Any]], None] | None = None,
                  clock: Callable[[], float] | None = None,
-                 sleep: Callable[[float], None] | None = None):
+                 sleep: Callable[[float], None] | None = None,
+                 config_path: str | Path | None = None):
         self.project = project_name
         self.config = config
         self.mode = str(mode or ("shadow" if shadow else "live"))
@@ -170,7 +192,7 @@ class Daemon:
             raise DaemonError(f"unknown daemon mode {self.mode!r}; modes: {', '.join(MODES)}")
         if self.mode == "live":
             raise DaemonError("mode live is not implemented; use shadow or smoke-only")
-        self.shadow = self.mode == "shadow"
+        self.shadow = self.mode in ("shadow", "observe")
         self.job_id = job_id or ("d" + time.strftime("%Y%m%d-%H%M%S") + "-"
                                  + os.urandom(2).hex())
         self.directory = state.job_dir(self.job_id)
@@ -181,6 +203,19 @@ class Daemon:
         self.emit = emit or self._default_emit
         self.clock = clock or _wall_clock
         self.sleep = sleep or _sleep
+        # Hot-reload is keyed by the exact bytes of the server-side project
+        # config.  A direct Daemon(...) in an old test has no path and simply
+        # keeps its constructor snapshot, as before.
+        self.config_path = Path(config_path) if config_path is not None else None
+        self._config_sha256 = ""
+        if self.config_path is not None:
+            try:
+                self._config_sha256 = hashlib.sha256(self.config_path.read_bytes()).hexdigest()
+            except OSError:
+                self._config_sha256 = ""
+        self.config_generation = 1 if self._config_sha256 else 0
+        self.reload_error = ""
+        self._last_reload_attempt = ""
         self.state = DaemonState()
         self._load()
         rules_cfg = dict(rules_config or {})
@@ -218,6 +253,77 @@ class Daemon:
     def _save(self) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
         write_json(self._state_path(), self.state.as_dict())
+
+    # -- hot config --------------------------------------------------------
+
+    def _reload_config(self) -> bool:
+        """Adopt changed job-family rules at a tick boundary, preserving state.
+
+        The monitor, its saved container/log cursors, episode ledger and
+        checkpoint marks are not recreated.  Thus a reload cannot make a
+        still-running container look new or allow the same exit to be published
+        twice.  A bad or operator-only change is reported in the heartbeat and
+        the last good config keeps running; ``wakey up`` surfaces that error.
+        """
+        if self.config_path is None:
+            return False
+        try:
+            raw = self.config_path.read_bytes()
+        except OSError as err:
+            self.reload_error = f"cannot read project config {self.config_path}: {err}"
+            return False
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest == self._config_sha256:
+            # Reverting a bad edit back to the last good bytes clears the
+            # warning without pretending that a new generation was loaded.
+            if self.reload_error:
+                self.reload_error = ""
+                guard.audit("daemon-config-reload",
+                            f"id={self.job_id} project={self.project} sha256={digest} "
+                            f"generation={self.config_generation} reverted")
+            self._last_reload_attempt = ""
+            return False
+        if digest == self._last_reload_attempt and self.reload_error:
+            return False  # already refused these exact bytes; do not spam the log
+        self._last_reload_attempt = digest
+        try:
+            new_config = project.load(self.config_path)
+            if new_config.get("project") != self.project:
+                raise project.ProjectError(
+                    f"declares project {new_config.get('project')!r}, not {self.project!r}")
+            blocked = configchange.blocked_changes(self.config, new_config)
+            if blocked:
+                raise configchange.ConfigChangeError(
+                    "restart or operator action required for " + ", ".join(blocked[:8]))
+            new_rules = rules_for(new_config)
+            new_rules.setdefault("project", self.project)
+            new_rules.setdefault("name_regex", project.container_regex(new_config))
+            new_rules.setdefault("exclude", [])
+            new_rules.setdefault("poll", 60)
+            new_rules.setdefault("target", str(new_config.get("target") or ""))
+            # ``--poll`` is an explicit operator runtime override.  It is not
+            # part of the project config and survives a family-only reload.
+            new_rules["poll"] = self.poll
+        except (OSError, ValueError, project.ProjectError,
+                configchange.ConfigChangeError, DaemonError) as err:
+            self.reload_error = str(err)
+            guard.audit("daemon-config-refused",
+                        f"id={self.job_id} project={self.project} sha256={digest} "
+                        f"reason={self.reload_error}")
+            return False
+        # Commit only after validation and normalization both succeeded.
+        self.monitor.reload_config(new_rules)
+        self.config = new_config
+        self.rules_config = new_rules
+        self.poll = float(new_rules.get("poll") or 60)
+        self._config_sha256 = digest
+        self.config_generation += 1
+        self.reload_error = ""
+        self._last_reload_attempt = ""
+        guard.audit("daemon-config-reload",
+                    f"id={self.job_id} project={self.project} sha256={digest} "
+                    f"generation={self.config_generation}")
+        return True
 
     # -- project cursor ----------------------------------------------------
 
@@ -295,6 +401,9 @@ class Daemon:
             "project": self.project, "mode": self.mode,
             "shadow": self.shadow, "poll_s": self.poll,
             "target": str(self.config.get("target") or ""),
+            "config_sha256": self._config_sha256,
+            "config_generation": self.config_generation,
+            "reload_error": self.reload_error,
             "command": "daemon run",
             "params": {"project": self.project, "mode": self.mode, "shadow": self.shadow,
                        "poll": self.poll},
@@ -317,7 +426,11 @@ class Daemon:
             last_tick_at=now, tick_s=self.poll, poll_s=self.poll,
             mode=self.mode, shadow=self.shadow,
             status=status, target=str(self.rules_config.get("target") or ""),
-            id=self.job_id, ticks=self.state.ticks)
+            id=self.job_id, ticks=self.state.ticks,
+            config_sha256=self._config_sha256,
+            config_generation=self.config_generation,
+            reload_error=self.reload_error,
+            idle_since=self.state.idle_since)
 
     def _default_emit(self, event: dict[str, Any]) -> None:
         event.setdefault("wake_cap_per_hour", self.rules_config.get("wake_cap_per_hour"))
@@ -331,6 +444,9 @@ class Daemon:
         scoped_stop = self.directory / "STOP"
         if guard.stop_requested() or scoped_stop.exists():
             raise DaemonStopped(str(scoped_stop) if scoped_stop.exists() else guard.STOP_FILE)
+        # Adopt a changed family table before this tick's classification and
+        # checkpoint pass.  The monitor object and all persisted cursors stay.
+        self._reload_config()
         now = self.clock()
         # 1. the rules, exactly as the monitor runs them (container_exited,
         #    queue_empty, stall, early_error, ...)
@@ -361,6 +477,25 @@ class Daemon:
         seen = {name: str((self.state.die.get(name) or {}).get("id") or "")
                 for name in self.monitor.state.containers}
         self._save_cursor(now, seen=seen)
+        # 3c. self-service observer lifetime: seven days since the last tick
+        #     that saw a project container.  The idle window is persisted and
+        #     survives a daemon restart; an operator command or a fresh start
+        #     after expiry gets a new window.
+        if self.mode == "observe":
+            if current:
+                self.state.idle_since = now
+            elif self.state.idle_since is None:
+                self.state.idle_since = now
+            try:
+                idle_for = now - float(self.state.idle_since)
+            except (TypeError, ValueError):
+                self.state.idle_since = now
+                idle_for = 0.0
+            if idle_for >= IDLE_STOP_SECONDS:
+                self._save()
+                raise DaemonIdle(
+                    f"no project containers for {idle_for:.0f}s "
+                    f"(limit {IDLE_STOP_SECONDS}s); wakey up starts a fresh observer")
         # 3b. one mid-job checkpoint per job: the log says how far it got
         self._checkpoint(now)
         # 4. read-only GPU snapshot, then the dispatch decision
@@ -1805,6 +1940,13 @@ class Daemon:
             while True:
                 try:
                     self.tick()
+                except DaemonIdle:
+                    guard.audit("daemon-idle-stop",
+                                f"id={self.job_id} project={self.project} "
+                                f"idle_since={self.state.idle_since} "
+                                f"limit_s={IDLE_STOP_SECONDS}")
+                    self._finish_meta("idle_stopped")
+                    return 0
                 except DaemonStopped:
                     self._finish_meta("stopped")
                     return 0
@@ -1880,16 +2022,24 @@ def rules_for(config: dict[str, Any], path: str = "") -> dict[str, Any]:
 def run(project_name: str, *, shadow: bool = True, mode: str = "",
         poll: float | None = None,
         rules_path: str = "", once: bool = False, daemon_id: str = "") -> int:
+    config_path = queue.config_path(project_name)
     config = load_project(project_name)
     rules_config = rules_for(config, rules_path)
     if poll is not None:
         rules_config["poll"] = float(poll)
     daemon = Daemon(project_name, config, rules_config, job_id=daemon_id, shadow=shadow,
-                    mode=mode)
+                    mode=mode, config_path=config_path)
     if once:
         daemon._start_meta()
         try:
             decisions = daemon.tick()
+        except DaemonIdle:
+            guard.audit("daemon-idle-stop",
+                        f"id={daemon.job_id} project={daemon.project} "
+                        f"idle_since={daemon.state.idle_since} "
+                        f"limit_s={IDLE_STOP_SECONDS}")
+            daemon._finish_meta("idle_stopped")
+            return 0
         except DaemonStopped:
             daemon._finish_meta("stopped")
             return 0
@@ -1926,3 +2076,11 @@ def status(project_name: str = "") -> str:
                      f"pid={row['pid']} alive={row['pid_alive']} age={age}s "
                      f"poll={poll}s target={row.get('target') or '-'}{stale}")
     return "\n".join(lines)
+
+
+def status_json(project_name: str = "") -> str:
+    """Machine-readable heartbeat rows for the self-service readiness check."""
+    rows = state.read_daemons()
+    if project_name:
+        rows = [row for row in rows if row["project"] == project_name]
+    return json.dumps(rows, sort_keys=True)

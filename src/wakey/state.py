@@ -146,6 +146,7 @@ def read_daemons(now: float | None = None) -> list[dict[str, Any]]:
         last = data.get("last_tick_at")
         age = round(max(0.0, stamp - float(last)), 1) if isinstance(last, (int, float)) else None
         pid = data.get("pid")
+        pid_start = data.get("pid_start")
         out.append({
             "project": str(data.get("project")),
             "id": str(data.get("id") or ""),
@@ -154,10 +155,21 @@ def read_daemons(now: float | None = None) -> list[dict[str, Any]]:
             "shadow": bool(data.get("shadow")),
             "poll_s": data.get("poll_s"),
             "pid": pid,
-            "pid_alive": pid_alive(int(pid)) if isinstance(pid, int) else None,
+            # A heartbeat survives a reboot, a pid does not identify the same
+            # process afterwards.  Linux pid_start closes that reuse gap; it is
+            # None on Windows, where pid_alive falls back to the pid alone.
+            "pid_alive": (pid_alive(int(pid), int(pid_start))
+                          if isinstance(pid, int) and isinstance(pid_start, int)
+                          else pid_alive(int(pid)) if isinstance(pid, int) else None),
             "started_at": data.get("started_at"),
             "age_s": age,
             "target": str(data.get("target") or ""),
+            "last_tick_at": last,
+            "ticks": data.get("ticks"),
+            "config_sha256": str(data.get("config_sha256") or ""),
+            "config_generation": data.get("config_generation"),
+            "reload_error": str(data.get("reload_error") or ""),
+            "idle_since": data.get("idle_since"),
         })
     return out
 

@@ -155,11 +155,11 @@ def cmd_mcp(argv: list[str]) -> int:
 
 
 def cmd_daemon(argv: list[str]) -> int:
-    usage = ("usage: wakey daemon run --project P [--shadow | --mode smoke-only] | "
+    usage = ("usage: wakey daemon run --project P [--shadow | --mode smoke-only|observe] | "
              "wakey daemon status")
     if argv and argv[0] in ("-h", "--help", "help"):
         print(usage)
-        print("  run     run the project daemon (shadow or approved smoke-only)")
+        print("  run     run the project daemon (shadow, observe, or approved smoke-only)")
         print("  status  show recent daemon heartbeats")
         return 0
     if not argv:
@@ -174,7 +174,7 @@ def cmd_daemon(argv: list[str]) -> int:
         parser.add_argument("--shadow", action="store_true",
                             help="decide and record only; never launch (phase 3a)")
         parser.add_argument("--mode", default="", choices=list(daemon_mod.MODES),
-                            help="shadow (default) or smoke-only (phase 3b: launch family smoke)")
+                            help="shadow (default), observe (long-lived read-only), or smoke-only (launch family smoke)")
         parser.add_argument("--poll", type=float, default=None)
         parser.add_argument("--id", default="", help="daemon id (assigned by the launcher)")
         parser.add_argument("--rules", default="",
@@ -183,7 +183,7 @@ def cmd_daemon(argv: list[str]) -> int:
         args = parser.parse_args(rest)
         mode = args.mode or ("shadow" if args.shadow else "")
         if not mode:
-            print("daemon: pass --shadow (phase 3a) or --mode smoke-only (phase 3b)",
+            print("daemon: pass --shadow, or --mode smoke-only or --mode observe",
                   file=sys.stderr)
             return 3
         try:
@@ -197,8 +197,10 @@ def cmd_daemon(argv: list[str]) -> int:
     if action == "status":
         parser = argparse.ArgumentParser(prog="wakey daemon status")
         parser.add_argument("--project", default="")
+        parser.add_argument("--json", action="store_true",
+                            help="machine-readable heartbeat rows (self-service readiness)")
         args = parser.parse_args(rest)
-        print(daemon_mod.status(args.project))
+        print(daemon_mod.status_json(args.project) if args.json else daemon_mod.status(args.project))
         return 0
     print(f"unknown daemon action: {action}", file=sys.stderr)
     return 2
@@ -1555,8 +1557,8 @@ def cmd_remote(argv: list[str]) -> int:
                             help="project name; --status uses the only configured project")
         parser.add_argument("--shadow", action="store_true",
                             help="phase 3a: decisions only (required)")
-        parser.add_argument("--mode", default="", choices=["shadow", "smoke-only"],
-                            help="shadow (default) or smoke-only: launch family smoke only")
+        parser.add_argument("--mode", default="", choices=["shadow", "smoke-only", "observe"],
+                            help="shadow (default), smoke-only, or observe (read-only self-service coverage)")
         parser.add_argument("--poll", type=float, default=None)
         parser.add_argument("--rules", default="",
                             help="refused: the rules come from the project config")
@@ -1598,7 +1600,7 @@ def cmd_remote(argv: list[str]) -> int:
             print(f"  {remote_mod.ssh_argv(remote_mod.get(args.remote)) + [plan['script']]!r}")
             return 0
         if not mode:
-            print("daemon: pass --shadow (phase 3a) or --mode smoke-only (phase 3b)",
+            print("daemon: pass --shadow, or --mode smoke-only or --mode observe",
                   file=sys.stderr)
             return 3
         try:
@@ -1763,6 +1765,66 @@ def cmd_register(argv: list[str]) -> int:
     return 0
 
 
+def cmd_up(argv: list[str]) -> int:
+    """Project-agent entry point: make coverage ready, or print the exact blocker."""
+    from wakey import selfservice
+
+    parser = argparse.ArgumentParser(prog="wakey up")
+    parser.add_argument("--project", required=True,
+                        help="project whose wakey.project.json is in this workspace")
+    args = parser.parse_args(argv)
+    try:
+        line = selfservice.up(args.project)
+    except (selfservice.SelfServiceError, OSError) as err:
+        print("not ready: " + " ".join(str(err).split()), file=sys.stderr)
+        return 1
+    print(line)
+    return 0
+
+
+def cmd_family(argv: list[str]) -> int:
+    """Add (or update) a project-owned job family and hot-apply it."""
+    from wakey import selfservice
+
+    usage = ("usage: wakey family add --project P --match PREFIX "
+             "[--steps N] [--expect-min M] [--progress-at F] [--progress-regex R]")
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(usage)
+        return 0
+    action, rest = argv[0], argv[1:]
+    if action != "add":
+        print(f"unknown family action: {action}\n{usage}", file=sys.stderr)
+        return 2
+    parser = argparse.ArgumentParser(prog="wakey family add")
+    parser.add_argument("--project", required=True)
+    parser.add_argument("--match", required=True,
+                        help="literal prefix of the job name after da_ (regex is escaped)")
+    parser.add_argument("--steps", type=int, default=None,
+                        help="total progress steps for this family")
+    parser.add_argument("--expect-min", type=float, default=None,
+                        help="expected wall minutes; timeout defaults to twice this")
+    parser.add_argument("--progress-at", type=float, default=None,
+                        help="fraction in (0,1], e.g. 0.1 for a 10%% progress wake; omit=off")
+    parser.add_argument("--progress-regex", default=None,
+                        help="optional named-group regex for this family's progress lines")
+    args = parser.parse_args(rest)
+    try:
+        if args.steps is not None and args.steps <= 0:
+            raise selfservice.FamilyError("--steps must be a positive integer")
+        if args.expect_min is not None and args.expect_min <= 0:
+            raise selfservice.FamilyError("--expect-min must be positive")
+        if args.progress_at is not None and not 0.0 <= args.progress_at <= 1.0:
+            raise selfservice.FamilyError("--progress-at must be a fraction in [0, 1]")
+        line = selfservice.family_add(
+            args.project, args.match, steps=args.steps, expect_min=args.expect_min,
+            progress_at=args.progress_at, progress_regex=args.progress_regex)
+    except (selfservice.SelfServiceError, OSError) as err:
+        print("wakey family: " + " ".join(str(err).split()), file=sys.stderr)
+        return 1
+    print(line)
+    return 0
+
+
 def cmd_held(argv: list[str]) -> int:
     """List the successes the plugin is holding for a project (read-only)."""
     parser = argparse.ArgumentParser(prog="wakey held")
@@ -1875,11 +1937,11 @@ HELP = """usage: wakey <command> [options]
   remote monitor <HOST> ... --dry-run                    print the exact launch argv
   remote list                                            configured remotes
   monitor --id ID --name-regex R --target T [--rules F]   project monitor (server side)
-  daemon run --project P [--shadow | --mode smoke-only] [--poll S]  project daemon (server side)
+  daemon run --project P [--shadow | --mode smoke-only|observe] [--poll S]  project daemon (server side)
   daemon run --project P --shadow --once                  one tick, print the decisions
   daemon status [--project P]                             daemon heartbeats and age
   remote daemon <HOST> --project P --shadow [--dry-run]    start a shadow daemon on the server
-  remote daemon <HOST> --project P --mode smoke-only       start a smoke-only daemon (3b)
+  remote daemon <HOST> --project P --mode smoke-only|observe  start a smoke-only or observe daemon
   remote daemon <HOST> --status                            daemon heartbeats on the server (no --project)
   project init [--project N] [--remote HOST] [--images T] per-project wakey.project.json
   project show|validate [FILE]                             print / check a project file
@@ -1896,6 +1958,8 @@ HELP = """usage: wakey <command> [options]
   hook stop --wait S --remote HOST --consumer C [--format copilot|exit2]  Stop hook body
   pin PROJECT SESSION [--force] | pin --remove PROJECT | pin --list   pin a project's wakes to one live dsh session in its workspace
   register --project PROJECT                               register this live session in the project workspace
+  up --project PROJECT                                    self-service: validate/push config, ensure observer, register, confirm stream
+  family add --project P --match PREFIX [--steps N] [--expect-min M] [--progress-at F]  add a job family and hot-apply it
   held [PROJECT]                                          held successes in the plugin state
   health                                                  one-line daemon/stream/pin/queue health from plugin telemetry
   policy PROJECT [--successes hold|wake] [--max-hold-min N]  per-project wake policy
@@ -1960,6 +2024,8 @@ def main(argv: list[str] | None = None) -> int:
         "hook": cmd_hook,
         "pin": cmd_pin,
         "register": cmd_register,
+        "up": cmd_up,
+        "family": cmd_family,
         "held": cmd_held,
         "health": cmd_health,
         "policy": cmd_policy,

@@ -31,6 +31,21 @@ class RegistrationError(RuntimeError):
     """A registration was refused; nothing was written."""
 
 
+def _audit_lifecycle(root: Path, action: str, target: str, session: str,
+                     detail: str = "") -> None:
+    """Best-effort local audit for registration/supersession and refusals."""
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    clean = " ".join(str(detail or "").split())
+    line = (f"{stamp} session={session or '-'} action={action} "
+            f"target={target} detail={clean}\n")
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        with (root / "audit.log").open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(line)
+    except OSError:
+        pass  # an audit failure must not replace the real registration error
+
+
 def normalize_workspace(path: Any) -> str:
     """Compare workspaces the way the bridge does: case, separators, dot parts."""
     raw = str(path or "").strip().strip('"')
@@ -550,6 +565,28 @@ def remove_route(project: str, *, home: Path | None = None,
 
 
 def register(project: str, session: str | None = None, *,
+             data: dict[str, Any] | None = None, now: float | None = None,
+             home: Path | None = None, cwd: Path | str | None = None) -> dict[str, Any]:
+    """Register a live session and audit success, refusal and supersession."""
+    root = Path(home) if home is not None else state.home()
+    name = str(project or "").strip()
+    who = str(session if session is not None else os.environ.get(state.ENV_SESSION, "")).strip()
+    target = f"project={name} session={who}"
+    try:
+        info = _register_impl(project, session, data=data, now=now, home=home, cwd=cwd)
+    except RegistrationError as err:
+        _audit_lifecycle(root, "register-refused", target, who, str(err))
+        raise
+    replaced = info.get("replaced")
+    if replaced and replaced != who:
+        _audit_lifecycle(root, "session-superseded",
+                         f"project={name} old={replaced} new={who}", who)
+    _audit_lifecycle(root, "register", target, who,
+                     f"workspace={info.get('workspace') or ''}")
+    return info
+
+
+def _register_impl(project: str, session: str | None = None, *,
              data: dict[str, Any] | None = None, now: float | None = None,
              home: Path | None = None, cwd: Path | str | None = None) -> dict[str, Any]:
     """Register this live session for *project* in its own workspace.

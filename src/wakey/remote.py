@@ -495,6 +495,43 @@ def upload_project_config(name: str, project_name: str, data: bytes) -> dict[str
     return {"remote": remote["name"], "path": target, "sha256": actual}
 
 
+def fetch_project_config(name: str, project_name: str) -> bytes | None:
+    """Read the server's exact project-config bytes; None if it is not there yet."""
+    remote = get(name)
+    target = _join(str(remote["dir"]), STATE_NAME, "projects", f"{project_name}.json")
+    script = (f"if [ -f {shlex.quote(target)} ]; then cat {shlex.quote(target)}; "
+              "else exit 44; fi")
+    # data=b"" keeps ssh_shell in bytes mode, so Windows newlines/encoding cannot
+    # alter the digest or the bytes later passed back to upload_project_config.
+    proc = ssh_shell(remote, script, data=b"", timeout=60.0)
+    out = proc.stdout if isinstance(proc.stdout, bytes) else str(proc.stdout).encode()
+    err = proc.stderr if isinstance(proc.stderr, bytes) else str(proc.stderr).encode()
+    if proc.returncode == 44:
+        return None
+    if proc.returncode != 0:
+        raise RemoteError(
+            f"cannot read project config for {project_name!r} on {remote['name']}: "
+            f"{err.decode(errors='replace').strip()[-400:]}")
+    return out
+
+
+def audit_agent_call(name: str, action: str, project: str, session: str = "") -> str:
+    """Append one project-agent call to the server audit log (never secrets)."""
+    remote = get(name)
+    audit = _join(str(remote["dir"]), AUDIT_NAME)
+    who = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in (session or "-"))
+    act = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in action)
+    target = "project:" + "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in project)
+    fields = f"session={who} action={act} target={target}"
+    script = (f"printf '%s %s\\n' \"$(date -u +%FT%TZ)\" {shlex.quote(fields)} "
+              f">> {shlex.quote(audit)}")
+    proc = ssh_shell(remote, script, timeout=30.0)
+    if proc.returncode != 0:
+        err = proc.stderr if isinstance(proc.stderr, str) else str(proc.stderr)
+        raise RemoteError(f"remote audit append failed: {err.strip()[-300:]}")
+    return audit
+
+
 # ---------------------------------------------------------------------------
 # operations
 # ---------------------------------------------------------------------------
@@ -895,6 +932,26 @@ def daemon_status_remote(name: str) -> str:
         err = proc.stderr if isinstance(proc.stderr, str) else proc.stderr.decode(errors="replace")
         raise RemoteError(f"remote daemon status failed: {(err or out).strip()[-400:]}")
     return out.strip()
+
+
+def daemon_status_rows(name: str, project: str = "") -> list[dict[str, Any]]:
+    """Structured heartbeat rows (including reload generation and liveness)."""
+    remote = get(name)
+    args = ["daemon", "status", "--json"]
+    if project:
+        args += ["--project", project]
+    proc = ssh_exec(remote, args, timeout=60.0)
+    out = proc.stdout if isinstance(proc.stdout, str) else proc.stdout.decode(errors="replace")
+    err = proc.stderr if isinstance(proc.stderr, str) else proc.stderr.decode(errors="replace")
+    if proc.returncode != 0:
+        raise RemoteError(f"remote daemon status failed: {(err or out).strip()[-400:]}")
+    try:
+        rows = json.loads(out.strip() or "[]")
+    except ValueError as exc:
+        raise RemoteError(f"remote daemon status was not JSON: {(err or out).strip()[-300:]}") from exc
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise RemoteError("remote daemon status returned an unexpected JSON shape")
+    return rows
 
 
 def stop_daemon(name: str, daemon_ref: str) -> str:
