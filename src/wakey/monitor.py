@@ -766,6 +766,7 @@ class Monitor:
         if fresh:
             self._adopt_previous_episode()
         self._apply_episodes()
+        self._recover_pending_exits(now=self.clock())
 
     # -- persistence -------------------------------------------------------
 
@@ -890,7 +891,9 @@ class Monitor:
     # -- emit --------------------------------------------------------------
 
     def _default_emit(self, event: dict[str, Any]) -> None:
-        events.append_stream(self.job_id, "monitor", **event)
+        stored = events.append_stream(self.job_id, "monitor", **event)
+        event.setdefault("seq", stored.get("seq"))
+        event.setdefault("id", stored.get("id"))
         guard.audit("monitor-event",
                     f"id={self.job_id} label={event.get('label')} "
                     f"rule={event.get('rule')} target={event.get('target')}")
@@ -919,7 +922,8 @@ class Monitor:
         self.state.rule_wakes[key] = stamps
         return len(stamps) < cap
 
-    def _emit_rule(self, rule: str, now: float, **fields: Any) -> dict[str, Any] | None:
+    def _prepare_rule(self, rule: str, now: float, **fields: Any) -> dict[str, Any] | None:
+        """Build a capped rule event, without publishing it yet."""
         evidence = fields.get("evidence") or {}
         containers = fields.get("containers") or []
         container = str(evidence.get("container") or (containers[0] if containers else ""))
@@ -938,10 +942,24 @@ class Monitor:
         event.setdefault("gpus", {})
         event.setdefault("util", {})
         event.setdefault("log_tail", [])
+        return event
+
+    def _publish_rule(self, event: dict[str, Any], now: float) -> dict[str, Any]:
+        """Publish an already prepared and (where durable) claimed rule event."""
         self._emit(event)
+        rule = str(event.get("rule") or event.get("label") or "")
+        evidence = event.get("evidence") or {}
+        containers = event.get("containers") or []
+        container = str(evidence.get("container") or (containers[0] if containers else ""))
         key = f"{rule}|{container}" if container else rule
         self.state.rule_wakes.setdefault(key, []).append(now)
         return event
+
+    def _emit_rule(self, rule: str, now: float, **fields: Any) -> dict[str, Any] | None:
+        event = self._prepare_rule(rule, now, **fields)
+        if event is None:
+            return None
+        return self._publish_rule(event, now)
 
     # -- one poll ----------------------------------------------------------
 
@@ -1900,6 +1918,83 @@ class Monitor:
             return value.decode("utf-8", "replace")
         return str(value or "")
 
+    @staticmethod
+    def _finish_exit_claim(record: dict[str, Any], event: dict[str, Any]) -> None:
+        """Mark a persisted claim done once its event was handed to the writer."""
+        record["status"] = "done"
+        record["seq"] = event.get("seq")
+        if event.get("id"):
+            record["id"] = event.get("id")
+        record.pop("pending_event", None)
+
+    def _recover_pending_exits(self, *, now: float | None = None) -> None:
+        """Resolve exit claims left pending by a crash between save and append.
+
+        A pending claim already in ``events.jsonl`` (matched by its unique
+        ``exit_claim`` marker) is only marked done.  One without a matching line
+        is published now, using the payload saved before the crash.  Thus the
+        claim-before-append ordering is at-least-once across a crash, while the
+        durable event log makes the retry once-only.
+        """
+        ledger = self._exit_ledger()
+        pending: dict[str, tuple[dict[str, Any], dict[str, Any] | None, bool]] = {}
+        for entry in ledger.values():
+            if not isinstance(entry, dict):
+                continue
+            event = entry.get("pending_event")
+            entry_token = str(entry.get("claim_id") or "")
+            if (entry.get("status") == "pending" and entry_token
+                    and isinstance(event, dict)):
+                pending[entry_token] = (entry, None, False)
+            correction = entry.get("correction")
+            correction_token = (str(correction.get("claim_id") or "")
+                                if isinstance(correction, dict) else "")
+            if (isinstance(correction, dict) and correction.get("status") == "pending"
+                    and correction_token
+                    and isinstance(correction.get("pending_event"), dict)):
+                pending[correction_token] = (correction, entry, True)
+        if not pending:
+            return
+
+        found: dict[str, dict[str, Any]] = {}
+        try:
+            with open(state.stream_path(), "r", encoding="utf-8", errors="replace") as fh:
+                for raw in fh:
+                    try:
+                        seen = json.loads(raw)
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(seen, dict):
+                        continue
+                    token = str(seen.get("exit_claim") or "")
+                    if token in pending and token not in found:
+                        found[token] = seen
+                        if len(found) == len(pending):
+                            break
+        except OSError:
+            pass
+
+        for token, (record, parent, correcting) in pending.items():
+            event = found.get(token)
+            if event is None:
+                # The saved payload predates digest/default enrichment and is a
+                # fresh dict after JSON load; publishing mutates only this copy.
+                event = self._publish_rule(record["pending_event"],
+                                           float(record.get("pending_at")
+                                                 or record.get("emitted_at")
+                                                 or now or self.clock()))
+            else:
+                # Do not publish: the previous process died after the durable
+                # append but before it could flip the ledger to done.
+                pass
+            self._finish_exit_claim(record, event)
+            if correcting and parent is not None:
+                record["at"] = float(record.get("pending_at") or now or self.clock())
+                record["label"] = str(event.get("label") or parent.get("label") or "")
+                record.pop("pending_at", None)
+            self.episodes.touch()
+            self.episodes.save()
+
     def emit_container_exit(self, now: float, container: str, job: str = "", *,
                             info: dict[str, Any] | None = None,
                             probe: bool = True,
@@ -2068,48 +2163,52 @@ class Monitor:
                              "previous": previous or "unknown",
                              "note": note or "correction: previously reported unknown"})
 
+        claim_id = os.urandom(16).hex()
+        prepared = self._prepare_rule(
+            "container_exited", now, label=out_label, job=job,
+            job_name=job, log=job_log or "", evidence=evidence,
+            source=resolved["source"] or source,
+            log_tail=resolved["scan"][-TAIL_LINES:], log_scan=resolved["scan"],
+            exit_claim=claim_id)
+        if prepared is None:
+            return None
+
         entry = {"container_id": "" if key.startswith("name:") else key,
                  "container": container, "job": job, "emitted_at": float(now),
-                 "label": out_label, "source": resolved["source"] or source}
+                 "label": out_label, "source": resolved["source"] or source,
+                 "claim_id": "" if correcting else claim_id,
+                 "status": "done" if correcting else "pending",
+                 "pending_event": None if correcting else prepared}
+        corr_record: dict[str, Any] | None = None
+        dest: dict[str, Any] | None = None
         if correcting:
             dest = existing if existing is not None else {}
-            dest["correction"] = {"pending_at": float(now), "of": correction_of}
+            corr_record = {"pending_at": float(now), "of": correction_of,
+                           "label": out_label, "status": "pending",
+                           "claim_id": claim_id, "pending_event": prepared}
+            dest["correction"] = corr_record
             if existing is None:
                 dest.update(entry)
                 ledger[key] = dest
         else:
             ledger[key] = entry
         self.episodes.touch()
-        # Write the claim before publishing.  A crash after this point can at
-        # worst lose that one wake, never send it twice.
+        # Durable claim: the event payload is saved before the append.  A crash
+        # before or after the append is resolved on the next start by checking
+        # events.jsonl for this claim's unique marker.
         self.episodes.save()
-        try:
-            event = self._emit_rule(
-                "container_exited", now, label=out_label, job=job,
-                job_name=job, log=job_log or "", evidence=evidence,
-                source=resolved["source"] or source,
-                log_tail=resolved["scan"][-TAIL_LINES:], log_scan=resolved["scan"])
-        except Exception:
-            if not correcting:
-                ledger.pop(key, None)
-            elif existing is not None:
-                existing["correction"].pop("pending_at", None)
-            self.episodes.touch()
-            self.episodes.save()
-            raise
-        if event is None:
-            if not correcting:
-                ledger.pop(key, None)
-            elif existing is not None:
-                existing["correction"].pop("pending_at", None)
-            self.episodes.touch()
-            self.episodes.save()
-            return None
-        if correcting:
-            dest["correction"] = {"at": float(now), "of": correction_of,
-                                  "seq": event.get("seq"), "label": out_label}
+
+        # No rollback on an emit exception: the durable pending claim is what
+        # lets the next start finish the append that did not happen.
+        event = self._publish_rule(prepared, now)
+        if correcting and dest is not None and corr_record is not None:
+            self._finish_exit_claim(corr_record, event)
+            corr_record["at"] = float(now)
+            corr_record["label"] = out_label
+            corr_record.pop("pending_at", None)
+            dest["correction"] = corr_record
         else:
-            entry["seq"] = event.get("seq")
+            self._finish_exit_claim(entry, event)
         self.episodes.touch()
         self.episodes.save()
         return event

@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from wakey import digest, monitor, state
+from wakey import digest, events, monitor, state
 
 BASE = 1_790_000_000.0  # synthetic wall clock (2026-09); log stamps derive from it
 STARTED = "2026-09-01T00:00:00.000000000Z"
@@ -674,6 +674,114 @@ def test_status_table_duration_reaches_the_exit_event_and_pace_note() -> None:
     assert event is not None
     assert event["evidence"]["duration_s"] == pytest.approx(60.0)
     assert "[wakey] finished in 1 min, expected ~30 min" in event["digest"]
+
+
+def _crash_monitor(docker, clock, job_id: str, emit) -> monitor.Monitor:
+    """A Monitor with a chosen writer, without touching a live wakey home."""
+    config = {"name_regex": "^da_", "exclude": [], "empty_min": 10.0,
+              "stall_min": 30.0, "poll": 60.0, "target": "da_orchestrator",
+              "project": "dense"}
+    return monitor.Monitor(config, job_id, runner=monitor.Runner(docker),
+                           emit=emit, clock=clock.call, sleep=lambda _s: None)
+
+
+def _journal_lines() -> list[dict]:
+    path = state.stream_path()
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()]
+
+
+def _exit_claim_entry(mon: monitor.Monitor, key: str) -> dict:
+    raw = json.loads(mon.episodes.path.read_text(encoding="utf-8"))
+    return raw["container_exits"][key]
+
+
+def test_pending_exit_crash_after_claim_is_replayed_once_at_start() -> None:
+    """Saved pending payload, no journal line: the next start appends it."""
+    docker, clock = FakeDocker(), Clock()
+    job_id = "m-claim-before-append"
+    cid = "1" * 64
+    calls: list = []
+
+    def crash_before_append(event):
+        calls.append(event)
+        raise RuntimeError("simulated power loss after the claim was saved")
+
+    first = _crash_monitor(docker, clock, job_id, crash_before_append)
+    with pytest.raises(RuntimeError, match="power loss"):
+        first.emit_container_exit(
+            BASE + 60.0, "da_before", "before",
+            info={"id": cid, "running": False, "status": "exited", "exit_code": 0,
+                  "started_at": started_at(BASE), "finished_at": started_at(BASE + 5.0)})
+    assert len(calls) == 1 and _journal_lines() == []
+    saved = _exit_claim_entry(first, cid)
+    token = saved["claim_id"]
+    assert saved["status"] == "pending" and saved["pending_event"]["exit_claim"] == token
+    assert saved["pending_event"]["evidence"]["container"] == "da_before"
+    assert "seq" not in saved
+
+    # Restart: the pending claim has no matching journal line, so it is emitted
+    # from its saved payload, durably appended, then marked done.
+    resent: list = []
+
+    def durable_emit(event):
+        stored = events.append_stream(job_id, "monitor", **event)
+        event.setdefault("seq", stored["seq"])
+        event.setdefault("id", stored["id"])
+        resent.append(event)
+
+    second = _crash_monitor(docker, clock, job_id, durable_emit)
+    assert len(resent) == 1
+    assert resent[0]["exit_claim"] == token
+    lines = _journal_lines()
+    assert len(lines) == 1 and lines[0]["exit_claim"] == token
+    done = _exit_claim_entry(second, cid)
+    assert done["status"] == "done" and done["seq"] == lines[0]["seq"]
+    assert "pending_event" not in done
+
+    # A subsequent start has nothing pending and must not append it again.
+    restarted: list = []
+    third = _crash_monitor(docker, clock, job_id, restarted.append)
+    assert restarted == [] and len(_journal_lines()) == 1
+    assert _exit_claim_entry(third, cid)["status"] == "done"
+
+
+def test_pending_exit_crash_after_emit_is_marked_done_without_repeat() -> None:
+    """Durable line with the claim marker: recovery must only mark it done."""
+    docker, clock = FakeDocker(), Clock()
+    job_id = "m-claim-after-append"
+    cid = "2" * 64
+    calls: list = []
+
+    def append_then_crash(event):
+        calls.append(event)
+        stored = events.append_stream(job_id, "monitor", **event)
+        event.setdefault("seq", stored["seq"])
+        event.setdefault("id", stored["id"])
+        raise RuntimeError("simulated power loss after the journal append")
+
+    first = _crash_monitor(docker, clock, job_id, append_then_crash)
+    with pytest.raises(RuntimeError, match="power loss"):
+        first.emit_container_exit(
+            BASE + 70.0, "da_after", "after",
+            info={"id": cid, "running": False, "status": "exited", "exit_code": 2,
+                  "started_at": started_at(BASE), "finished_at": started_at(BASE + 3.0)})
+    lines = _journal_lines()
+    assert len(calls) == 1 and len(lines) == 1
+    token = lines[0]["exit_claim"]
+    saved = _exit_claim_entry(first, cid)
+    assert saved["status"] == "pending" and saved["claim_id"] == token
+    assert "seq" not in saved and saved["pending_event"]["exit_claim"] == token
+
+    # Restart sees the matching line and must not call the writer again.
+    resent: list = []
+    second = _crash_monitor(docker, clock, job_id, resent.append)
+    assert resent == [] and len(_journal_lines()) == 1
+    done = _exit_claim_entry(second, cid)
+    assert done["status"] == "done" and done["seq"] == lines[0]["seq"]
+    assert "pending_event" not in done
 
 
 def test_finished_duration_precedence_is_docker_then_die_then_tick() -> None:
