@@ -117,6 +117,25 @@ class WorkspaceGuard:
                     return _original(path, *args, **kwargs)
 
                 setattr(os, name, wrapped)
+            # Python 3.10's pathlib._NormalAccessor captured os.stat/os.lstat
+            # at import time, so replacing os.* alone leaves Path.exists(),
+            # stat(), lstat(), is_file() and friends outside the guard there.
+            # The accessor is an ordinary instance on 3.10; newer versions
+            # may not expose these attributes, in which case os.* plus the
+            # audit hook is already sufficient.
+            accessor = getattr(Path, "_accessor", None)
+            if accessor is not None:
+                for name in _OS_METADATA_PATHS:
+                    original = getattr(accessor, name, None)
+                    if original is None:
+                        continue
+
+                    def wrapped_path(path, *args, _name=name,
+                                     _original=original, _guard=self, **kwargs):
+                        _guard._audit(f"os.{_name}", (path,))
+                        return _original(path, *args, **kwargs)
+
+                    setattr(accessor, name, wrapped_path)
             sys.addaudithook(self._audit)
             self._installed = True
 

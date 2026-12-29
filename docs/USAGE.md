@@ -1,10 +1,15 @@
-# wakey — usage guide
+# wakey v0.3.0 — usage guide
 
 What wakey does, how to install it, how to set up a project, and how an agent should use it.
-Commands and flags here were checked against the real `--help` output and the code on
-2026-12-28. Where help text is stale, the note says what the code actually accepts. The
-corrected offline mock protocol is [j](#j-mock-project--corrected-offline-plan); it is not part
-of the normal GPU project flow.
+Commands and flags here were checked against the code during the v0.3.0 release on 2026-12-29.
+Where help text is stale, the note says what the code actually accepts.
+
+**v0.3.0 status.** The CPU-only project path passed the live lab acceptance matrix: M00–M07 and
+M10–M15 all passed; M08/M09 were dropped. GPU jobs through `wakey submit` in live/owner mode are
+**not available** — the daemon supports shadow and smoke-only only. **No toast or agent wake is
+delivered while the DSH app is closed or the PC sleeps**; the server event waits and can arrive
+late after the app/bridge resumes. See the completed acceptance record in [j](#j-mock-project--acceptance-record).
+The short new-project walkthrough is in [README.md](../README.md#start-a-new-project).
 
 Contents
 
@@ -437,13 +442,14 @@ local file whenever you edit it.
 
 | mode | what it does | status |
 | --- | --- | --- |
-| `--shadow` | decides, mirrors the watcher's plan as shadow rows, records `would_launch` / `would_wait`, adopts running `da_*` containers, writes a heartbeat; launches nothing | working |
-| `--mode smoke-only` | the same, plus it may launch rows of family `smoke` only (`sh -c 'sleep 30'` style checks), close them, save their logs, then remove the container and publish `container_exited` | limited (see below) |
-| live / owner | launches real job families on cards it decided are free | planned — there is no launch path for non-smoke families and the daemon's `migration.mode` value `owner` is only validated, not reachable from the CLI |
+| `--shadow` | decides, mirrors a watcher's plan as shadow rows, records `would_launch` / `would_wait`, adopts matching running containers, writes a heartbeat; launches nothing | working, decisions only |
+| `--mode smoke-only` | adds CPU-only launches for `smoke_*` rows of family `smoke` without an external watcher; saves both log streams, publishes exit events, then removes only the launched smoke container after a successful save | working; v0.3.0 acceptance tested with the `mock` project at poll 10 |
+| live / owner | would launch real job families on cards decided free | **not available in v0.3.0** — only `--shadow` / `--mode smoke-only` are accepted; the normalized legacy value `owner` is not reachable from the CLI |
 
-What is missing before live: the GPU launch path (image, mounts, `--gpus '"device=…"'`, plan
-check), the stop path for real jobs, and a real-job wake end to end. `wakey daemon run` accepts
-`--mode {shadow,smoke-only}` only; anything else is an argparse error.
+Not available: GPU jobs through `wakey submit` or a daemon `live`/`owner` mode. There is no GPU
+dispatch, stop or real-GPU-job wake path. Plan/config validation and `--gpus` parsing are not a
+live launcher. `wakey daemon run` accepts `--mode {shadow,smoke-only}` only; anything else is an
+argparse error.
 
 ### What smoke-only really does (corrected 2026-12-27)
 
@@ -920,9 +926,9 @@ summary of what ran and what the wakes reported.
 | `doctor: 1 failure` on `mcp-row` | profile patched by another tool, or the row id changed | `wakey install --dry-run` shows the diff; re-apply with `wakey install` (files are backed up first) |
 | `WARN load-line … restart the app` | the plugin code is newer than the Host's last start | restart the dsh app; the wake line appears in `wakey-plugin.log` as `wakey-dsh: started instance=…` |
 | `WARN temp …` in doctor | `TEMP` is not `D:\WakeyWakey\.tmp` | dot-source `tools\env.ps1` in the same shell before running python |
-| `WARN remote lab: pyz differs` | `dist/wakey.pyz` was rebuilt (tests do this) | normally `wakey install --remote lab --upload-only`; **do not upload while Dense is pinned to the old lab pyz** — a mock deployment to a separate path needs explicit user approval |
+| `WARN remote lab: pyz differs` | local `dist/wakey.pyz` and the lab copy have different hashes | compare both sha256 values; rebuild from the intended commit and use `wakey install --remote lab --upload-only` only with explicit approval for that target. Tests build into temporary directories and do not replace `dist`. |
 | `unknown remote 'lab' (configured: none)` | `WAKEY_HOME` unset and the old default resolved `.wakey` against the cwd | since 2026-12-14 `state.home()` falls back to the install home (`<repo>/.wakey`); use the full path `D:\WakeyWakey\.venv\Scripts\wakey.exe …` from any directory |
-| wakes arrive late after sleep/restart | events wait on the server | compare event time with log time; nothing is lost, `stream --after` resumes from the cursor |
+| wakes arrive late after sleep/restart | no bridge evaluates or notifies while the PC sleeps or the DSH app is closed; events wait on the server | compare event time with received time; `stream --after` resumes from the cursor. No toast/agent wake can be delivered while the app is closed or asleep. |
 | `orphans N` in doctor | events with no session (launched by something that is not a dsh session) | harmless; they stay in `events.jsonl` and are counted, not delivered |
 | journal rejects a note | the job is not in the wake batch of the current session (batch overwritten by a newer wake) | write the note in the woken turn, before the next wake arrives; a job-less event writes a project-level note |
 | `two mounts share the container path …` | an `rw_by_family` entry duplicates an `ro` target | drop one; the loader refuses it because docker would |
@@ -958,14 +964,18 @@ smoke-only mode.
 
 ---
 
-## j. Mock project — corrected offline plan
+## j. Mock project — acceptance record
 
-Status: **prepared offline; execution still requires the user's explicit go**. The user retired
-DenseAnalysis on 2026-12-28: its daemon was stopped by id and its route removed; see
-[decisions/2026-12-28.md](decisions/2026-12-28.md). The mock plan never prints, changes or
-restarts DenseAnalysis files, queue, pins, daemon or cards, and the retired state does not by
-itself approve any mock deployment. This section supersedes
-[mock-project-plan.md](mock-project-plan.md); it is self-contained for the fresh agent.
+Status for **v0.3.0 (2026-12-29): completed on the lab**. All planned live mock rows passed:
+M00–M07 and M10–M15; M08/M09 were dropped. Earlier rounds exposed the bugs and fixes in
+[decisions/2026-12-29.md](decisions/2026-12-29.md). This section supersedes
+[mock-project-plan.md](mock-project-plan.md): it is the retained scope, configuration and
+expected-behaviour record for the CPU-only acceptance run, not a standing instruction to rerun it.
+Every new lab-changing action still needs the user's explicit approval.
+
+DenseAnalysis was retired on 2026-12-28: its daemon was stopped by id and its route removed; see
+[decisions/2026-12-28.md](decisions/2026-12-28.md). The mock run never printed, changed or
+restarted DenseAnalysis files, queue, pins, daemon or cards.
 
 ### j.1 Fixed boundaries
 
