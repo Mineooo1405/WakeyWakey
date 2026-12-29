@@ -188,3 +188,91 @@ def test_standard_wakey_progress_line_fires_progress_check_at_its_threshold():
     summary = checkpoint.summarise(points)
     assert summary["percent"] == 25.0
     assert checkpoint.should_fire(summary, bad_loss=False, percent=25.0) == "pace"
+
+
+TRAINER_LINE = "step 150 loss 2.85574 ... step_s 23.86"
+WAKEY_LINE = "WAKEY step=150 total=1500 loss=2.93474287447"
+AUX_PROGRESS_RE = checkpoint.compile_progress(
+    r"^step (?P<step>\d+) loss (?P<loss>[-\w.+eE]+).*?step_s (?P<step_s>[\d.]+)"
+    r"(?:.*?peak (?P<peak>[\d.]+) GB)?(?:.*?t=(?P<elapsed>\d+)s)?")
+
+
+def test_wakey_step_total_and_loss_win_and_own_regex_only_fills_eta_fields():
+    """The exact two-line report behind the lost p179 progress_check."""
+    points = checkpoint.parse_points([TRAINER_LINE, WAKEY_LINE], AUX_PROGRESS_RE)
+    assert len(points) == 1
+    point = points[0]
+    assert point["step"] == 150.0
+    assert point["total"] == 1500.0
+    assert point["loss"] == pytest.approx(2.93474287447)
+    # The own-format loss was 2.85574; its timing is still useful for the ETA.
+    assert point["step_s"] == pytest.approx(23.86)
+    assert point["peak"] is None and point["elapsed"] is None
+
+    summary = checkpoint.summarise(points, total_steps=999, expect_min=300,
+                                   elapsed_s=9999)
+    assert summary["step"] == 150.0
+    assert summary["total_steps"] == 1500.0
+    assert summary["percent"] == pytest.approx(10.0)
+    assert summary["percent_source"] == "steps"
+    assert summary["loss_first"] == pytest.approx(2.93474287447)
+    assert summary["loss"] == pytest.approx(2.93474287447)
+    assert summary["loss_min"] == pytest.approx(2.93474287447)
+    assert summary["loss_trend"] == "unknown"
+    assert summary["step_s"] == pytest.approx(23.86)
+    assert summary["eta_s"] == pytest.approx((1500 - 150) * 23.86)
+
+
+def test_loss_statistics_never_mix_own_mean_losses_with_wakey_points():
+    reports = [
+        (TRAINER_LINE, WAKEY_LINE),
+        ("step 151 loss 2.50000 gold_in_band 98 masked 1 step_s 22.5 peak 23.1 GB t=3622s",
+         "WAKEY step=151 total=1500 loss=3.1"),
+        ("step 152 loss 2.10000 gold_in_band 98 masked 1 step_s 21.2 peak 23.4 GB t=3650s",
+         "WAKEY step=152 total=1500 loss=3.4"),
+    ]
+    lines = [line for report in reports for line in report]
+    points = checkpoint.parse_points(lines, AUX_PROGRESS_RE)
+    assert [point["step"] for point in points] == [150.0, 151.0, 152.0]
+    assert [point["loss"] for point in points] == pytest.approx(
+        [2.93474287447, 3.1, 3.4])
+
+    summary = checkpoint.summarise(points, total_steps=1, expect_min=300)
+    # The own-format means fall (2.85574 -> 2.50 -> 2.10); the authoritative
+    # WAKEY losses rise: not one of these fields may come from the other set.
+    assert summary["loss_first"] == pytest.approx(2.93474287447)
+    assert summary["loss"] == pytest.approx(3.4)
+    assert summary["loss_min"] == pytest.approx(2.93474287447)
+    assert summary["loss_trend"] == "rising"
+    assert summary["step_s"] == pytest.approx(21.2)
+    assert summary["eta_s"] == pytest.approx((1500 - 152) * 21.2)
+    assert summary["peak"] == pytest.approx(23.4)
+    assert summary["elapsed_s"] == pytest.approx(3650.0)
+
+
+def test_bad_wakey_loss_is_never_replaced_by_the_finite_own_format_loss():
+    points = checkpoint.parse_points(
+        [TRAINER_LINE, "WAKEY step=150 total=1500 loss=nan"], AUX_PROGRESS_RE)
+    assert math.isnan(points[0]["loss"])
+    summary = checkpoint.summarise(points)
+    assert math.isnan(summary["loss"])
+    assert checkpoint.is_bad_loss(summary["loss"])
+    assert summary["step_s"] == pytest.approx(23.86)
+
+
+def test_without_wakey_lines_the_own_regex_still_owns_every_field():
+    # No WAKEY line anywhere: the custom format remains authoritative just as
+    # it was before the mixed-report fix.
+    lines = [TRAINER_LINE,
+             "step 151 loss 2.4 ... step_s 22.0 peak 23.0 GB t=3620s"]
+    points = checkpoint.parse_points(lines, AUX_PROGRESS_RE)
+    assert [point["step"] for point in points] == [150.0, 151.0]
+    assert [point["loss"] for point in points] == pytest.approx([2.85574, 2.4])
+    assert points[-1]["step_s"] == pytest.approx(22.0)
+    assert points[-1]["peak"] == pytest.approx(23.0)
+    assert points[-1]["elapsed"] == pytest.approx(3620.0)
+    summary = checkpoint.summarise(points, total_steps=1500, expect_min=300)
+    assert summary["loss_first"] == pytest.approx(2.85574)
+    assert summary["loss"] == pytest.approx(2.4)
+    assert summary["loss_min"] == pytest.approx(2.4)
+    assert summary["loss_trend"] == "falling"

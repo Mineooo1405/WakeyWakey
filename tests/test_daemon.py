@@ -1174,6 +1174,33 @@ def test_checkpoint_observe_mode_sends_a_real_progress_check_wake(tmp_path):
     assert len([event for event in emitted if event.get("rule") == "progress_check"]) == 1
 
 
+def test_checkpoint_digest_uses_wakey_loss_when_the_trainer_prints_both_lines(tmp_path):
+    cfg = checkpoint_config(tmp_path)
+    cfg["families"]["default"]["progress_check_at"] = 0.10
+    running_row(expect_min=300.0)
+    (tmp_path / "e_both_s0.log").write_text(
+        "step 150 loss 2.85574 gold_in_band 98 masked 1 step_s 23.86 peak 22.8 GB t=4120s\n"
+        "WAKEY step=150 total=1500 loss=2.93474287447\n", encoding="utf-8")
+    emitted: list[dict] = []
+    make_checkpoint(cfg, tmp_path, mode="observe", emitted=emitted).tick()
+    events = [event for event in emitted if event.get("rule") == "progress_check"]
+    assert len(events) == 1
+    evidence = events[0]["evidence"]
+    assert evidence["step"] == 150.0 and evidence["total_steps"] == 1500.0
+    assert evidence["loss_first"] == pytest.approx(2.93474287447)
+    assert evidence["loss"] == pytest.approx(2.93474287447)
+    assert evidence["loss_min"] == pytest.approx(2.93474287447)
+    assert evidence["loss_trend"] == "unknown"
+    assert evidence["step_s"] == pytest.approx(23.86)
+    assert evidence["eta_s"] == pytest.approx((1500 - 150) * 23.86)
+    assert evidence["peak"] == pytest.approx(22.8)
+    assert events[0]["label"] == "progress_check"
+    assert events[0]["digest"].startswith(
+        "[wakey] progress_check e_both_s0: 10% (150/1500 steps), loss 2.93474287447")
+    assert "2.85574" not in events[0]["digest"]
+    assert "train ETA" in events[0]["digest"]
+
+
 def test_checkpoint_wakes_at_once_when_the_loss_is_nan(tmp_path):
     cfg = checkpoint_config(tmp_path)
     running_row()

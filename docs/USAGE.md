@@ -178,8 +178,8 @@ Family fields:
 | `progress_check_at` | fraction of the run that triggers one mid-job `progress_check` wake (default 0.25; 0 disables it; old `checkpoint_at` is still read) |
 | `expect_min` | expected wall time; a progress check falls back to it when the log shows no step progress |
 | `image` | image ID for this family; must appear in `images.allow` |
-| `progress_regex` | named groups `step`, `loss`, `step_s`, `peak`, `elapsed`, `total` — compiled at validate time; empty uses the standard `WAKEY step=N total=T loss=X` pattern |
-| `total_steps` | configured total. Checkpoint precedence is the progress line's `total`, the log's `stop_at`, this configured total, then the log header's `steps` |
+| `progress_regex` | named groups `step`, `loss`, `step_s`, `peak`, `elapsed`, `total` — compiled at validate time. If a log has standard `WAKEY step=N total=T loss=X` lines, those lines alone supply `step`, `total`, `loss`, `loss_first`, `loss_min` and `loss_trend`; this regex or the standard pattern fills auxiliary fields they lack (matched by step), such as `step_s`, `peak` and `elapsed`. With no WAKEY line it is the sole parser; empty uses the standard pattern |
+| `total_steps` | configured total. Checkpoint precedence is the progress line's `total` (a WAKEY line's total wins when both formats are present), the log's `stop_at`, this configured total, then the log header's `steps` |
 
 Validate-time refusals worth knowing: two mounts sharing a container path (docker would fail with
 "Duplicate mount point"), a mount host outside `data_root`, a mount of `data_root` itself (it
@@ -466,8 +466,11 @@ argparse error.
 - `Daemon._checkpoint` (`daemon.py:604-698`) can send a real `progress_check` for an adopted
   CPU row during a daemon tick. It skips every job name beginning `smoke_`; it also needs
   `progress_check_at > 0` and `expect_min > 30` (`checkpoint.py:24`). It reads the configured
-  `progress_regex` (or the standard `WAKEY step=N total=T loss=X`) from the external log
-  glob or `docker logs --timestamps`. A NaN point fires immediately with label `nan_loss`,
+  `progress_regex` and standard `WAKEY step=N total=T loss=X` lines from the external log
+  glob or `docker logs --timestamps`. When both formats describe a step, WAKEY alone supplies
+  step, total and every loss statistic; the project's regex only fills auxiliary measurements
+  it lacks (for example `step_s`, `peak`, `elapsed`) for the ETA. Without WAKEY lines the
+  project's regex behaves as before. A NaN point fires immediately with label `nan_loss`,
   otherwise the first threshold fires `progress_check`; neither stops the job. The event is
   sent to `monitor.target`, which therefore must be the registered workspace for mock.
 - A smoke-only completion's `container_exited` evidence carries the measured `duration_s` and

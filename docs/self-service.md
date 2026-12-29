@@ -130,7 +130,7 @@ older rules cannot steal `train_foo` from `--match train_`. Use
 | `--steps N` | stores `total_steps` for a `WAKEY step=X total=N ...` line |
 | `--expect-min M` | stores `expect_min` (warning context and default timeout); new-family timeout is `max(60, ceil(2*M))`, `M` must be ≤5040 and positive |
 | `--progress-at F` | fraction `0 < F <= 1`; sends one progress-check wake when the named `step` reaches `ceil(F*total)`. Omit or use `0` to disable; **new families do not inherit the generic 25% setting** |
-| `--progress-regex R` | optional regex with named group `step` (and optional `total`, `loss`); needs active progress |
+| `--progress-regex R` | optional regex with named group `step` (and optional `total`, `loss`, `step_s`, `peak`, `elapsed`); needs active progress. If the log also has standard `WAKEY step=... total=... loss=...` lines, they alone own step, total and loss statistics; the regex only fills measurements they lack, such as `step_s` and `peak`. Without WAKEY lines the regex behaves as before |
 
 If `--progress-at F` is positive and `--progress-regex` is omitted, the family
 stores WakeyWakey's standard named regex explicitly. A bare `50%` therefore

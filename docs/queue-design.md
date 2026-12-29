@@ -506,8 +506,13 @@ that the log says something real.
 the percent would come only from the clock and the wake would duplicate
 `container_exited`.
 
-- Progress comes from the family's `progress_regex`, with named groups `step`
-  (required), `loss`, `step_s`, `peak`, `elapsed`, `total`. The source is the first
+- Progress comes from standard `WAKEY step=N total=T loss=X` lines when present:
+  they alone own `step`, `total` and all loss statistics (first, current, min,
+  trend). The family's `progress_regex`, with named groups `step` (required),
+  `loss`, `step_s`, `peak`, `elapsed`, `total`, then only fills auxiliary fields
+  WAKEY lacks for the same step, such as `step_s`, `peak` and `elapsed`; this
+  prevents the trainer's averaged loss and WAKEY's exact loss from mixing.
+  Without WAKEY lines the custom regex remains authoritative as before. The source is the first
   that answers, in this order: each queue watcher's `job_log_glob`
   (`runlogs/jobs/<job>.log`), then the container's own stdout read with
   `docker logs --since <last read>` (v8). The second path exists because a job can

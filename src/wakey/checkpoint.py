@@ -3,9 +3,13 @@
 The job log is the only progress signal a container has while it runs, so the
 checkpoint parses it with the family's ``progress_regex`` (named groups
 ``step``, ``loss``, ``step_s``, ``peak``, ``elapsed``; all optional except
-``step``).  When the family declares ``total_steps`` the percentage comes from
-the step counter; without either the elapsed time against ``expect_min`` is
-used, and the event says which source it used.
+``step``).  A trainer that also prints standard ``WAKEY step=... total=...
+loss=...`` lines gets those lines for ``step``, ``total`` and every loss
+statistic; its own regex then only supplies auxiliary measurements WAKEY
+lacks, such as ``step_s``, ``peak`` and ``elapsed``.  When the family declares
+``total_steps`` the percentage comes from the step counter; without either
+the elapsed time against ``expect_min`` is used, and the event says which
+source it used.
 
 A loss that is nan or inf wakes immediately: that is the one progress signal
 that never needs a wait.
@@ -23,6 +27,13 @@ TREND_POINTS = 10
 FIRST_WAKE_PERCENT = 25.0
 MIN_EXPECT_MIN = 30.0
 PROGRESS_GROUPS = ("step", "loss", "step_s", "peak", "elapsed", "total")
+# These three can describe the same report in two formats with different
+# meanings (for example the trainer's 10-step mean loss and the exact WAKEY
+# loss).  When standard lines are present they own all three outright.
+WAKEY_AUTHORITATIVE_GROUPS = ("step", "total", "loss")
+# Extra measurements only the project's own format may carry.  They enrich a
+# matching WAKEY report but are never substituted for its step/total/loss.
+WAKEY_FILL_GROUPS = ("step_s", "peak", "elapsed")
 STANDARD_PROGRESS_RE = re.compile(
     r"\bWAKEY\s+step=(?P<step>\d+)\s+total=(?P<total>\d+)\s+loss=(?P<loss>[^\s]+)")
 
@@ -103,15 +114,10 @@ def _number(value: str | None) -> float | None:
         return None
 
 
-def parse_points(lines: Iterable[str], pattern: "re.Pattern[str] | None") -> list[dict[str, Any]]:
-    """Every matching log line becomes a point; the last MAX_POINTS are kept."""
-    if pattern is None:
-        pattern = STANDARD_PROGRESS_RE
-    if pattern is None:
-        return []
+def _matching_points(lines: Iterable[str], pattern: "re.Pattern[str]") -> list[dict[str, Any]]:
     points: list[dict[str, Any]] = []
     for line in lines:
-        found = pattern.search(line)
+        found = pattern.search(line or "")
         if not found:
             continue
         groups = found.groupdict()
@@ -130,6 +136,45 @@ def parse_points(lines: Iterable[str], pattern: "re.Pattern[str] | None") -> lis
         if len(points) > MAX_POINTS:
             points = points[-MAX_POINTS:]
     return points
+
+
+def parse_points(lines: Iterable[str], pattern: "re.Pattern[str] | None") -> list[dict[str, Any]]:
+    """Return progress points, preferring standard WAKEY lines when any exist.
+
+    A trainer may print its own report and then a WAKEY line for the same step.
+    Their loss values are not interchangeable: the trainer may average several
+    steps while WAKEY reports one exact value.  Once a WAKEY point is present,
+    its ``step``, ``total`` and ``loss`` are authoritative for every loss
+    statistic (first, current, minimum and trend).  The project's regex may
+    enrich a point with measurements WAKEY lacks (step time, peak memory,
+    elapsed time), matched by step.  Custom-only points are not retained in
+    that mode, so the two formats can never be mixed.
+
+    If there are no WAKEY lines, a configured project regex behaves exactly as
+    before.  With neither a project regex nor WAKEY lines there are no points.
+    """
+    rows = list(lines)
+    wakey_points = _matching_points(rows, STANDARD_PROGRESS_RE)
+    if not wakey_points:
+        return _matching_points(rows, pattern) if pattern is not None else []
+
+    if pattern is not None:
+        # Several reports can share a step, and a permissive custom pattern can
+        # match both lines.  Keep the latest non-empty auxiliary measurement
+        # for each step rather than letting a WAKEY line clear it with None.
+        measurements: dict[float, dict[str, float]] = {}
+        for point in _matching_points(rows, pattern):
+            bucket = measurements.setdefault(point["step"], {})
+            for name in WAKEY_FILL_GROUPS:
+                value = point.get(name)
+                if value is not None:
+                    bucket[name] = value
+        for point in wakey_points:
+            fill = measurements.get(point["step"], {})
+            for name in WAKEY_FILL_GROUPS:
+                if point.get(name) is None and name in fill:
+                    point[name] = fill[name]
+    return wakey_points
 
 
 def read_tail(path: str, limit: int = TAIL_BYTES) -> str:
