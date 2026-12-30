@@ -476,6 +476,13 @@ argparse error.
   adopted when its queue row/name matches (`Daemon._adopt`, `daemon.py:1285`). Its terminal
   state is reconciled and its row stays in the queue; a daemon-launched `smoke_*` container
   follows the normal launched-job removal path.
+- **Identity is the immutable Docker container ID, not the container name.** A newly adopted
+  row is named `<project>-adopted-<job>-<first 12 chars of container ID>` (widened on a local
+  collision). Reusing a name after the old container ended never reopens the terminal row and
+  never binds the new run to it: the newcomer gets its own row and job ID. Exit, log archive,
+  removal, progress checkpoints and delivery deduplication follow that ID.
+  An agent-launched container is still never removed by the observer. A legacy id-less row is
+  left as history and receives no ID-based exit attribution.
 - `Daemon._checkpoint` (`daemon.py:749-854`) can send a real `progress_check` for an adopted
   CPU row during a daemon tick. It skips every job name beginning `smoke_`; it also needs
   `progress_check_at > 0` and a positive declared `expect_min` (there is no fixed 30-minute

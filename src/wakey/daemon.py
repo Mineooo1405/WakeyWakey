@@ -228,7 +228,7 @@ class Daemon:
         self.poll = float(rules_cfg.get("poll") or 60)
         self.monitor = monitor.Monitor(rules_cfg, self.job_id, runner=self.runner,
                                        emit=self.emit, clock=self.clock, sleep=self.sleep,
-                                       die=lambda name: self.state.die.get(name),
+                                       die=self._die_lookup,
                                        skip_exit=self._launched_by_daemon,
                                        exit_row=self._exit_row,
                                        archive_exit=self._archive_exit_logs)
@@ -352,13 +352,30 @@ class Daemon:
 
     def _mark_delivered(self, job: str, name: str, container_id: str = "",
                         when: float | None = None) -> None:
-        """Record one reported exit so no later start can send it again."""
+        """Record one reported exit by immutable id so a name heir is fresh.
+
+        New callers always supply the full id.  The name form is written only
+        by legacy callers without one, for compatibility with older state.
+        """
         stamp = float(when if when is not None else self.clock())
         if not job:
             return
-        self.delivered[f"{job}|{name}"] = stamp
-        if container_id:
-            self.delivered[f"{job}|{container_id[:12]}"] = stamp
+        cid = self._container_key(container_id)
+        self.delivered[f"{job}|id:{cid}" if cid else f"{job}|{name}"] = stamp
+
+    def _die_lookup(self, container: str, container_id: str = "") -> dict[str, Any]:
+        """Only exit evidence matching the requested immutable id is usable."""
+        cid = self._container_key(container_id)
+        if cid:
+            entry = (self.state.die.get(f"id:{cid}") or self.state.die.get(cid)
+                     or self.state.die.get(container) or {})
+            if isinstance(entry, dict):
+                entry_id = self._container_key(entry.get("id"))
+                if entry_id and entry_id == cid:
+                    return entry
+            return {}
+        entry = self.state.die.get(container) or {}
+        return entry if isinstance(entry, dict) else {}
 
     def _seed_delivered_from_log(self) -> None:
         """Adopt the exits the stream already reports into the delivered set.
@@ -384,10 +401,12 @@ class Daemon:
             if str(event.get("rule") or "") != "container_exited":
                 continue
             job = str(event.get("job") or "")
-            container = str((event.get("evidence") or {}).get("container") or "")
+            evidence = event.get("evidence") or {}
+            container = str(evidence.get("container") or "")
             if not job or not container:
                 continue
-            self.delivered.setdefault(f"{job}|{container}", stamp)
+            cid = self._container_key(evidence.get("container_id"))
+            self.delivered.setdefault(f"{job}|id:{cid}" if cid else f"{job}|{container}", stamp)
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -474,8 +493,7 @@ class Daemon:
         self._adopt(now, list(self.monitor.state.containers))
         # 3p. the last-seen set belongs to the project, so the next start knows
         #     which containers were running when this one stopped
-        seen = {name: str((self.state.die.get(name) or {}).get("id") or "")
-                for name in self.monitor.state.containers}
+        seen = dict(getattr(self.monitor.state, "running_ids", {}) or {})
         self._save_cursor(now, seen=seen)
         # 3c. self-service observer lifetime: seven days since the last tick
         #     that saw a project container.  The idle window is persisted and
@@ -802,7 +820,8 @@ class Daemon:
             except checkpoint.CheckpointError as exc:
                 self._log_skip(job, str(exc))
                 continue
-            text = self._progress_text(name, glob, str(row.get("container") or ""))
+            cid = self._container_key(row.get("container_id"))
+            text = self._progress_text(name, glob, cid or str(row.get("container") or ""))
             lines = text.splitlines()
             points = checkpoint.parse_points(lines, pattern)
             started = row.get("started_at")
@@ -828,9 +847,11 @@ class Daemon:
                 "monitor_id": self.job_id,
                 "job": name,
                 "job_name": name,
+                "container_id": cid,
                 "expect": checkpoint_one_line(row.get("expect")),
-                "evidence": {**summary, "job": name, "expect": checkpoint_one_line(
-                    row.get("expect"))},
+                "evidence": {**summary, "job": name,
+                             "container_id": cid,
+                             "expect": checkpoint_one_line(row.get("expect"))},
             }
             # Legacy shadow mode is dry-run only.  An observe daemon is also
             # self.shadow for launch decisions (it never dispatches), but its
@@ -1023,7 +1044,8 @@ class Daemon:
             return None
         # ``docker run`` prints the full id; the id, not the reusable name, is
         # the exit-ledger key.  Older rows recover it from docker inspect.
-        created_id = str(out or "").strip().splitlines()[-1].strip() if out else ""
+        created_id = self._container_key(
+            str(out or "").strip().splitlines()[-1].strip() if out else "")
         row.update({"status": "running", "started_at": now, "container": container,
                     "container_id": created_id,
                     "launched": True, "launched_by": self.job_id,
@@ -1045,7 +1067,7 @@ class Daemon:
 
     def _container_state(self, name: str) -> dict[str, Any] | None:
         """``docker inspect`` one container we may own; None when it is gone."""
-        if not name or not name.startswith(project.name_prefix(self.config)):
+        if not name:
             return None
         rc, out, _err = self.shell(
             "docker inspect -f '{{json .State}}' " + shlex.quote(name))
@@ -1065,10 +1087,24 @@ class Daemon:
             "docker inspect -f '{{.Id}}' " + shlex.quote(name))
         return str(out or "").strip() if rc == 0 else ""
 
-    def _remove_container(self, name: str) -> bool:
-        """Remove one container by name after checking our prefix and owner label."""
+    def _remove_container(self, name: str, expected_id: str = "") -> bool:
+        """Remove exactly the container id recorded at launch, never a name heir.
+
+        Docker may reuse a name immediately.  Resolve the name only to verify
+        it still denotes the recorded immutable id, then remove by that full
+        id so a replacement between inspect and rm cannot be targeted.
+        """
         if not name.startswith(project.name_prefix(self.config) + SMOKE_JOB_PREFIX):
             self._remove_refused(name, "name prefix")
+            return False
+        cid = self._container_key(expected_id)
+        if not cid:
+            self._remove_refused(name, "no recorded container id")
+            return False
+        actual = self._container_key(self._container_id(name))
+        if not actual or actual != cid:
+            self._remove_refused(
+                name, f"container id mismatch: recorded {cid!r}, current {actual!r}")
             return False
         rc, out, _err = self.shell(
             'docker inspect -f \'{{index .Config.Labels "wakey.owner"}}\' '
@@ -1077,12 +1113,20 @@ class Daemon:
         if rc != 0 or owner != self.config["owner"]:
             self._remove_refused(name, f"owner label {owner!r}")
             return False
-        rc, out, err = self.shell("docker rm " + shlex.quote(name))
+        # Re-check immediately before the destructive action.  The command
+        # still addresses the immutable id, not the reusable name.
+        current = self._container_key(self._container_id(name))
+        if current != cid:
+            self._remove_refused(
+                name, f"container id changed: recorded {cid!r}, current {current!r}")
+            return False
+        rc, out, err = self.shell("docker rm " + shlex.quote(cid))
         if rc != 0:
             self._remove_refused(name, f"docker rm failed: {(err or out).strip()[-120:]}")
             return False
-        queue.append_log(self.project, "remove", container=name, daemon=self.job_id)
-        guard.audit("remove", f"container={name}")
+        queue.append_log(self.project, "remove", container=name, container_id=cid,
+                         daemon=self.job_id)
+        guard.audit("remove", f"container={name} id={cid}")
         return True
 
     def _remove_launch_container(self, row: dict[str, Any], name: str) -> str:
@@ -1111,13 +1155,15 @@ class Daemon:
                 labels.get(key) != value for key, value in expected.items()):
             self._remove_refused(name, f"failed-launch labels {labels!r}")
             return "refused"
-        rc, out, err = self.shell("docker rm " + shlex.quote(name))
-        if rc != 0:
-            self._remove_refused(name, f"docker rm failed: {(err or out).strip()[-120:]}")
+        actual = self._container_key(self._container_id(name))
+        if not actual:
+            self._remove_refused(name, "failed-launch created no recorded container id")
             return "refused"
-        queue.append_log(self.project, "remove", container=name, daemon=self.job_id)
-        guard.audit("remove", f"container={name}")
-        return "removed"
+        # The failed creation is still our own iff it did not exist before the
+        # probe and its labels name this exact project/job.  Record its id on
+        # the row first; all later deletion checks use that immutable id.
+        row["container_id"] = actual
+        return "removed" if self._remove_container(name, actual) else "refused"
 
     def _remove_refused(self, name: str, reason: str) -> None:
         queue.append_log(self.project, "remove-refused", container=name, reason=reason,
@@ -1164,21 +1210,27 @@ class Daemon:
                 "logs_stderr": str(targets["logs_stderr"]),
                 **({"logs_truncated": True} if truncated else {})}
 
-    def _launched_by_daemon(self, name: str) -> bool:
+    def _launched_by_daemon(self, name: str, container_id: str = "") -> bool:
         """An active row this daemon launched owns its archive-then-close path."""
+        cid = self._container_key(container_id)
         return any(
             str(row.get("status")) in ACTIVE and row.get("launched")
             and str(row.get("container") or "") == name
+            and (not cid or self._container_key(row.get("container_id")) == cid)
             for row in queue.all_rows(self.project))
 
-    def _exit_row(self, container: str, job: str = "") -> dict[str, Any] | None:
-        """The active queue row for ``container``, if the daemon owns one."""
+    def _exit_row(self, container: str, job: str = "",
+                  container_id: str = "") -> dict[str, Any] | None:
+        """The active queue row for this immutable container, if owned here."""
+        cid = self._container_key(container_id)
         for row in queue.all_rows(self.project):
             if str(row.get("status")) not in ACTIVE:
                 continue
+            if cid:
+                if self._container_key(row.get("container_id")) == cid:
+                    return row
+                continue
             if str(row.get("container") or "") == container:
-                return row
-            if job and str(row.get("name") or "") == job:
                 return row
         return None
 
@@ -1202,8 +1254,13 @@ class Daemon:
             if str(row.get("status")) not in ACTIVE or not row.get("launched"):
                 continue
             name = str(row.get("container") or "")
-            died = self.state.die.get(name) or {}
-            state_now = self._container_state(name)
+            cid = self._container_key(row.get("container_id"))
+            if not cid:
+                # A historical row without a recorded id is not permission to
+                # inspect, archive or remove whichever container has its name.
+                continue
+            died = self._die_lookup(name, cid)
+            state_now = self._container_state(cid)
             if state_now is None:
                 resolved = monitor.resolve_finished(name, str(row.get("name") or ""),
                                                     removed=True,
@@ -1217,7 +1274,7 @@ class Daemon:
                                 ended_at=resolved["ended_at"],
                                 die_code=monitor._as_int(died.get("exit")),
                                 die_at=died.get("at"), die_id=str(died.get("id") or ""))
-                self._mark_delivered(str(row.get("name") or ""), name)
+                self._mark_delivered(str(row.get("name") or ""), name, cid)
                 continue
             if state_now.get("Running"):
                 continue
@@ -1231,7 +1288,7 @@ class Daemon:
             # it also passed an empty scan to resolve_finished, so a WAKEY
             # loss=nan line was labelled unknown_failure.
             log_rc, log_out, log_err = self.shell(
-                "docker logs " + shlex.quote(name))
+                "docker logs " + shlex.quote(cid))
             log_text = "".join(
                 item.decode("utf-8", "replace") if isinstance(item, bytes) else str(item or "")
                 for item in (log_out, log_err))
@@ -1242,7 +1299,7 @@ class Daemon:
                 row["container_logs_error"] = archive["logs_error"]
             else:
                 row["container_logs"] = archive
-            info = {"id": self._container_id(name) or str(row.get("container_id") or ""),
+            info = {"id": cid,
                     "running": False, "status": str(state_now.get("Status") or "exited"),
                     "oom_killed": state_now.get("OOMKilled") is True,
                     "started_at": state_now.get("StartedAt"),
@@ -1259,12 +1316,12 @@ class Daemon:
                             ended_at=resolved["ended_at"], info=info,
                             die_code=monitor._as_int(died.get("exit")),
                             die_at=died.get("at"), die_id=str(died.get("id") or ""))
-            self._mark_delivered(str(row.get("name") or ""), name)
+            self._mark_delivered(str(row.get("name") or ""), name, cid)
             if archive.get("logs_error"):
                 self._remove_refused(name, "container logs were not saved: "
                                      + str(archive["logs_error"]))
             else:
-                self._remove_container(name)
+                self._remove_container(name, cid)
 
     # -- adopt -------------------------------------------------------------
 
@@ -1289,53 +1346,56 @@ class Daemon:
             if str(event.get("rule") or "") != "container_exited":
                 continue
             evidence = event.get("evidence") or {}
-            container = str(evidence.get("container") or "")
-            if container:
-                exited[container] = event
-                self._mark_delivered(str(evidence.get("job") or ""), container)
-        finished = [name for name in previous if name not in current or name in exited]
+            cid = self._container_key(evidence.get("container_id"))
+            if cid:
+                exited[cid] = event
+                self._mark_delivered(str(evidence.get("job") or ""),
+                                     str(evidence.get("container") or ""), cid)
         rows = queue.all_rows(self.project)
-        by_container = {str(row.get("container") or ""): row for row in rows}
-        by_job = {str(row.get("name") or ""): row for row in rows if row.get("name")}
         table = self._status_by_job()
         closed: set[str] = set()
-        for name in finished:
-            job = project.job_from_container(self.config, name)
-            row = by_container.get(name) or (by_job.get(job) if job else None)
-            if (row is None or str(row.get("status")) not in ACTIVE
-                    or row.get("launched")):
-                continue
-            event = exited.get(name) or {}
-            exit_code, state_text, source, duration, ended_at = self._exit_info(
-                name, str(row.get("name") or job or ""), table, event or None,
-                started_at=row.get("started_at"), now=now)
-            self._close_row(row, now, exit_code, state_text, source, name,
-                            duration=duration, seq=event.get("seq"),
-                            label=event.get("label"), ended_at=ended_at)
-            closed.add(str(row.get("job_id") or ""))
-            self._mark_delivered(str(row.get("name") or job or ""), name)
-
+        live_ids = set((getattr(self.monitor.state, "running_ids", {}) or {}).values())
         for row in rows:
             if str(row.get("status")) not in ACTIVE or not row.get("adopted"):
                 continue
             if str(row.get("job_id") or "") in closed:
                 continue
             name = str(row.get("container") or "")
+            cid = self._container_key(row.get("container_id"))
+            job = str(row.get("name") or project.job_from_container(self.config, name) or "")
+            if cid:
+                if cid in live_ids:
+                    continue
+                event = exited.get(cid) or {}
+                # If the label now belongs to another id, a name-keyed watcher
+                # status row is about the newcomer and is not this run's evidence.
+                scoped_table = {} if name in current else table
+                exit_code, state_text, source, duration, ended_at = self._exit_info(
+                    name, job, scoped_table, event or None,
+                    started_at=row.get("started_at"), now=now, container_id=cid)
+                self._close_row(row, now, exit_code, state_text, source, name,
+                                duration=duration, seq=event.get("seq"),
+                                label=event.get("label"), ended_at=ended_at)
+                closed.add(str(row.get("job_id") or ""))
+                self._mark_delivered(job, name, cid)
+                continue
+            # Legacy adopted rows have no recorded id.  They may be closed from
+            # disappearance/status as before, but never used to remove a
+            # container and never matched to any cid-bearing exit event.
             if not name or name in current:
                 continue
-            event = exited.get(name) or {}
             exit_code, state_text, source, duration, ended_at = self._exit_info(
-                name, str(row.get("name") or ""), table, event or None,
+                name, job, table, None,
                 started_at=row.get("started_at"), now=now)
             self._close_row(row, now, exit_code, state_text, source, name,
-                            duration=duration, seq=event.get("seq"),
-                            label=event.get("label"), ended_at=ended_at)
-            self._mark_delivered(str(row.get("name") or ""), name)
+                            duration=duration, ended_at=ended_at)
+            self._mark_delivered(job, name)
 
     def _exit_info(self, name: str, job: str, table: dict[str, dict[str, str]],
                    event: dict[str, Any] | None, *,
                    started_at: Any = None,
-                   now: float | None = None
+                   now: float | None = None,
+                   container_id: str = ""
                    ) -> tuple[int | None, str, str, float | None, float | None]:
         """Exit code, status text and source for a container that is gone.
 
@@ -1353,7 +1413,7 @@ class Daemon:
                   "time_utc": _column(entry, "time_utc", "time", "ended_utc"),
                   "duration_s": _column(entry, "duration_s", "duration", "wall_s",
                                         "seconds")} if entry else None
-        died = self.state.die.get(name) or {}
+        died = self._die_lookup(name, container_id)
         die_code = monitor._as_int(died.get("exit"))
         resolved = monitor.resolve_finished(
             name, job, event=event or None, die_code=die_code,
@@ -1401,7 +1461,11 @@ class Daemon:
                 when = float(parts[0])
             except (TypeError, ValueError):
                 when = float(now)
-            self.state.die[parts[1]] = {"exit": code, "at": when, "id": container_id}
+            cid = self._container_key(container_id)
+            if not cid:
+                continue
+            self.state.die[f"id:{cid}"] = {"exit": code, "at": when, "id": cid,
+                                            "name": parts[1]}
             self.die_window.append({"container": parts[1], "exit": code,
                                     "id": container_id, "time": when})
         if len(self.state.die) > 200:
@@ -1508,6 +1572,8 @@ class Daemon:
                     "cleanup": cleanup}
         if cleanup == "preexisting":
             evidence["preexisting"] = True
+        if row.get("container_id"):
+            evidence["container_id"] = self._container_key(row.get("container_id"))
         event = {"rule": "launch_failed", "label": "launch_failed",
                  "job": job, "job_name": job,
                  "target": str(self.config.get("target") or ""),
@@ -1550,7 +1616,9 @@ class Daemon:
                for item in pending):
             return
         pending.append({"job": job, "job_id": str(row.get("job_id") or ""),
-                        "container": container, "closed_at": float(now),
+                        "container": container,
+                        "container_id": self._container_key(row.get("container_id")),
+                        "closed_at": float(now),
                         "ticks_left": self.PENDING_TICKS, "seq": seq})
         self._save_pending(pending)
 
@@ -1567,13 +1635,13 @@ class Daemon:
         table = self._status_by_job()
         rows = queue.all_rows(self.project)
         by_id = {str(row.get("job_id") or ""): row for row in rows if row.get("job_id")}
-        by_name = {str(row.get("name") or ""): row for row in rows if row.get("name")}
         emitted: list[dict[str, Any]] = []
         keep: list[dict[str, Any]] = []
         for entry in pending:
             job = str(entry.get("job") or "")
             container = str(entry.get("container") or "")
-            died = self.state.die.get(container) or {}
+            cid = self._container_key(entry.get("container_id"))
+            died = self._die_lookup(container, cid)
             die_code = monitor._as_int(died.get("exit"))
             status_entry = table.get(job) or {}
             if not status_entry and container:
@@ -1588,7 +1656,15 @@ class Daemon:
                       "time_utc": _column(status_entry, "time_utc", "time", "ended_utc"),
                       "duration_s": _column(status_entry, "duration_s", "duration",
                                             "wall_s", "seconds")} if status_entry else None
-            row = by_id.get(str(entry.get("job_id") or "")) or by_name.get(job)
+            candidate = by_id.get(str(entry.get("job_id") or ""))
+            row = candidate
+            if row is not None and (str(row.get("status")) != "unknown"
+                                    or (cid and self._container_key(row.get("container_id")) != cid)):
+                row = None
+            if not cid and container:
+                # A pending entry written before ids were recorded cannot be
+                # applied to a different later run merely because the name matches.
+                row = None
             resolved = monitor.resolve_finished(container, job, die_code=die_code,
                                                 status=status, status_path="",
                                                 started_at=(row or {}).get("started_at"),
@@ -1600,13 +1676,13 @@ class Daemon:
                     entry["ticks_left"] = left
                     keep.append(entry)
                 continue
-            if row is not None and str(row.get("status")) == "done" \
+            if candidate is not None and str(candidate.get("status")) == "done" \
                     and not (resolved["exit_code"] == 0 or resolved["state"] == "done"):
                 # never done -> failed: drop the pending entry, leave the row
                 continue
             event = self.monitor.emit_container_exit(
                 now, container, job, status=status, status_path="", die_code=die_code,
-                die_at=died.get("at"), die_id=str(died.get("id") or ""),
+                die_at=died.get("at"), die_id=cid,
                 started_at=(row or {}).get("started_at"), row=row,
                 correction_of=entry.get("seq"), previous="unknown",
                 note="correction: previously reported unknown")
@@ -1637,10 +1713,37 @@ class Daemon:
         self._save_pending(keep)
         return emitted
 
+    @staticmethod
+    def _container_key(value: Any) -> str:
+        """Canonical Docker id used in queue rows (never a display name)."""
+        return monitor._id_key(str(value or ""))
+
+    def _adopted_job_id(self, job: str, cid: str, rows: list[dict[str, Any]]) -> str:
+        """A fresh, deterministic id for a newly observed Docker run.
+
+        Determinism by full id makes a daemon restart idempotent; the name is
+        only readable decoration.  If an unrelated row happens to own the
+        friendly id, lengthen the id suffix (then disambiguate) rather than
+        overwriting that row.
+        """
+        rows_by_id = {str(row.get("job_id") or ""): row for row in rows}
+        prefix = f"{self.project}-adopted-"
+        # Keep journal filenames within their 128-character safe limit.
+        stem_max = max(1, 96 - len(prefix) - len(job))
+        stem = job[:stem_max]
+        for width in (12, 16, 24, 64, len(cid)):
+            suffix = cid[:width] or "noid"
+            candidate = f"{prefix}{stem}-{suffix}"
+            existing = rows_by_id.get(candidate)
+            if existing is None or self._container_key(existing.get("container_id")) == cid:
+                return candidate
+        base = candidate
+        number = 2
+        while f"{base}-{number}" in rows_by_id:
+            number += 1
+        return f"{base}-{number}"
+
     def _adopt(self, now: float, containers: list[str]) -> None:
-        rows = queue.all_rows(self.project)
-        by_container = {str(row.get("container") or ""): row for row in rows}
-        by_job = {str(row.get("name") or ""): row for row in rows if row.get("name")}
         for name in containers:
             job = project.job_from_container(self.config, name)
             if job is None:
@@ -1648,14 +1751,34 @@ class Daemon:
             family, matched = project.family_for_name(self.config, job)
             self._note_family(job, family, matched)
             # What the container says about itself: the cards it holds and when it
-            # really started (an adopted row otherwise records today's adoption).
+            # really started.  The id from this same inspect snapshot is the key.
             info = (getattr(self.monitor, "last_infos", None) or {}).get(name) or {}
-            cards = monitor.mapped_gpus(info) if info else None
-            started = (monitor.parse_started_at(str(info.get("started_at") or ""))
-                       if info else None)
-            row = by_container.get(name) or by_job.get(job)
+            cid = self._container_key(info.get("id"))
+            if not cid:
+                # Without an immutable id a name is not evidence of identity.
+                continue
+            cards = monitor.mapped_gpus(info)
+            started = monitor.parse_started_at(str(info.get("started_at") or ""))
+            rows = queue.all_rows(self.project)
+            bound = [row for row in rows
+                     if self._container_key(row.get("container_id")) == cid]
+            row = bound[-1] if bound else None
+            newly_bound = False
+            if row is None:
+                # A submitted row is a reservation for one execution only:
+                # its first observed cid binds it; every later cid gets its own.
+                ready = [item for item in rows
+                         if str(item.get("name") or "") == job
+                         and str(item.get("status") or "") == "ready"
+                         and not self._container_key(item.get("container_id"))
+                         and not item.get("launched")]
+                if ready:
+                    row = ready[0]
+                    row["container_id"] = cid
+                    newly_bound = True
             if row is not None:
-                changed = False
+                prior_status = str(row.get("status") or "")
+                changed = newly_bound
                 if cards is not None and list(row.get("gpus") or []) != list(cards):
                     row["gpus"] = list(cards)
                     changed = True
@@ -1667,39 +1790,52 @@ class Daemon:
                     if old_started == 0.0 or abs(old_started - started) > 0.001:
                         row["started_at"] = started
                         changed = True
-                if changed and str(row.get("status")) in ACTIVE:
+                # The same immutable id seen again (including after Docker or
+                # daemon restart) continues this row.  A different id can
+                # never reach this branch, so finished rows are never reopened.
+                if newly_bound or prior_status == "ready" or prior_status in TERMINAL:
+                    if prior_status == "ready" or prior_status in TERMINAL:
+                        row["status"] = "running"
+                        row["adopted"] = True
+                        row["container"] = name
+                        row["started_at"] = started or row.get("started_at") or now
+                        if row.get("family") not in (self.config.get("families") or {}):
+                            row["family"] = family
+                        if not row.get("expect_min"):
+                            row["expect_min"] = self._family_expect_min(family)
+                        row.setdefault("history", []).append(
+                            {"at": queue.iso(now), "status": "running",
+                             "reason": "adopted", "container_id": cid})
+                    changed = True
+                if changed:
                     queue.write_row(row)
-                if str(row.get("status")) not in ACTIVE:
-                    row["status"] = "running"
-                    row["adopted"] = True
-                    row["container"] = name
-                    row["started_at"] = started or row.get("started_at") or now
-                    if row.get("family") not in (self.config.get("families") or {}):
-                        # a row written under an older config, or none at all
-                        row["family"] = family
-                    if not row.get("expect_min"):
-                        row["expect_min"] = self._family_expect_min(family)
-                    queue.write_row(row)
-                    queue.append_log(self.project, "adopt", job=str(row.get("job_id")),
-                                     container=name, reason="running container")
+                    if prior_status in TERMINAL or prior_status == "ready":
+                        queue.append_log(self.project, "adopt",
+                                         job=str(row.get("job_id")), container=name,
+                                         container_id=cid,
+                                         reason="running container")
                 continue
+            job_id = self._adopted_job_id(job, cid, rows)
             adopted = {
-                "job_id": f"{self.project}-adopted-{job}", "project": self.project,
+                "job_id": job_id, "project": self.project,
                 "name": job, "family": family,
                 "expect_min": self._family_expect_min(family),
                 "command": [], "gpus": list(cards or []), "env": {}, "status": "running",
                 "reason": "adopted running container", "container": name,
+                "container_id": cid,
                 "shadow": False, "adopted": True, "started_at": started or now,
                 "submitted_at": queue.iso(now), "history": [{"at": queue.iso(now),
                                                              "status": "running",
-                                                             "reason": "adopted"}],
+                                                             "reason": "adopted",
+                                                             "container_id": cid}],
             }
             try:
                 queue.write_row(adopted)
             except queue.QueueError:  # pragma: no cover - defensive
                 continue
             queue.append_log(self.project, "adopt", job=adopted["job_id"],
-                             container=name, reason="running container")
+                             container=name, container_id=cid,
+                             reason="running container")
 
     # -- first-tick reconcile ----------------------------------------------
 
@@ -1757,20 +1893,24 @@ class Daemon:
         emitted: list[dict[str, Any]] = []
         jobs: set[str] = set()
         self._seed_delivered_from_log()
-        pending_jobs = {str(item.get("job") or "") for item in self._load_pending()}
-        rows_by_job = {str(row.get("name") or ""): row
-                       for row in queue.all_rows(self.project) if row.get("name")}
+        pending = self._load_pending()
+        all_rows = queue.all_rows(self.project)
+        rows_by_cid = {self._container_key(row.get("container_id")): row
+                       for row in all_rows if self._container_key(row.get("container_id"))}
 
         for item in self.die_window:
             name = str(item.get("container") or "")
+            cid = self._container_key(item.get("id"))
+            if not cid:
+                continue
             job = project.job_from_container(self.config, name)
             if not job or not monitor.select_containers([name], pattern, exclude):
                 continue
-            if job in pending_jobs:
+            if any(str(entry.get("job") or "") == job
+                   and self._container_key(entry.get("container_id")) == cid
+                   for entry in pending):
                 continue
-            keys = {f"{job}|{name}"}
-            if item.get("id"):
-                keys.add(f"{job}|{str(item.get('id'))[:12]}")
+            keys = {f"{job}|id:{cid}"}
             if keys & set(self.delivered):
                 continue
             status = {"exit_code": item.get("exit"), "state": "exited",
@@ -1778,9 +1918,9 @@ class Daemon:
             event = self.monitor.emit_status_exit(
                 now, name, job, status=status, source="docker events",
                 note="ended while no daemon was running; from the docker events log",
-                started_at=(rows_by_job.get(job) or {}).get("started_at"),
+                started_at=(rows_by_cid.get(cid) or {}).get("started_at"),
                 die_at=item.get("time"), die_code=monitor._as_int(item.get("exit")),
-                die_id=str(item.get("id") or ""), row=rows_by_job.get(job))
+                die_id=cid, row=rows_by_cid.get(cid))
             if event:
                 for key in keys:
                     self.delivered[key] = float(now)
@@ -1789,14 +1929,19 @@ class Daemon:
 
         status_file = str((self.config.get("migration") or {}).get("status_file") or "")
         rows = monitor.parse_status_rows(self.read_text(status_file) or "") if status_file else []
+        rows_by_name: dict[str, dict[str, Any]] = {}
+        for item in all_rows:
+            name_key = str(item.get("name") or "")
+            if name_key:
+                rows_by_name[name_key] = item
         for row in rows:
             job = _column(row, "job", "name", "container", "run")
             if not job or _column(row, "state", "status", "result") not in TERMINAL:
                 continue
             if job in jobs:
                 continue
-            if job in pending_jobs:
-                continue
+            # A name-only legacy status row cannot prove which execution ended.
+            # Do not use it to wake or close a cid-bound run.
             stamp = monitor.parse_log_ts(_column(row, "time_utc", "time", "ended_utc"))
             if self.since is not None and stamp is not None and stamp <= self.since:
                 continue
@@ -1806,9 +1951,12 @@ class Daemon:
                 continue
             if not monitor.select_containers([container], pattern, exclude):
                 continue
-            keys = {f"{job}|{container}"}
+            live_row = rows_by_name.get(job)
+            cid = self._container_key((live_row or {}).get("container_id"))
+            keys = {f"{job}|id:{cid}"} if cid else {f"{job}|{container}"}
             if stamp is not None:
-                keys.add(f"{job}|tsv:{int(stamp)}")
+                keys.add(f"{job}|id:{cid}|tsv:{int(stamp)}" if cid
+                         else f"{job}|tsv:{int(stamp)}")
             if keys & set(self.delivered):
                 continue
             raw_exit = _column(row, "exit", "exit_code", "code")
@@ -1824,12 +1972,12 @@ class Daemon:
                       "started_at": _column(row, "started_at", "start_utc")}
             event = self.monitor.emit_status_exit(
                 now, container, job, status=status,
-                started_at=((rows_by_job.get(job) or {}).get("started_at")
+                started_at=((live_row or {}).get("started_at")
                             or status.get("started_at")),
-                die_code=monitor._as_int((self.state.die.get(container) or {}).get("exit")),
-                die_at=(self.state.die.get(container) or {}).get("at"),
-                die_id=str((self.state.die.get(container) or {}).get("id") or ""),
-                row=rows_by_job.get(job))
+                die_code=monitor._as_int(self._die_lookup(container, cid).get("exit")),
+                die_at=self._die_lookup(container, cid).get("at"),
+                die_id=cid,
+                row=live_row)
             if event:
                 for key in keys:
                     self.delivered[key] = float(now)

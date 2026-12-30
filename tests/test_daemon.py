@@ -83,7 +83,19 @@ class FakeDocker:
                 line = line[:-len("cid-1")] + "cid-" + argv[-1]
             return ok(line)
         if argv[:2] == ["docker", "logs"]:
-            return ok(self.logs.get(argv[-1], ""))
+            ref = argv[-1]
+            if ref not in self.logs:
+                # Real docker accepts the immutable id as well as the display
+                # name.  FakeDocker's default inspect lines are normalised to
+                # cid-<name>; use that same mapping for logs.
+                for name, line in self.inspect.items():
+                    cid = line.rsplit("|", 1)[-1]
+                    if cid == "cid-1":
+                        cid = "cid-" + name
+                    if cid == ref:
+                        ref = name
+                        break
+            return ok(self.logs.get(ref, ""))
         if argv[:2] == ["docker", "events"]:
             return ok("\n".join(self.die_events))
         if argv[:1] == ["nvidia-smi"]:
@@ -129,6 +141,16 @@ class SmokeShell(FakeShell):
         self.logs: dict[str, str] = {}
         self.log_errors: dict[str, str] = {}
         self.log_failures: set[str] = set()
+        self.ids: dict[str, str] = {}
+        self._next_id: dict[str, int] = {}
+
+    def _name_for(self, ref: str) -> str | None:
+        if ref in self.containers:
+            return ref
+        for name, cid in self.ids.items():
+            if cid == ref and name in self.containers:
+                return name
+        return None
 
     def __call__(self, script: str) -> tuple[int, str, str]:
         if script.startswith("docker "):
@@ -148,18 +170,23 @@ class SmokeShell(FakeShell):
                     labels[key] = value
             self.labels[name] = labels
             self.owner[name] = labels.get("wakey.owner", "michael")
-            return 0, "cid-1\n", ""
+            number = self._next_id.get(name, 0) + 1
+            self._next_id[name] = number
+            # First generation matches FakeDocker's legacy ``cid-<name>``;
+            # later generations under the same name get a fresh immutable id.
+            cid = f"cid-{name}" if number == 1 else f"cid-{name}-{number}"
+            self.ids[name] = cid
+            return 0, cid + "\n", ""
         if parts[:2] == ["docker", "inspect"]:
             template = parts[3] if len(parts) > 3 else ""
-            name = parts[-1]
-            if name not in self.containers:
-                return 1, "", f"Error: No such object: {name}"
+            ref = parts[-1]
+            name = self._name_for(ref)
+            if name is None:
+                return 1, "", f"Error: No such object: {ref}"
             if ".State" in template:
                 return 0, json.dumps(self.containers[name]), ""
             if template == "{{.Id}}":
-                # One immutable id per name, like Docker; the abbreviated
-                # ``docker run`` reply is not an identity in this fake.
-                return 0, "cid-" + name + "\n", ""
+                return 0, self.ids[name] + "\n", ""
             if "wakey.owner" in template:
                 return 0, "%s\n" % self.owner.get(name, ""), ""
             if "Config.Labels" in template:
@@ -168,17 +195,22 @@ class SmokeShell(FakeShell):
                 return 0, json.dumps(labels), ""
             return 0, "true", ""
         if parts[:2] == ["docker", "logs"]:
-            name = parts[-1]
-            if name not in self.containers:
-                return 1, "", f"Error: No such container: {name}"
+            ref = parts[-1]
+            name = self._name_for(ref)
+            if name is None:
+                return 1, "", f"Error: No such container: {ref}"
             if name in self.log_failures:
                 return 1, "", "Error: log driver unavailable"
             return (0, self.logs.get(name, "smoke line one\nsmoke line two\n"),
                     self.log_errors.get(name, ""))
         if parts[:2] == ["docker", "rm"]:
-            name = parts[2]
+            ref = parts[2]
+            name = self._name_for(ref)
+            if name is None:
+                return 1, "", f"Error: No such container: {ref}"
             self.removed.append(name)
             self.containers.pop(name, None)
+            self.ids.pop(name, None)
             return 0, name + "\n", ""
         raise AssertionError(f"unexpected docker script: {script}")
 
@@ -474,7 +506,29 @@ def test_a_running_container_is_adopted_as_a_running_row():
     assert all(item["job"] != rows[0]["job_id"] for item in inst.tick())
 
 
-def test_a_row_with_the_same_name_is_marked_running_instead_of_duplicated():
+def test_a_new_id_under_a_used_name_gets_a_new_row_and_never_reopens_the_old_one():
+    docker = FakeDocker()
+    docker.names = ["da_train_x"]
+    docker.inspect["da_train_x"] = inspect_line(running=True)[:-len("cid-1")] + "cid-a"
+    inst = make(config(), docker=docker)
+    inst.tick()
+    old = queue.all_rows("dense")[0]
+    assert old["container_id"] == "cid-a" and old["status"] == "running"
+
+    # Docker reused the display name for a different immutable container.
+    docker.inspect["da_train_x"] = (
+        inspect_line(running=True, started="2026-09-02T00:00:00.000000000Z")
+        [:-len("cid-1")] + "cid-b")
+    inst.tick()
+    rows = {row["container_id"]: row for row in queue.all_rows("dense")}
+    assert set(rows) == {"cid-a", "cid-b"}
+    assert rows["cid-b"]["status"] == "running"
+    assert rows["cid-a"]["job_id"] == old["job_id"]
+    assert rows["cid-a"]["status"] != "running"
+    assert rows["cid-b"]["job_id"] != rows["cid-a"]["job_id"]
+
+
+def test_a_pending_row_is_not_hijacked_by_a_different_container_with_its_name():
     existing = row("dense-train_x", name="train_x", status="pending")
     docker = FakeDocker()
     docker.names = ["da_train_x"]
@@ -482,8 +536,15 @@ def test_a_row_with_the_same_name_is_marked_running_instead_of_duplicated():
     inst = make(config(), docker=docker)
     inst.tick()
     rows = queue.all_rows("dense")
-    assert len(rows) == 1 and rows[0]["job_id"] == existing["job_id"]
-    assert rows[0]["status"] == "running" and rows[0]["container"] == "da_train_x"
+    by_id = {item["job_id"]: item for item in rows}
+    assert len(rows) == 2
+    # A pending reservation is not evidence that an already-running container
+    # is that job.  It stays untouched; the observed run gets its own row.
+    assert by_id[existing["job_id"]]["status"] == "pending"
+    assert all(item.get("container_id") != "cid-da_train_x"
+               for item in [by_id[existing["job_id"]]])
+    adopted = [item for item in rows if item["job_id"] != existing["job_id"]][0]
+    assert adopted["status"] == "running" and adopted["container_id"] == "cid-da_train_x"
 
 
 def test_eight_adopted_rows_close_when_their_containers_are_gone():
@@ -972,7 +1033,11 @@ def test_the_first_start_adopts_the_exits_the_log_already_reports():
     one = gap_daemon(docker, emitted, {STATUS: ""}, lambda: clock[0], "d-seed-one")
     one._start_meta()
     one.tick()
-    assert [e for e in emitted if e.get("rule") == "container_exited"] == []
+    # A legacy event names only the old container.  It must not suppress the
+    # first cid-qualified report for a new container using the same name.
+    exits = [e for e in emitted if e.get("rule") == "container_exited"]
+    assert len(exits) == 1 and exits[0]["job"] == "grid_1e4"
+    assert exits[0]["evidence"]["container_id"] == "aaaabbbbcccc"
 
     # A different exit in the same window is still reported.
     docker.die_events = [f"{int(clock[0] - 20)}|da_grid_1e5|3|dddddddddddd"]
@@ -1305,8 +1370,8 @@ def test_an_adopted_job_without_a_name_match_falls_back_to_the_default_once():
     assert logged[0]["job"] == "unknown_job" and logged[0]["family"] == "qf"
 
 
-def test_a_row_from_an_older_config_is_remapped_when_it_is_adopted_again():
-    """The live daemon wrote `family: default`; the new config has qf/both/smoke."""
+def test_an_old_terminal_row_is_not_reopened_when_a_new_run_reuses_its_name():
+    """A legacy id-less terminal row is history; the observed run gets a new row."""
     families = {"qf": {"timeout_min": 120, "output_gb": 10},
                 "both": {"timeout_min": 3300, "output_gb": 40, "expect_min": 1633.0},
                 "smoke": {"timeout_min": 20, "output_gb": 2}}
@@ -1318,8 +1383,11 @@ def test_a_row_from_an_older_config_is_remapped_when_it_is_adopted_again():
     docker.inspect = {"da_e_both_s0": inspect_line(running=True)}
     make(cfg, docker=docker).tick()
     rows = queue.all_rows("dense")
-    assert rows[0]["job_id"] == stale["job_id"]
-    assert rows[0]["family"] == "both" and rows[0]["expect_min"] == 1633.0
+    old = next(row for row in rows if row["job_id"] == stale["job_id"])
+    new = next(row for row in rows if row["job_id"] != stale["job_id"])
+    assert old["status"] == "failed" and old["family"] == "default"
+    assert new["status"] == "running"
+    assert new["family"] == "both" and new["expect_min"] == 1633.0
 
 
 # -- the 2026-12-14 02:34 window: plan order, not the alphabet --------------
@@ -1908,7 +1976,9 @@ def test_launched_container_gone_uses_die_event_time_for_duration(tmp_path):
     tick = 1_790_000_000.0
     inst._launch(item, tick)
     shell.containers.pop("da_smoke_removed")
-    inst.state.die["da_smoke_removed"] = {"exit": 0, "at": tick + 1.25, "id": "abc"}
+    cid = shell.ids["da_smoke_removed"]
+    inst.state.die[f"id:{cid}"] = {
+        "exit": 0, "at": tick + 1.25, "id": cid, "name": "da_smoke_removed"}
     inst._close_launched(tick + 11.33)
     saved = queue.read_row("dense", item["job_id"])
     event = events[0]
@@ -1925,9 +1995,10 @@ def test_die_state_records_the_event_time_not_the_poll(tmp_path):
     event_time = 1_790_000_001
     docker.die_events = [f"{event_time}|da_smoke_die|0|abcdef123456"]
     inst._read_die_events(1_790_000_011.0)
-    recorded = inst.state.die["da_smoke_die"]
+    recorded = inst.state.die["id:abcdef123456"]
     assert recorded["exit"] == 0
     assert recorded["at"] == pytest.approx(float(event_time))
+    assert recorded["id"] == "abcdef123456"
 
 
 def test_tsv_fallback_duration_is_not_the_tick_elapsed():
@@ -2105,10 +2176,11 @@ def test_progress_falls_back_to_container_stdout_for_an_adopted_job():
     inst.tick()
     logged = [line for line in log_rows() if line["action"] == "would_progress_check"]
     assert len(logged) == 1, logged
-    assert logged[0]["job"] == "dense-adopted-es750c_s0"
+    row_after = queue.all_rows("dense")[0]
+    assert logged[0]["job"] == row_after["job_id"]
+    assert row_after["container_id"] == "cid-da_es750c_s0"
     assert logged[0]["percent"] == pytest.approx(32.0, rel=1e-3)
     assert logged[0]["percent_source"] == "steps"
-    row_after = queue.all_rows("dense")[0]
     assert row_after["family"] == "es750c"
 
 
@@ -2121,9 +2193,10 @@ def test_exit_code_comes_from_docker_events_for_a_removed_container():
     sent: list[dict] = []
     inst.monitor.emit = sent.append
     inst.tick()
+    old_cid = queue.all_rows("dense")[0]["container_id"]
     docker.names = []
     docker.inspect = {}
-    docker.die_events = ["1797229000|da_es750c_s0|0"]
+    docker.die_events = [f"1797229000|da_es750c_s0|0|{old_cid}"]
     inst.tick()
     row_after = queue.all_rows("dense")[0]
     assert row_after["status"] == "done"
@@ -2366,7 +2439,8 @@ def test_a_pending_unknown_survives_a_restart_and_is_corrected_once(tmp_path):
 def test_a_pending_unknown_is_corrected_from_a_die_event_a_tick_later(tmp_path):
     sent: list[dict] = []
     inst, docker, _texts, _cfg = _unknown_daemon(tmp_path, sent)
-    docker.die_events = ["1797229400|da_es750c_s0|137"]
+    old_cid = queue.all_rows("dense")[0]["container_id"]
+    docker.die_events = [f"1797229400|da_es750c_s0|137|{old_cid}"]
     inst.tick()
     corrections = [e for e in sent if (e.get("evidence") or {}).get("correction")]
     assert len(corrections) == 1
@@ -2438,10 +2512,10 @@ def _warm_gap_cursor(docker, clock, *, tag="d-gap-cursor"):
     return before
 
 
-def _adopt_gap_row(name: str, container: str, started_at: float) -> dict:
+def _adopt_gap_row(name: str, container: str, started_at: float, cid: str) -> dict:
     item = queue_row(name, submitted_at="2026-12-14T03:00:00Z", status="running")
     item.update({"adopted": True, "container": container,
-                 "started_at": started_at, "expect_min": 5.0})
+                 "container_id": cid, "started_at": started_at, "expect_min": 5.0})
     queue.write_row(item)
     return item
 
@@ -2464,6 +2538,9 @@ def test_gap_launched_row_uses_inspect_and_logs_once(tmp_path):
     queue.write_row(item)
     shell = SmokeShell()
     shell.owner[container] = "michael"
+    shell.ids[container] = "cid-" + container
+    item["container_id"] = shell.ids[container]
+    queue.write_row(item)
     shell.containers[container] = {
         "Running": False, "ExitCode": 1,
         "StartedAt": monitor.iso_utc(started), "FinishedAt": monitor.iso_utc(finished)}
@@ -2473,7 +2550,7 @@ def test_gap_launched_row_uses_inspect_and_logs_once(tmp_path):
         "  File \"worker.py\", line 2, in <module>\n"
         "RuntimeError: gap failure\n")
     docker.die_events = [
-        f"{int(finished)}|{container}|1|{'a' * 64}"]
+        f"{int(finished)}|{container}|1|{shell.ids[container]}"]
     clock[0] = finished + 9.0
     emitted: list[dict] = []
     after = _gap_instance(docker, emitted, clock, "d-gap-launched", shell=shell)
@@ -2504,8 +2581,8 @@ def test_gap_adopted_container_still_present_uses_inspect_and_archives_logs(tmp_
     finished = started + 7.25
     name = "adopted_gap_present"
     container = "da_" + name
-    item = _adopt_gap_row(name, container, started)
     cid = "b" * 64
+    item = _adopt_gap_row(name, container, started, cid)
     docker.inspect[container] = _one_line_with_id(inspect_line(
         running=False, status="exited", exit_code=2,
         started=monitor.iso_utc(started), finished=monitor.iso_utc(finished)), cid)
@@ -2547,7 +2624,8 @@ def test_gap_adopted_removed_container_uses_die_and_keeps_job_log_path(tmp_path)
     finished = started + 2.5
     name = "adopted_gap_gone"
     container = "da_" + name
-    item = _adopt_gap_row(name, container, started)
+    cid = "c" * 64
+    item = _adopt_gap_row(name, container, started, cid)
     job_log = tmp_path / "runlogs" / "jobs" / f"{name}.log"
     job_log.parent.mkdir(parents=True, exist_ok=True)
     job_log.write_text("worker progress\nstill no result\n", encoding="utf-8")
@@ -2579,9 +2657,9 @@ def test_gap_two_adopted_jobs_each_emit_once_in_the_same_tick(tmp_path):
     docker = FakeDocker()
     _warm_gap_cursor(docker, clock)
     started = clock[0] - 30.0
-    first = _adopt_gap_row("adopted_pair_ok", "da_adopted_pair_ok", started)
-    second = _adopt_gap_row("adopted_pair_exc", "da_adopted_pair_exc", started)
     ok_cid, exc_cid = "d" * 64, "e" * 64
+    first = _adopt_gap_row("adopted_pair_ok", "da_adopted_pair_ok", started, ok_cid)
+    second = _adopt_gap_row("adopted_pair_exc", "da_adopted_pair_exc", started, exc_cid)
     ok_finish, exc_finish = started + 4.5, started + 8.0
     docker.inspect["da_adopted_pair_ok"] = _one_line_with_id(inspect_line(
         running=False, status="exited", exit_code=0, started=monitor.iso_utc(started),
@@ -2624,8 +2702,8 @@ def test_gap_two_restarts_in_a_row_emit_once_by_container_id(tmp_path):
     finished = started + 6.0
     name = "adopted_two_restarts"
     container = "da_" + name
-    item = _adopt_gap_row(name, container, started)
     cid = "f" * 64
+    item = _adopt_gap_row(name, container, started, cid)
     docker.inspect[container] = _one_line_with_id(inspect_line(
         running=False, status="exited", exit_code=1, started=monitor.iso_utc(started),
         finished=monitor.iso_utc(finished)), cid)

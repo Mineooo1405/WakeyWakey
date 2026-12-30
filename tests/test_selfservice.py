@@ -703,11 +703,13 @@ def test_hot_reloaded_family_wakes_an_adopted_trace_job_once_then_completes(
     assert check["evidence"]["step"] == 7.0
     assert check["evidence"]["total_steps"] == 70.0
     assert check["evidence"]["percent"] == pytest.approx(10.0)
-    assert inst.state.checkpointed == {"p-adopted-trace_progress": "pace"}
+    assert inst.state.checkpointed == {
+        "p-adopted-trace_progress-cid-da_trace": "pace"}
 
     inst.tick()  # still running: the durable checkpoint marker suppresses a repeat
     assert [e for e in emitted if e.get("rule") == "progress_check"] == checks
-    assert inst.state.checkpointed == {"p-adopted-trace_progress": "pace"}
+    assert inst.state.checkpointed == {
+        "p-adopted-trace_progress-cid-da_trace": "pace"}
 
     docker.names = []
     docker.inspect["da_trace_progress"] = inspect_line(

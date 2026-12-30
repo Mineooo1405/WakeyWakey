@@ -51,7 +51,11 @@ class FakeDocker:
             if name in self.gone:
                 return subprocess.CompletedProcess(argv, 1, "",
                                                    f"Error: No such object: {name}")
-            return ok(self.inspect[name])
+            line = self.inspect[name]
+            if isinstance(line, str) and line.endswith("|cid-1"):
+                # Default fixtures get a stable id per name; explicit ids stay.
+                line = line[:-len("cid-1")] + "cid-" + name
+            return ok(line)
         if argv[:2] == ["docker", "logs"]:
             if "--tail" in argv:
                 return ok(self.tail)
@@ -452,7 +456,10 @@ def test_early_error_matches_new_lines_once_per_run() -> None:
     docker.logs = lambda name, argv: line_at(BASE + 700.0, "loss = nan")
     clock.now = BASE + 700.0
     mon.tick()
-    assert len(emitted) == 2 and "nan" in emitted[1]["evidence"]["pattern"]
+    early = [e for e in emitted if e["rule"] == "early_error"]
+    assert len(early) == 2 and "nan" in early[1]["evidence"]["pattern"]
+    exits = [e for e in emitted if e["rule"] == "container_exited"]
+    assert len(exits) == 1 and exits[0]["evidence"]["container_id"] == "cid-a"
 
 
 def test_container_exited_digest_reports_early_error_count() -> None:
@@ -1460,7 +1467,10 @@ def test_restart_does_not_repeat_an_early_error_for_the_same_container() -> None
     docker.logs = lambda name, argv: line_at(BASE + 180.0, "Traceback (most recent call last):")
     clock.now = BASE + 180.0
     second.tick()
-    assert len(emitted) == 2
+    early = [e for e in emitted if e["rule"] == "early_error"]
+    exits = [e for e in emitted if e["rule"] == "container_exited"]
+    assert len(early) == 2 and len(exits) == 1
+    assert exits[0]["evidence"]["container_id"] == "cid-a"
 
 
 def test_restart_does_not_repeat_a_dead_watcher(tmp_path, monkeypatch) -> None:

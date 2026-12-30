@@ -155,7 +155,15 @@ export function capKey(event) {
   const container = evidence.container
     || (Array.isArray(event.containers) ? event.containers[0] : '')
     || ''
-  return `${event.job || 'job'}:${event.rule}:${container}`
+  const identity = evidence.container_id || event.container_id || container
+  return `${event.job || 'job'}:${event.rule}:${identity}`
+}
+
+/** Immutable run token emitted by current monitors; empty for legacy events. */
+export function runToken(event) {
+  if (!event || typeof event !== 'object') return ''
+  const evidence = event.evidence && typeof event.evidence === 'object' ? event.evidence : {}
+  return String(evidence.container_id || event.container_id || '')
 }
 export const SOURCE_KIND = 'wakey-event'
 
@@ -217,8 +225,9 @@ export const DEFAULT_MAX_ATTEMPTS = 2
 const REPEAT_RE = /same failure as the previous \d+ runs?/i
 
 /** Attempt counter key: one playbook episode per (project, job, label). */
-export function attemptKey(project, job, label) {
-  return `${project || '_default'}|${job || 'job'}|${label || 'event'}`
+export function attemptKey(project, job, label, token = '') {
+  const base = `${project || '_default'}|${job || 'job'}|${label || 'event'}`
+  return token ? `${base}|run:${token}` : base
 }
 
 function playbookName(project) {
@@ -1246,6 +1255,7 @@ export class WakeyBridge {
       id: String(event.id || ''),
       seq: Number(event.seq) || 0,
       job: eventJob(event),
+      token: runToken(event),
       rule: String(event.rule || ''),
       label: String(event.label || event.type || ''),
       project,
@@ -1271,7 +1281,15 @@ export class WakeyBridge {
     for (const key of Object.keys(this.state.attempts || {})) {
       if (key.startsWith(prefix)) delete this.state.attempts[key]
     }
-    if (this.state.attemptTotals) delete this.state.attemptTotals[`${project}|${row.job}`]
+    if (row.token) {
+      for (const key of Object.keys(this.state.attemptTotals || {})) {
+        if (key.endsWith(`|run:${row.token}`) && key.startsWith(`${project}|${row.job}|`)) {
+          delete this.state.attemptTotals[key]
+        }
+      }
+    } else if (this.state.attemptTotals) {
+      delete this.state.attemptTotals[`${project}|${row.job}`]
+    }
     this._journalDigest(row)
     this._log(`held: ${row.job}#${row.seq} (project ${project}) — wake suppressed`)
     return true
@@ -1289,12 +1307,27 @@ export class WakeyBridge {
     }
   }
 
-  _releaseHeldRows(project) {
+  _releaseHeldRows(project, tokens = null) {
     const held = this.state.held
     if (!held || typeof held !== 'object') return []
     const rows = Array.isArray(held[project]) ? held[project].slice() : []
-    if (rows.length) held[project] = []
-    return rows
+    if (!tokens) {
+      if (rows.length) delete held[project]
+      return rows
+    }
+    if (tokens.size === 0) {
+      const legacy = rows.filter((row) => !row.token)
+      const keep = rows.filter((row) => row.token)
+      if (keep.length) held[project] = keep
+      else delete held[project]
+      return legacy
+    }
+    const release = rows.filter((row) => row.token && tokens.has(row.token))
+    if (!release.length) return []
+    const keep = rows.filter((row) => !release.includes(row))
+    if (keep.length) held[project] = keep
+    else delete held[project]
+    return release
   }
 
   _renderHeldTable(rows) {
@@ -1634,7 +1667,9 @@ export class WakeyBridge {
       const waiting = Array.isArray(this.state.held[project]) ? this.state.held[project] : []
       if (waiting.length === 0) continue
       if (this._sessionForProject(project, waiting) !== session) continue
-      const rows = this._releaseHeldRows(project)
+      const tokens = new Set(batch.filter((event) => event.project === project)
+        .map(runToken).filter(Boolean))
+      const rows = this._releaseHeldRows(project, tokens)
       if (rows.length === 0) continue
       const table = this._renderHeldTable(rows)
       if (table) heldTables.push(table)
@@ -1771,9 +1806,10 @@ export class WakeyBridge {
         continue
       }
       const label = String(event.label || event.type || '')
-      const counter = attemptKey(event.project, job, label)
+      const token = runToken(event)
+      const counter = attemptKey(event.project, job, label, token)
       const used = (this.state.attempts[counter] || {}).count || 0
-      const totalKey = `${event.project || '_default'}|${job}`
+      const totalKey = `${event.project || '_default'}|${job}${token ? `|run:${token}` : ''}`
       const totalUsed = (this.state.attemptTotals[totalKey] || {}).count || 0
       const playbook = this._playbookFor(event)
       const block = composeBlock(playbook.entry, event, used,
@@ -1829,11 +1865,17 @@ export class WakeyBridge {
     }
     for (const event of batch) {
       if (event.status !== 'success') continue
+      const token = runToken(event)
       const prefix = `${event.project || '_default'}|${eventJob(event)}|`
+      const anyLabelPrefix = token ? `${prefix}` : prefix
       for (const key of Object.keys(this.state.attempts)) {
-        if (key.startsWith(prefix)) delete this.state.attempts[key]
+        // Token-qualified keys end in |run:<token>; only the same run's
+        // counters reset. Legacy events keep their original name-based reset.
+        if ((token && key.endsWith(`|run:${token}`) && key.startsWith(anyLabelPrefix))
+            || (!token && key.startsWith(prefix))) delete this.state.attempts[key]
       }
-      delete this.state.attemptTotals[`${event.project || '_default'}|${eventJob(event)}`]
+      const totalKey = `${event.project || '_default'}|${eventJob(event)}${token ? `|run:${token}` : ''}`
+      delete this.state.attemptTotals[totalKey]
     }
     for (const key of composed.jobs) {
       const wakes = (this.state.wakes[key] || []).filter((ts) => now - ts < CAP_WINDOW_MS)

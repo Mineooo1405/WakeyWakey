@@ -556,7 +556,7 @@ class MonitorState:
         "disk_armed", "results_armed", "eta_armed", "eta_started", "early_armed",
         "oom_armed", "restart_armed", "log_ts", "log_size", "unknown_gpus",
         "containers", "running", "drained_seen", "rule_wakes",
-        "watcher_alive", "drained_by", "superseded",
+        "watcher_alive", "drained_by", "superseded", "running_ids", "running_info",
     )
 
     def __init__(self) -> None:
@@ -578,6 +578,10 @@ class MonitorState:
         self.unknown_gpus: list[str] = []
         self.containers: list[str] = []
         self.running: list[str] = []
+        # A Docker name is reusable; an id is the run.  ``running`` stays the
+        # display list, while these two maps carry identity between engines.
+        self.running_ids: dict[str, str] = {}
+        self.running_info: dict[str, dict[str, Any]] = {}
         self.drained_seen = False
         # per queue watcher (migration.watchers, v8): armed once it was seen alive,
         # and whether its drained marker was already turned into a queue_empty hint
@@ -628,6 +632,11 @@ class MonitorState:
             elif name == "rule_wakes":
                 self.rule_wakes = {str(k): [float(t) for t in (v or [])]
                                    for k, v in (value or {}).items()}
+            elif name == "running_ids":
+                self.running_ids = {str(k): str(v) for k, v in (value or {}).items()}
+            elif name == "running_info":
+                self.running_info = {str(k): dict(v) for k, v in (value or {}).items()
+                                     if isinstance(v, dict)}
 
 
 class Episodes:
@@ -947,7 +956,8 @@ class Monitor:
         evidence = fields.get("evidence") or {}
         containers = fields.get("containers") or []
         container = str(evidence.get("container") or (containers[0] if containers else ""))
-        if not self._cap_ok(rule, now, container):
+        cap_container = str(evidence.get("container_id") or container)
+        if not self._cap_ok(rule, now, cap_container):
             return None
         event: dict[str, Any] = {"label": rule, "rule": rule}
         event.update(fields)
@@ -971,7 +981,8 @@ class Monitor:
         evidence = event.get("evidence") or {}
         containers = event.get("containers") or []
         container = str(evidence.get("container") or (containers[0] if containers else ""))
-        key = f"{rule}|{container}" if container else rule
+        cap_container = str(evidence.get("container_id") or container)
+        key = f"{rule}|{cap_container}" if cap_container else rule
         self.state.rule_wakes.setdefault(key, []).append(now)
         return event
 
@@ -982,6 +993,60 @@ class Monitor:
         return self._publish_rule(event, now)
 
     # -- one poll ----------------------------------------------------------
+
+    @classmethod
+    def _identity_key(cls, name: str, info: dict[str, Any] | None = None) -> str:
+        """The run identity used by every per-container state map.
+
+        Real Docker inspect output always carries the immutable id.  The
+        ``name:`` fallback only keeps very small test doubles usable; it is
+        never a licence to treat a reused name as the same run in production.
+        """
+        if info:
+            cid = cls._id_key(str(info.get("id") or ""))
+            if cid:
+                return cid
+        return f"name:{name}"
+
+    def _migrate_name_keys(self, running: dict[str, dict[str, Any]]) -> None:
+        """Upgrade a pre-id monitor.json in memory without losing an episode.
+
+        Old engines keyed these maps by container name.  On the first poll with
+        ids, move a still-running container's counters to its id.  This changes
+        only live state; it never rewrites the event log or another job's file.
+        """
+        for name, info in running.items():
+            key = self._identity_key(name, info)
+            if key == name:
+                continue
+            for mapping in (self.state.stall_armed, self.state.silent_armed,
+                            self.state.eta_armed, self.state.eta_started,
+                            self.state.oom_armed, self.state.restart_armed,
+                            self.state.log_ts, self.state.log_size):
+                if name in mapping and key not in mapping:
+                    mapping[key] = mapping.pop(name)
+
+    def _die_for(self, container: str, container_id: str = "",
+                 row: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Ask the daemon for this run's die record (id first, name for tests)."""
+        cid = self._id_key(container_id)
+        if not cid and isinstance(row, dict):
+            cid = self._id_key(str(row.get("container_id") or ""))
+        raw: Any = None
+        if cid:
+            try:
+                raw = self.die(container, cid)
+            except TypeError:
+                raw = self.die(container)
+        else:
+            raw = self.die(container)
+        return raw if isinstance(raw, dict) else {}
+
+    def _skip_exit_for(self, name: str, container_id: str) -> bool:
+        try:
+            return bool(self.skip_exit(name, container_id))
+        except TypeError:
+            return bool(self.skip_exit(name))
 
     def tick(self) -> list[dict[str, Any]]:
         scoped_stop = self.directory / "STOP"
@@ -995,17 +1060,22 @@ class Monitor:
         self.state.containers = matching
         self.last_infos: dict[str, dict[str, Any]] = {}
         emitted: list[dict[str, Any]] = []
-        emitted.extend(self._check_container_exited(now, matching))
         infos: dict[str, dict[str, Any]] = {}
+        seen_infos: dict[str, dict[str, Any]] = {}
         for name in matching:
             try:
                 info = inspect_container(self.runner, name)
             except MonitorError as err:
                 print(f"monitor: {err}", file=sys.stderr, flush=True)
                 continue
+            seen_infos[name] = info
             if info.get("running"):
                 infos[name] = info
+        # Compare identities, not just the names printed by docker ps.  This
+        # also runs after inspect so a reused name cannot hide its predecessor.
+        emitted.extend(self._check_container_exited(now, matching, seen_infos))
         running = sorted(infos)
+        self._migrate_name_keys(infos)
         for name, info in infos.items():
             started = _epoch_seconds(info.get("started_at"))
             if started is not None:
@@ -1021,22 +1091,22 @@ class Monitor:
         emitted.extend(self._check_disk(now))
         emitted.extend(self._check_results(now))
 
+        live_keys = {self._identity_key(name, info) for name, info in infos.items()}
         for mapping in (self.state.stall_armed, self.state.silent_armed,
                         self.state.eta_armed, self.state.eta_started,
                         self.state.oom_armed, self.state.restart_armed,
                         self.state.log_ts, self.state.log_size):
             for key in list(mapping):
-                if key not in infos:
+                if key not in live_keys:
                     del mapping[key]
-        live_ids = {str(info.get("id") or "") for info in infos.values()}
         for key in list(self.state.early_armed):
-            if key not in live_ids and key not in infos:
+            if key not in live_keys and key not in infos:
                 del self.state.early_armed[key]
         # Episodes end only on a real transition: a container disappearing ends its
         # stall/early_error episode, the queue_empty and watcher_dead episodes keep
         # their record until the transition that ends them.
-        self.episodes.keep_only("stall", set(infos))
-        self.episodes.keep_only("early_error", live_ids)
+        self.episodes.keep_only("stall", live_keys)
+        self.episodes.keep_only("early_error", live_keys)
 
         # The daemon adopts rows from the same tick's inspect output (v8): the card
         # a container was launched on is what the report needs to show.
@@ -1050,8 +1120,9 @@ class Monitor:
             state.save_meta(self.directory, meta)
         return emitted
 
-    def _recent_lines(self, name: str) -> list[tuple[float, str]]:
-        since = self.state.log_ts.get(name)
+    def _recent_lines(self, name: str, key: str | None = None) -> list[tuple[float, str]]:
+        key = key or name
+        since = self.state.log_ts.get(key)
         if since is None:
             since = self.clock() - float(self.config.get("poll") or DEFAULT_POLL) * 2
         proc = self.runner.run(["docker", "logs", "--timestamps", "--since",
@@ -1070,12 +1141,13 @@ class Monitor:
     def _activity(self, name: str, info: dict[str, Any],
                   now: float) -> dict[str, Any]:
         """New lines since the previous poll and whether the log grew."""
-        last = self.state.log_ts.get(name)
-        lines = self._recent_lines(name)
+        key = self._identity_key(name, info)
+        last = self.state.log_ts.get(key)
+        lines = self._recent_lines(name, key)
         fresh = [(ts, text) for ts, text in lines if last is None or ts > last]
         active = bool(fresh)
         if lines:
-            self.state.log_ts[name] = max(ts for ts, _ in lines)
+            self.state.log_ts[key] = max(ts for ts, _ in lines)
         elif last is None:
             # no timestamped lines: fall back to the log file size (read-only)
             path = str(info.get("log_path") or "")
@@ -1083,16 +1155,16 @@ class Monitor:
                 size = os.path.getsize(path) if path else -1
             except OSError:
                 size = -1
-            previous = self.state.log_size.get(name, -1)
-            self.state.log_size[name] = size
+            previous = self.state.log_size.get(key, -1)
+            self.state.log_size[key] = size
             if previous < 0:
                 active = True
             else:
                 active = size > previous
             if active:
-                self.state.log_ts[name] = now
+                self.state.log_ts[key] = now
         return {"active": active, "fresh": fresh,
-                "idle_min": (now - self.state.log_ts.get(name, now)) / 60.0}
+                "idle_min": (now - self.state.log_ts.get(key, now)) / 60.0}
 
     def _tail(self, name: str) -> list[str]:
         proc = self.runner.run(["docker", "logs", "--tail", str(TAIL_LINES), name])
@@ -1254,38 +1326,45 @@ class Monitor:
         known = []
         for name in sorted(infos):
             info = infos[name]
+            key = self._identity_key(name, info)
             gpus = mapped_gpus(info)
             act = activity.get(name) or {"active": False, "idle_min": 0.0}
             if act.get("active"):
-                self.state.stall_armed[name] = True
-                self.episodes.drop("stall", name)
+                self.state.stall_armed[key] = True
+                self.episodes.drop("stall", key)
             if gpus is None:
                 known.append(name)
                 continue
             if not gpus:
                 continue  # CPU-only job: log_silent is the rule that applies
-            key = (f"{infos[name].get('started_at', '')}|"
-                   f"{int(self.state.log_ts.get(name) or 0)}")
-            episode = self.episodes.get("stall", name)
-            if episode and episode.get("key") == key and episode.get("fired"):
+            silence_key = (f"{infos[name].get('started_at', '')}|"
+                           f"{int(self.state.log_ts.get(key) or 0)}")
+            episode = self.episodes.get("stall", key)
+            if episode is None and key != name:
+                # Legacy episode written before ids were used as keys.
+                episode = self.episodes.get("stall", name)
+            if episode and episode.get("key") == silence_key and episode.get("fired"):
                 # The same silence a previous engine already reported.
-                self.state.stall_armed[name] = False
-            armed = self.state.stall_armed.get(name, True)
+                self.state.stall_armed[key] = False
+            armed = self.state.stall_armed.get(key, True)
             idle_min = act.get("idle_min", 0.0)
             gpu_idle = all(int(util.get(gpu, 0)) == 0 for gpu in gpus)
             if armed and gpu_idle and idle_min >= float(cfg.get("stall_min") or 30.0):
-                self.state.stall_armed[name] = False
+                self.state.stall_armed[key] = False
                 event = self._emit_rule(
                     "stall", now, idle_min=round(idle_min, 1),
                     gpus={name: gpus},
                     util={str(gpu): util.get(gpu, 0) for gpu in gpus},
                     evidence={"container": name, "gpus": gpus,
+                              "container_id": key,
                               "util": {str(gpu): util.get(gpu, 0) for gpu in gpus},
                               "idle_min": round(idle_min, 1),
                               "stall_min": cfg.get("stall_min")},
                     log_tail=self._tail(name))
                 if event:
-                    self.episodes.put("stall", name, {"key": key, "fired": True})
+                    self.episodes.put("stall", key, {"key": silence_key, "fired": True})
+                    if key != name:
+                        self.episodes.drop("stall", name)
                     emitted.append(event)
         self.state.unknown_gpus = known
         return emitted
@@ -1297,19 +1376,21 @@ class Monitor:
         emitted: list[dict[str, Any]] = []
         for name in sorted(infos):
             info = infos[name]
+            key = self._identity_key(name, info)
             gpus = mapped_gpus(info)
             if gpus:
                 continue  # GPU jobs are judged by stall; unknown mapping -> log_silent
             act = activity.get(name) or {"active": False, "idle_min": 0.0}
             if act.get("active"):
-                self.state.silent_armed[name] = True
-            armed = self.state.silent_armed.get(name, True)
+                self.state.silent_armed[key] = True
+            armed = self.state.silent_armed.get(key, True)
             idle_min = act.get("idle_min", 0.0)
             if armed and idle_min >= float(cfg.get("silent_min") or 60.0):
-                self.state.silent_armed[name] = False
+                self.state.silent_armed[key] = False
                 event = self._emit_rule(
                     "log_silent", now, idle_min=round(idle_min, 1),
                     evidence={"container": name, "idle_min": round(idle_min, 1),
+                              "container_id": key,
                               "silent_min": cfg.get("silent_min")},
                     log_tail=self._tail(name))
                 if event:
@@ -1328,20 +1409,22 @@ class Monitor:
             if started is None:
                 continue
             start_key = infos[name].get("started_at", "")
-            if self.state.eta_started.get(name) != start_key:
-                self.state.eta_started[name] = start_key
-                self.state.eta_armed[name] = True
+            identity = self._identity_key(name, infos[name])
+            if self.state.eta_started.get(identity) != start_key:
+                self.state.eta_started[identity] = start_key
+                self.state.eta_armed[identity] = True
             if isinstance(expected, dict):
                 limit_min = float(expected.get(name, expected.get("default", 120.0)))
             else:
                 limit_min = float(expected)
             limit_min *= factor
             run_min = (now - started) / 60.0
-            if self.state.eta_armed.get(name, True) and run_min > limit_min:
-                self.state.eta_armed[name] = False
+            if self.state.eta_armed.get(identity, True) and run_min > limit_min:
+                self.state.eta_armed[identity] = False
                 event = self._emit_rule(
                     "eta_exceeded", now,
                     evidence={"container": name, "running_min": round(run_min, 1),
+                              "container_id": identity,
                               "limit_min": round(limit_min, 1), "factor": factor})
                 if event:
                     emitted.append(event)
@@ -1361,7 +1444,7 @@ class Monitor:
             fresh = (activity.get(name) or {}).get("fresh") or []
             if not fresh:
                 continue
-            cid = str(infos[name].get("id") or "") or f"name:{name}"
+            cid = self._identity_key(name, infos[name])
             entry = self.episodes.get("early_error", cid)
             if entry is None:
                 entry = {"started_at": str(infos[name].get("started_at") or ""),
@@ -1409,13 +1492,15 @@ class Monitor:
         emitted: list[dict[str, Any]] = []
         for name in sorted(infos):
             oom = bool(infos[name].get("oom_killed"))
+            key = self._identity_key(name, infos[name])
             if not oom:
-                self.state.oom_armed[name] = True
+                self.state.oom_armed[key] = True
                 continue
-            if self.state.oom_armed.get(name, True):
-                self.state.oom_armed[name] = False
+            if self.state.oom_armed.get(key, True):
+                self.state.oom_armed[key] = False
                 event = self._emit_rule("oom_killed", now,
-                                        evidence={"container": name, "oom_killed": True})
+                                        evidence={"container": name, "oom_killed": True,
+                                                  "container_id": key})
                 if event:
                     emitted.append(event)
         return emitted
@@ -1427,13 +1512,15 @@ class Monitor:
         emitted: list[dict[str, Any]] = []
         for name in sorted(infos):
             restarting = bool(infos[name].get("restarting"))
+            key = self._identity_key(name, infos[name])
             if not restarting:
-                self.state.restart_armed[name] = True
+                self.state.restart_armed[key] = True
                 continue
-            if self.state.restart_armed.get(name, True):
-                self.state.restart_armed[name] = False
+            if self.state.restart_armed.get(key, True):
+                self.state.restart_armed[key] = False
                 event = self._emit_rule("restarting", now,
-                                        evidence={"container": name, "restarting": True})
+                                        evidence={"container": name, "restarting": True,
+                                                  "container_id": key})
                 if event:
                     emitted.append(event)
         return emitted
@@ -1920,6 +2007,8 @@ class Monitor:
             value = value[len("sha256:"):]
         return value or ""
 
+    # The daemon uses the same normalisation for queue and exit identities.
+
     def _exit_key(self, container: str, *, info: dict[str, Any] | None = None,
                   die_id: str = "", row: dict[str, Any] | None = None) -> str:
         raw = ""
@@ -2053,7 +2142,8 @@ class Monitor:
         if info is not None and info.get("running"):
             return None
         try:
-            raw_die = self.die(container) or {}
+            raw_die = self._die_for(
+                container, str((info or {}).get("id") or die_id or ""), row)
         except Exception:  # noqa: BLE001 - a lookup must not stop the exit path
             raw_die = {}
         if not isinstance(raw_die, dict):
@@ -2066,7 +2156,12 @@ class Monitor:
             die_id = str(raw_die.get("id") or "")
         if row is None and self.exit_row is not None:
             try:
-                row = self.exit_row(container, job)
+                try:
+                    row = self.exit_row(
+                        container, job,
+                        str((info or {}).get("id") or die_id or ""))
+                except TypeError:
+                    row = self.exit_row(container, job)
             except Exception:  # noqa: BLE001 - a broken queue row cannot stop a wake
                 row = None
         started_at = started_at or (info.get("started_at") if info else None) \
@@ -2140,6 +2235,9 @@ class Monitor:
             "exit_code": resolved["exit_code"], "status": resolved["state"],
             "source": resolved["source"] or source,
         }
+        immutable_id = "" if key.startswith("name:") else key
+        if immutable_id:
+            evidence["container_id"] = immutable_id
         if info is not None:
             evidence.update({"started_at": info.get("started_at"),
                              "finished_at": info.get("finished_at")})
@@ -2157,7 +2255,8 @@ class Monitor:
             evidence["note"] = resolved["note"]
         elif note:
             evidence["note"] = note
-        if early := self.state.early_armed.pop(str((info or {}).get("id") or ""), None):
+        if early := self.state.early_armed.pop(
+                self._id_key(str((info or {}).get("id") or "")) or "", None):
             count = int((early or {}).get("count") or 0)
             if count:
                 evidence["early_error_matches"] = count
@@ -2247,28 +2346,100 @@ class Monitor:
             started_at=started_at, die_code=die_code, die_at=die_at,
             die_id=die_id, row=row)
 
-    def _check_container_exited(self, now: float,
-                                matching: list[str]) -> list[dict[str, Any]]:
-        """A tracked container stopped: publish through the shared emitter."""
+    def _check_container_exited(self, now: float, matching: list[str],
+                                seen: dict[str, dict[str, Any]] | None = None
+                                ) -> list[dict[str, Any]]:
+        """Publish exits by container id, including same-name replacements.
+
+        ``docker ps`` only exposes a name.  The inspect snapshots taken right
+        after it carry the id.  Compare both with last poll: a name now owned by
+        a different id means the old run ended, even though the name never
+        disappeared from ``docker ps``.
+        """
         previous = list(self.state.running)
-        self.state.running = list(matching)
+        previous_ids = {str(k): self._id_key(str(v or ""))
+                        for k, v in dict(self.state.running_ids or {}).items()}
+        previous_info = {str(k): dict(v) for k, v in dict(self.state.running_info or {}).items()
+                         if isinstance(v, dict)}
+        observed = seen if seen is not None else {}
+        running = {name: info for name, info in observed.items() if info.get("running")}
+        observed_ids = {name: self._identity_key(name, info)
+                        for name, info in observed.items()}
+        current_ids = {name: self._identity_key(name, info)
+                       for name, info in running.items()}
+        # Names are display labels.  A Docker rename must not end a live id.
+        live_id_set = set(current_ids.values())
+        self.state.running = list(running)
+        self.state.running_ids = dict(current_ids)
+        self.state.running_info = {
+            cid: dict(running[name]) for name, cid in current_ids.items()
+        }
         if self._rule("container_exited") is None:
             return []
         strip_spec = str(self.config.get("container_to_job") or "")
         emitted: list[dict[str, Any]] = []
         for name in previous:
-            if name in matching or self.skip_exit(name):
+            old_cid = previous_ids.get(name, "")
+            if old_cid and name not in observed:
+                # The name vanished from docker ps.  One inspect distinguishes a
+                # stopped container that is still the recorded id from a name
+                # reused by a newcomer (the latter was already in docker ps).
+                try:
+                    prober = inspect_container(self.runner, name)
+                    if self._identity_key(name, prober) == old_cid:
+                        observed[name] = prober
+                except MonitorError:
+                    pass
+            info = running.get(name)
+            new_cid = current_ids.get(name, "")
+            if old_cid and old_cid in live_id_set:
+                # Same immutable id (possibly renamed): still the same run.
+                continue
+            if not old_cid and info is not None:
+                # Upgrade from a monitor.json written before ids were kept.
+                old_cid = self._identity_key(name, info)
+                if new_cid == old_cid:
+                    continue
+            if self._skip_exit_for(name, old_cid or new_cid):
                 continue
             job = job_name_for(name, strip_spec)
-            event = self.emit_container_exit(now, name, job)
+            exit_info: dict[str, Any] | None = None
+            if (old_cid and observed.get(name) is not None
+                    and self._identity_key(name, observed[name]) == old_cid):
+                exit_info = dict(observed[name])
+                started = self._started_by_name.get(name)
+                event = self.emit_container_exit(
+                    now, name, job, info=exit_info,
+                    started_at=(exit_info.get("started_at")
+                                or (iso_utc(started) if started else None)))
+            elif old_cid:
+                prior = previous_info.get(old_cid)
+                started = self._started_by_name.get(name)
+                # Never hand the replacement's inspect data to the old row, and
+                # do not pretend this is a still-inspectable container: Docker
+                # accepted it under an old alias only.  With info=None the
+                # emitter uses status/die/job-log evidence and never probes the
+                # newcomer's logs merely because the display name was reused.
+                event = self.emit_container_exit(
+                    now, name, job, info=None, probe=False, die_id=old_cid,
+                    started_at=((prior or {}).get("started_at")
+                                or (iso_utc(started) if started else None)))
+            elif info is not None or (seen is not None and name in seen):
+                event = self.emit_container_exit(
+                    now, name, job, info=observed.get(name), probe=False)
+            else:
+                event = self.emit_container_exit(now, name, job)
             if event:
                 emitted.append(event)
-            else:
+            elif not old_cid and name not in running:
                 # inspect may have raced docker ps: keep tracking it if it is
                 # a live container, not merely a duplicate of an old exit.
                 try:
-                    if inspect_container(self.runner, name).get("running"):
+                    info_now = inspect_container(self.runner, name)
+                    if info_now.get("running"):
                         self.state.running.append(name)
+                        self.state.running_ids[name] = self._identity_key(name, info_now)
+                        self.state.running_info[self.state.running_ids[name]] = dict(info_now)
                 except MonitorError:
                     pass
         return emitted
@@ -2470,3 +2641,6 @@ def run(monitor_ref: str, *, name_regex: str = "", exclude: list[str] | None = N
               f"only one monitor per project is allowed", file=sys.stderr)
         return 3
     return Monitor(config, monitor_ref).run()
+
+
+_id_key = Monitor._id_key
