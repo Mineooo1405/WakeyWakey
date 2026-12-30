@@ -11,8 +11,8 @@ from subprocess import CompletedProcess
 
 import pytest
 
-from wakey import (checkpoint, cli, configchange, daemon, health, pinning, project, queue,
-                   selfservice, remote, state, util)
+from wakey import (archives, checkpoint, cli, configchange, daemon, health, pinning, project,
+                   queue, selfservice, remote, state, util)
 
 from test_pin import _seed_plugin
 from test_daemon import FakeDocker, free_cards, inspect_line
@@ -69,6 +69,7 @@ class RemoteStub:
         self.online = False
         self.mode = "observe"
         self.daemon_id = "d-old"
+        self.build = "111111111111"
 
     def fetch_project_config(self, remote, project_name):
         assert remote == "lab" and project_name == "p"
@@ -107,6 +108,7 @@ class RemoteStub:
         return [{
             "id": self.daemon_id, "project": "p", "pid_alive": True,
             "mode": self.mode, "shadow": self.mode in ("observe", "shadow"),
+            "build": self.build,
             "config_sha256": hashlib.sha256(self.raw or b"").hexdigest(),
             "config_generation": 2, "reload_error": "",
         }]
@@ -147,9 +149,12 @@ def test_up_publishes_config_starts_only_observer_registers_and_confirms(
     monkeypatch.setattr(selfservice.remote_mod, "daemon_status_rows", stub.daemon_status_rows)
     monkeypatch.setattr(selfservice.remote_mod, "start_daemon", stub.start_daemon)
     monkeypatch.setattr(selfservice.health, "assess_home", lambda home: _good_health())
+    monkeypatch.setattr(archives, "current_build_id", lambda: stub.build)
     assert cli.main(["up", "--project", "p"]) == 0
     assert capsys.readouterr().out.strip().splitlines() == [
-        "coverage ready", "policy: successes=hold max_hold_min=45.0",
+        "coverage ready", "running build: 111111111111",
+        "current build: 111111111111", "build: current",
+        "policy: successes=hold max_hold_min=45.0",
     ]
     assert stub.raw == (workspace / project.FILE_NAME).read_bytes()
     assert len(stub.uploads) == 1
@@ -241,10 +246,13 @@ def test_up_bootstraps_observe_only_config_from_a_folder_with_only_project_file(
     monkeypatch.setattr(selfservice.remote_mod, "daemon_status_rows", stub.daemon_status_rows)
     monkeypatch.setattr(selfservice.remote_mod, "start_daemon", stub.start_daemon)
     monkeypatch.setattr(selfservice.health, "assess_home", lambda home: _good_health())
+    monkeypatch.setattr(archives, "current_build_id", lambda: stub.build)
 
     assert cli.main(["up", "--project", "p"]) == 0
     assert capsys.readouterr().out.strip().splitlines() == [
-        "coverage ready", "policy: successes=wake max_hold_min=30.0",
+        "coverage ready", "running build: 111111111111",
+        "current build: 111111111111", "build: current",
+        "policy: successes=wake max_hold_min=30.0",
     ]
     assert len(stub.created) == 1 and not stub.uploads
     created = json.loads(stub.raw.decode("utf-8"))
@@ -256,6 +264,37 @@ def test_up_bootstraps_observe_only_config_from_a_folder_with_only_project_file(
     assert (workspace / ".wakey" / "session.json").is_file()
     assert json.loads((state.home() / "registrations.json").read_text(encoding="utf-8"))[
         "p"]["session"] == "s-live"
+
+
+def test_up_reuses_outdated_observer_warns_but_never_restarts_it(
+        wakey_home, tmp_path, monkeypatch, capsys):
+    workspace, _ = _workspace(tmp_path, wakey_home, monkeypatch)
+    stub = RemoteStub((workspace / project.FILE_NAME).read_bytes())
+    stub.online = True
+    stub.daemon_id = "d-old-build"
+    stub.build = "111111111111"
+    monkeypatch.setattr(archives, "current_build_id", lambda: "222222222222")
+    monkeypatch.setattr(selfservice.remote_mod, "fetch_project_config", stub.fetch_project_config)
+    monkeypatch.setattr(selfservice.remote_mod, "audit_agent_call", stub.audit_agent_call)
+    monkeypatch.setattr(selfservice.remote_mod, "daemon_status_rows", stub.daemon_status_rows)
+    monkeypatch.setattr(selfservice.remote_mod, "start_daemon", stub.start_daemon)
+    monkeypatch.setattr(selfservice.health, "assess_home", lambda home: _good_health())
+
+    assert cli.main(["up", "--project", "p"]) == 0
+    assert capsys.readouterr().out.strip().splitlines() == [
+        "coverage ready",
+        "running build: 111111111111",
+        "current build: 222222222222",
+        "build: outdated",
+        "policy: successes=wake max_hold_min=30.0",
+    ]
+    # The old observer is reused as-is: no stop, no second start, no new
+    # daemon id.  It still serves the normal registration/coverage path.
+    assert stub.started == []
+    assert stub.daemon_id == "d-old-build"
+    assert stub.audits == [("up", "p", "s-live")]
+    assert json.loads((workspace / ".wakey" / "session.json").read_text(
+        encoding="utf-8"))["session"] == "s-live"
 
 
 def test_up_bootstraps_refuse_lab_prefix_overlap_before_create(

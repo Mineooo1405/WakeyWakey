@@ -53,6 +53,59 @@ def copy_name(digest: str) -> str:
     return f"wakey-{digest[:12]}.pyz"
 
 
+def _embedded_build(path: str | os.PathLike[str]) -> str:
+    """The digest prefix in a pinned copy's name, or ``""`` for another path."""
+    match = re.match(r"^wakey-([0-9a-f]{12,64})\.pyz$", Path(path).name)
+    return match.group(1) if match else ""
+
+
+def running_build_id(pid: int,
+                     read_cmdline: Callable[[int], str] | None = None) -> str:
+    """Build digest carried by the archive a live process was started from.
+
+    Server processes re-exec from ``wakey-<digest>.pyz``.  Reading the actual
+    argv works for an older daemon too: it needs neither a new heartbeat field
+    nor the old process to have recorded its own build.  An unknown/unavailable
+    cmdline is reported as the empty string, never guessed from the currently
+    uploaded ``wakey.pyz``.
+    """
+    read = read_cmdline or default_read_cmdline()
+    for token in (read(pid) or "").split():
+        candidate = Path(token.split("=", 1)[-1])
+        digest = _embedded_build(candidate)
+        if digest:
+            return digest
+    return ""
+
+
+def current_build_id(argv: list[str] | None = None,
+                     package_file: str | os.PathLike[str] | None = None) -> str:
+    """Short digest of the laptop build the current CLI invocation will deploy.
+
+    A direct ``python dist/wakey.pyz up`` hashes its running archive.  The
+    normal installed ``wakey.exe up`` is a console script in the source
+    checkout; after a build it compares against that checkout's
+    ``dist/wakey.pyz``.  No built artifact means the identity is unknown.
+    """
+    arguments = list(sys.argv if argv is None else argv)
+    if arguments:
+        try:
+            own = Path(arguments[0])
+            if own.is_file() and own.suffix.lower() == ".pyz":
+                return sha256_file(own)[:12]
+        except OSError:
+            pass
+    try:
+        here = Path(package_file or __file__).resolve()
+        artifact = next((parent / "dist" / "wakey.pyz" for parent in here.parents
+                         if (parent / "pyproject.toml").is_file()), None)
+        if artifact is not None and artifact.is_file():
+            return sha256_file(artifact)[:12]
+    except OSError:
+        pass
+    return ""
+
+
 def is_versioned(path: str | os.PathLike[str]) -> bool:
     """True when the path is already one of our pinned copies."""
     return bool(COPY_RE.match(Path(path).name))

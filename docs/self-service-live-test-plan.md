@@ -1,55 +1,96 @@
 # Self-service onboarding — live test plan for project `mock`
 
-**Status: offline plan only. Not executed and not approved for execution.** Every
-lab-changing command below is for a later explicit go. The implementation lives
-on branch `feat/self-service-up`; deploying a new `wakey.pyz` or restarting a real
-session is a separate user-approved step. Nothing in this file applies to
-DenseAnalysis.
+**Status: corrected offline plan, not yet executed; each lab-changing step needs
+the user's explicit approval.** This 2026-12-30 revision replaces the earlier
+multi-job, post-widen test. There is **one run, two adopted containers, three
+job wakes**. All work happens before any `widen`; there is no `widen` row, no
+smoke-only row, no host watcher and no second daemon.
 
-This plan tests the first **observe-only** project config, the operator-only
-widening boundary, hot reload, real progress/exit wakes, and the `smoke-only`
-refusal. All workloads are CPU-only mock scenarios already in
-`/data/michael/wakeywakey/mock/`. No host `/tmp`, no mock watcher, no GPU.
+The workloads are the deterministic CPU-only `mock_scenarios.py` scenarios.
+A and B are two fresh project-agent sessions in `D:\workspace\wakey-mock`.
+Neither is this WakeyWakey session. A owns the operator-approved `docker run`
+commands; B only runs `wakey up` and receives the final completion wake.
 
-## 1. Roles and fixed paths
+## 1. What works without `widen`, and what needs it
 
-| Actor | May do |
-|---|---|
-| Fresh project agent A | Create the local observe template from `docs/self-service.md`, validate, run `wakey up`, add a family, submit after widening, consume and note wakes. It never runs `project widen` or `project push`, stops/starts a daemon, or edits the lab directly. |
-| User/operator | Approve the run; run the one widening `project widen`; run the listed direct Docker inspection/start/stop/remove commands; approve any cleanup. |
+These are code facts and the behaviour this run is meant to verify live, not a
+claim that the rows below have already passed.
 
-Use project name `mock`, workspace `D:\workspace\wakey-mock`, prefix `mock_`,
-and immutable image
-`sha256:4547a58e79e750194d9ce14661e9e292b23a3bba90170c445cdfdfb0bbee5139`.
-The existing lab folder is `/data/michael/wakeywakey/mock/`; inside the
-container it is `/mock/`. A starts a **fresh DSH session whose cwd is the mock
-workspace**, reads its own `$env:DSH_SESSION_ID`, and never uses this
-WakeyWakey session or an id copied from chat.
+| Capability | Without `widen`? | Reason |
+|---|---|---|
+| `wakey up` bootstrap and repeated `up` | **Yes** | A safe observe-only config gets a fresh lab baseline and one observer; a second `up` reuses it. |
+| `wakey family add` and hot reload | **Yes** | A live observer adopts family classification/progress metadata at its next tick; the running container, row and daemon id stay the same. |
+| A runs its own `mock_*` container | **Yes** — not a Wakey permission | The observer adopts the matching container/row. It never starts, stops or removes an adopted container. |
+| Real `progress_check`, `completed`, and failure wakes | **Yes** | The observer reads Docker logs/state for adopted rows, even while `permissions.submit=false`. |
+| B's `wakey up` while A's job runs | **Yes** | Registration changes routing without replacing the observer. B becomes owner; A gets only the separate `session_replaced` control notice and no later job wake. |
+| `wakey submit` | **No — needs `widen`** | With `permissions.submit=false` it exits 3 before creating a row or job folder. |
+| Daemon launches/resources from config | **No — needs `widen`** | Mounts, images, GPUs, plans, submit rights and the launcher are operator-owned. `widen` itself has **not been live-tested**. |
 
-## 2. Clean-slate prerequisite (operator, after approval)
+`progress_check` is an **extra wake and costs tokens**. It is useful for a long
+job; short jobs should disable it. The exact setting is
+`families.<name>.progress_check_at` in `wakey.project.json` (set it to `0.0`).
+For `wakey family add`, the same setting is `--progress-at`; **omit it** (or
+pass `0`) to leave progress checks off. New families do not inherit a generic
+25% setting. This plan deliberately enables exactly one check for the 700 s
+`trace_` family only, and omits it for the 20 s `fail_` family.
 
-Bootstrap is allowed only when the lab has no `mock` config. The old `mock`
-config currently on the lab is therefore not evidence for the bootstrap row.
-Before this test, with no live mock daemon or mock container:
+## 2. Clean slate and fixed inputs
 
-1. Preserve the v0.3.0 local and lab configs. The operator moves the lab
-   `/data/michael/wakeywakey/state/projects/mock.json` into an approved
-   `/data/michael/wakeywakey/.trash/<stamp>/` directory (the WakeyWakey rules
-   never delete; retain both files and record their sha256). Copy the local
-   config and command files into `D:\workspace\wakey-mock\old\` if that does
-   not overwrite an earlier archive.
-2. Confirm there is no live `mock` daemon, no `mock_*` container (including
-   stopped ones), and no queued mock row that could be launched. If any old
-   owned container remains, list it and obtain approval before removing it.
-3. Check `docker image inspect ...` still has the pinned image above and that
-   `/data/michael/wakeywakey/mock/mock_scenarios.py` exists. All new lab
-   outputs/logs remain under `/data/michael/wakeywakey/mock/`; the only
-   managed state paths used by WakeyWakey are under
-   `/data/michael/wakeywakey/`.
+The WakeyWakey operator did the archival preparation, never deletion:
 
-If preserving the existing config is not acceptable, do not run destructive
-cleanup for this plan: use a fresh project id instead and keep the old `mock`
-untouched. The rest of the steps below assume the approved clean slate.
+- Stopped only mock daemon `d20261230-104343-8c55` through its job-scoped STOP
+  flag. A read-only status check showed mock `alive=False`; dense daemon
+  `d20261229-135307-ca7d` (pid 2825728, smoke-only) stayed alive and untouched.
+- Moved local mock config, command files and workspace registration to
+  `D:\workspace\wakey-mock\old\pre-selfservice-20261230-112522\`.
+  Active canonical config sha256 was
+  `dddd306943ea2413cdfe8eb12c3d0ba0000c8776a5e0b2244d3a45b3361f5537`.
+- Snapshotted and removed only the mock routes from the laptop's shared
+  policy/pin/registration state. Snapshots of `projects\mock.json`,
+  `registrations.json`, `session-pins.json` and `wakey-plugin-state.json` are in
+  that archive before the change. Dense's policy, pin, registration and daemon
+  were not modified. The active workspace root now has no `wakey.project.json`,
+  `cmds\` or `.wakey\`; only `old\` remains.
+- Moved the lab config, not deleted it:
+  `/data/michael/wakeywakey/state/projects/mock.json` →
+  `/data/michael/wakeywakey/.trash/20261230T022522Z/mock.json`, sha256
+  `dddd306943ea2413cdfe8eb12c3d0ba0000c8776a5e0b2244d3a45b3361f5537`;
+  the active source is absent.
+- No `mock_*` or `da_*` container was running. **One blocker remains before a
+  fresh bootstrap:** stopped historical container `mock_trace_progress`
+  (exit 0, OOMKilled false, labels `wakey.owner=michael`,
+  `wakey.project=mock`, `wakey.job=mock-adopted-trace_progress`) still starts
+  with `mock_`. Bootstrap lists all containers, including stopped ones. The
+  proposed archive-by-rename command is shown in §3; it has **not** been run
+  and needs explicit approval. Until it is done, A must not start this test.
+- Mock queue retains historical audit rows only: 23 files,
+  1 `cancelled`, 11 `done`, 10 `failed`, 1 `launch_failed`; zero active or
+  queued rows. `wakey held mock` is 0. Dense's existing state is not touched.
+- Immutable image:
+  `sha256:4547a58e79e750194d9ce14661e9e292b23a3bba90170c445cdfdfb0bbee5139`.
+  `/data/michael/wakeywakey/mock/mock_scenarios.py` exists, sha256
+  `0494b899cc16bfff879216b7c95512e2a02ae57631c5b1c31cb0a7a688463a48`.
+  All lab outputs stay under `/data/michael/wakeywakey/mock/` (mounted
+  read-only at `/mock`); never host `/tmp`, never a GPU.
+
+## 3. The one pending lab command
+
+This only renames the stopped container already created by our mock run, after
+the inspected labels above confirmed ownership. It preserves the container,
+logs and exit state for audit and removes the `mock_` prefix collision. It is
+**not approved or executed yet**; show/approve it before starting A.
+
+```powershell
+ssh -o BatchMode=yes -o ControlPath=none lab "docker rename mock_trace_progress archived_mock_trace_progress_20261230"
+```
+
+Then read-only checks must show no container whose name begins `mock_`, no
+mock daemon alive, zero held for mock, and no active mock row. This is the only
+lab clean-slate change still required. No other mock container is removed.
+
+## 4. Common commands for A and B
+
+A and B use these exact variables in their own PowerShell sessions:
 
 ```powershell
 $w = 'D:\WakeyWakey\.venv\Scripts\wakey.exe'
@@ -58,19 +99,55 @@ $cfg = "$ws\wakey.project.json"
 $image = 'sha256:4547a58e79e750194d9ce14661e9e292b23a3bba90170c445cdfdfb0bbee5139'
 $ssh = 'ssh'
 $sshArgs = @('-o', 'BatchMode=yes', '-o', 'ControlPath=none', 'lab')
+Set-Location $ws
 ```
 
-## 3. Onboarding before any operator widening
+Nothing in the lab-changing rows starts until the user says `approved`.
+A and B report their own `$env:DSH_SESSION_ID`; `wakey.exe` inherits it from
+their shell. Never use this WakeyWakey session's id or a copied id.
 
-| Row | Actor and exact action | Expected result and pass condition |
-|---|---|---|
-| S1 | A, in `$ws` with `$cfg` absent: `& $w up --project mock` | Exit 1 before any lab change. stderr names `project mock`, `no wakey.project.json`, the absolute `$cfg` path to create, and `docs/self-service.md`; no lab config, daemon or pin is created. This is guidance, not a traceback. |
-| S2 | A writes the following JSON using `docs/self-service.md`, then `& $w project validate $cfg` | Exit 0 and `project: OK`. It has submit disabled, no mounts/images/GPU/plans. Record local sha256 `$shaObserve`. |
-| S3 | A runs `& $w up --project mock` from `$ws` | Exit 0 and exactly two lines: `coverage ready`, then `policy: successes=wake max_hold_min=30.0`. Lab `state/projects/mock.json` is created with bytes equal to `$cfg`; sha256 equals `$shaObserve`. Exactly one live daemon for `mock`, mode `observe`, poll 10. `wakey health`/doctor shows pin `mock:live`, daemon alive, stream connected/stable. Registration is A's own id. No operator pushed anything. |
-| S4 | A repeats `& $w up --project mock` | Exit 0 with the same two-line coverage output; no second daemon, no config overwrite, same daemon id/mode/config sha, same registration. |
-| S5 | Before widening, A prepares the trace argv and runs `& $w submit --project-file $cfg --family trace --cpu-only --name trace_progress --cmd-file "$ws\cmds\trace.json"` | Exit 3, refused: `project 'mock' has no submit rights (permissions.submit is false); the operator must widen it with wakey project widen`. Before/after queue counts equal, no job folder/row/container is created. This is expected; do not retry around it. |
+## 5. Exact pre-widen matrix — one run
 
-S2's exact local file (`wakey.project.json`):
+| Row | Actor and exact action | Expected wake / label | Expected duration | Pass condition |
+|---|---|---|---|---|
+| R01 | A generates the local scaffold with `wakey project init …` (§6 command I1), replaces it with the observe-only JSON there, and runs `& $w project validate $cfg` | none, local only | immediate | Init exits 0; final validate exits 0 and `project: OK`; `permissions.submit=false`, no mounts/images/GPU/plans, family `default:10:0.01`, poll 10. Do **not** up the launcher-shaped init output. |
+| R02 | A, in the empty root, runs `& $w up --project mock` | none (management, starts coverage) | bootstrap/readiness wait, not a job | Exit 0; prints `coverage ready`, then `running build: <same 12-hex>`, `current build: <same 12-hex>`, `build: current`, and `policy: successes=wake max_hold_min=30.0`. One new lab config matches local bytes; one observer D1 from this build, mode observe, poll10, generation1; A registered; stream confirmed. No `mock_` job container exists yet. |
+| R03 | A repeats `& $w up --project mock` with no change | none | immediate reuse | Same five-line shape with the same build hash; same D1/config sha/generation and A registration; no upload, no second daemon, no restart. |
+| R04 | A runs `& $w family add --project mock --match trace_ --steps 70 --expect-min 12 --progress-at 0.1` | none now; enables the one R07 wake | hot reload by next 10 s tick | Exit 0; adds only `trace_` classification and progress metadata (`progress_check_at=0.1`, total 70, expect 12). Same D1; generation becomes 2. |
+| R05 | A writes `cmds\trace_refused.json` (§6) and runs `& $w submit --project-file $cfg --family trace --cpu-only --name trace_refused --cmd-file "$ws\cmds\trace_refused.json"` | none — refused **before** widen | immediate local refusal | Exit 3; stderr says project `mock` has no submit rights (`permissions.submit is false`) and names `wakey project widen`. No row/folder/container created; row files and held stay unchanged. Do not retry around it. |
+| R06 | A runs Docker command **D1** (§6) from its own shell | none at launch; observer adopts within one tick | worker ~700 s (11 min 40 s) plus polling | Docker returns a container id. Within one poll the new row `mock-adopted-trace_progress`, name `trace_progress`, family `trace`, is running/adopted; same container remains running. No other wake before R07. |
+| R07 | A waits for and notes the first real job wake; do not stop or rerun the job. | **A only:** `progress_check`, job `trace_progress`, step 7/70 (10%), finite loss, once | step 7 printed ~60 s after start; wake ~60–85 s including poll/delivery | `to:` is A's id, seq-backed event has real WAKEY step/loss/ETA; exactly one check; row/container still running. Ack once with `wakey_note` using job name `trace_progress`. A job-wake count = 1. |
+| R08 | While D1 is still running, A runs `& $w family add --project mock --match fail_ --steps 3 --expect-min 2` (no `--progress-at`: off) | none from setup; real failure is R09 | hot reload ≤10 s | Exit 0; family `fail_` added, same observer D1, generation 3. D1 container id/start unchanged; it keeps running and is neither lost nor reported twice. No additional progress_check. |
+| R09 | A runs Docker command **D2** (§6) from its own shell | **A only:** `container_exited`, label `exception` (not `unknown_failure`/`timeout`), job `fail_exception`, exit 1, once; digest includes the Python traceback tail | worker ~20 s + observation/delivery ≤~25 s | `to:` A; label `exception`; stdout and stderr were read; tail contains `RuntimeError: mock_exception: deliberate failure for WakeyWakey`; row failed, both log paths/evidence present, container removed only after successful save. No `progress_check` for this short job. Note once with job `fail_exception`. A job-wake count = 2. |
+| R10 | After R09 is noted and D1 is confirmed still running, A prints exactly `HANDOFF_READY — open session B now`, then stops work and leaves D1 alone. | none new for A | must print with roughly 8–9 min still left on D1 | The 700 s job has not exited and neither A nor B has taken over yet. If D1 already exited, this attempt fails: report, do not rerun. A has exactly two job wakes so far. |
+| R11 | User opens fresh B; after `approved`, B runs `& $w up --project mock` while D1 still runs. | No job wake caused by `up`. A gets one separate control notice `session_replaced`; **not a job wake**. B gets none yet. | management command, should finish well before D1's completion | Exit 0 with `build: current`; it reuses same observer D1 (no new daemon/id/restart), same config sha/generation3. Registration names B's own id; A retired. Record A's control notice seq separately. |
+| R12 | B waits for the next real job wake and notes it once. | **B only:** `container_exited`, label `completed`, job `trace_progress`, exit 0, exactly once | D1 worker ~700 s total (≈11 min 40 s) + poll/delivery ≤~25 s | `to:` is B only; seq after R11; no second progress_check and no duplicate completion. Row done; Docker FinishedAt gives duration around700 s, logs saved; A receives no job wake after replacement. B job-wake count = 1. |
+
+**End-state totals:** A = exactly 2 job wakes (`progress_check` R07 + `exception`
+R09), B = exactly 1 job wake (`completed` R12). The R11
+`session_replaced` notice to A is a control notice, not a job wake. Total = 3
+job wakes, far under 20 per session. Real wakes only: no synthetic event, no
+injected log line, no timeout/held release, no approve/up job wake. The 20 s
+failure is not counted as R08's wake; family-add produces no job wake.
+
+Stop and report immediately, do not retry, if any wake is missing, duplicated,
+or misrouted; if `up` creates a second daemon or a build says `outdated`; if
+R03 changes state; if R05 is accepted; if R07/R09/R12 have the wrong label/job/
+exit or missing log evidence; if the R08 hot reload loses or restarts D1; or
+if A gets any job wake after R11. Leave containers/rows as evidence.
+
+## 6. Exact inputs and direct Docker commands
+
+**I1 — R01 init scaffold.** Run by A only after approval (it performs a remote
+read-only probe and writes locally). `project init` requires image IDs and
+emits launcher-shaped defaults; it is only a scaffold. Immediately replace its
+output with the observe-only JSON below; do not publish the raw init file.
+
+```powershell
+& $w project init --project mock --container-prefix mock_ --repo $ws --file $cfg --remote lab --data-root /data/michael --workdir /mock --target "workspace:$ws" --cpu-only --images $image --family default:10:0.01 --default-family default
+```
+
+**Final local `$cfg` after R01 — exact observe-only template:**
 
 ```json
 {
@@ -92,127 +169,95 @@ S2's exact local file (`wakey.project.json`):
 }
 ```
 
-The fresh agent must be able to complete S1–S4 from the documentation alone,
-without this repository's implementation notes. Record the template path,
-the printed `next:` line for S1, both up results, local/lab sha, daemon id,
-mode and the plugin registration id. A failed `coverage ready`, a second
-daemon, or a lab file differing from the local bytes stops the test.
+**R05 command file `$ws\cmds\trace_refused.json`:**
 
-The negative bootstrap cases (too-short/non-underscore prefix, overlapping
-prefix in both directions, existing prefix container, submit true, GPU/plan,
-mounts/images) are unit-tested and must not be tried on the live lab because
-they intentionally have no safe remote-creation path. Lab collision checks
-themselves are read-only during S3.
-
-## 4. Operator widening, fresh observer, and normal family adoption
-
-1. With A stopped, the operator edits the reviewed local `$cfg` (keeping the
-   bootstrap fields valid) to the archived v0.3.0 mock execution config plus
-   explicit `"permissions": {"submit": true}`. That includes the read-only
-   `/data/michael/wakeywakey/mock:/mock` mount, pinned image above,
-   `workdir:/mock`, CPU-only empty GPU allow-list, `smoke`/`probe` families
-   and the normal smoke-only mock rules. Validate locally and print the diff;
-   the only privilege change is the operator-owned permissions/resources.
-2. From an ordinary PowerShell, **not** through this WakeyWakey or fresh
-   agent session, with `DSH_SESSION_ID` unset, the operator runs the one
-   widening command. The CLI refuses when `DSH_SESSION_ID` is set:
-
-   ```powershell
-   & 'D:\WakeyWakey\.venv\Scripts\wakey.exe' project widen 'D:\workspace\wakey-mock\wakey.project.json'
-   ```
-
-   Exit 0, output names the old observer id from S3 as stopped, shows the lab
-   path and local/lab sha256 equal. This works without setting a DSH session.
-   The command requests STOP only for the observed observer, waits for it to
-   exit, then replaces the config. The old observer refuses protected hot
-   reload fields; it must not remain alive with a `reload_error`. If widening
-   reports that it is still alive, no upload happened: stop and report.
-3. A now runs `& $w up --project mock` from the same workspace. It prints
-   coverage ready, starts exactly one **fresh** observer (a new id
-   `$observerW`; the S3 id is no longer alive) which reads the widened file
-   from start, and keeps A's session id. Repeating `up` now returns the same
-   `$observerW` and does not upload/start again. Never run `project widen`
-   from the agent.
-4. A adds a new family without an operator:
-
-   ```powershell
-   & $w family add --project mock --match trace_ --steps 100 --expect-min 31 --progress-at 0.25
-   ```
-
-   Exit 0. Local/lab config gain only family `trace`, its front-anchored
-   `family_match`, `total_steps:100`, `expect_min:31`, and progress metadata
-   (including the explicit standard `WAKEY step=... total=... loss=...`
-   regex). No mount/GPU/permission changes. The same fresh observer
-   `$observerW` reports the new config sha at a tick boundary and increments
-   its generation; `wakey health` still sees A. Its id and `observe` mode do
-   not change.
-5. A writes `$ws\cmds\trace.json` as the argv list below, prints the submit
-   command for the user's approval, then runs:
-
-   ```json
-   ["python3", "/mock/mock_scenarios.py", "progress", "--steps", "100", "--step-seconds", "1", "--linger-seconds", "2"]
-   ```
-
-   ```powershell
-   & $w submit --project-file $cfg --family trace --cpu-only --name trace_progress --cmd-file "$ws\cmds\trace.json"
-   ```
-
-   The lab accepts the now-widened submit and returns a real row id. Because
-   this daemon is still `observe`, it must not launch anything: wait for the
-   row to become `ready` but not leave for `running`, and confirm no
-   `mock_trace_progress` container exists yet. Record the returned id as
-   `$traceJob`.
-6. For this adopted plain container only, after printing the resolved command for
-   approval, the operator starts the plain CPU container (no `--rm`, no GPU,
-   one CPU/512 MiB, read-only mock mount, label with the real row id):
-
-   ```powershell
-   & $ssh @sshArgs "docker run -d --name mock_trace_progress --pull=never --cpus 1 --memory 512m --label wakey.owner=michael --label wakey.project=mock --label wakey.job=$traceJob --workdir /mock --mount type=bind,source=/data/michael/wakeywakey/mock,target=/mock,readonly --entrypoint python3 $image /mock/mock_scenarios.py progress --steps 100 --step-seconds 1 --linger-seconds 2"
-   ```
-
-   The still-observe daemon adopts the row/container, emits a **real**
-   `progress_check` wake when step reaches 25 (about 24–25 s of worker time),
-   then the normal `completed` wake at exit (worker about 102 s; delivery is
-   subject to poll/stream and the unchanged wake policy). Pass: seq-backed
-   event time/digest names `trace_progress`, progress is exactly once with a
-   real observed step/loss, final exit is 0/`completed`, and A acks each with
-   `wakey_note` without rerunning. No synthetic event or injected log line.
-
-This row proves the critical new-product claim: an observe-only daemon created
-by `wakey up` can emit a real progress wake. It is deliberately not a launcher.
-
-## 5. `up` must not touch a live `smoke-only` daemon
-
-After the adopted progress container is terminal and its wakes are noted, the
-operator (with explicit approval) stops **only** the fresh observer
-`$observerW` using
-`wakey remote daemon lab --project mock --stop <id>` and starts one
-smoke-only daemon from the widened config:
-
-```powershell
-& $w remote daemon lab --project mock --mode smoke-only --poll 10
+```json
+["python3", "/mock/mock_scenarios.py", "ok", "--steps", "8", "--step-seconds", "1", "--linger-seconds", "1"]
 ```
 
-Record its new id as `$smokeDaemon`, id because A must not stop it.
+**D1 — R06 trace job, run by A from `$ws` after approval.** No `--rm`, no GPU;
+`trace_` selects progress at 10%. The job id in the label is the adopted row's
+fixed id; the worker prints 70 WAKEY lines, steps 1→70, 10 s apart and lingers
+10 s after step 70 (~700 s).
 
-| Row | Actor and action | Expected result and pass condition |
-|---|---|---|
-| S7 | A runs `& $w up --project mock` | Exit 1 with the named refusal: daemon `$smokeDaemon` is alive in mode `smoke-only`; project agents may not stop it or start a launcher. The daemon id/pid/mode/status stay unchanged, no observer is started, lab config sha and bytes stay unchanged, and A's existing registration is not rewritten. The remote audit may record the refused `up` call; no upload or daemon start occurs. |
-| S8 | With `$smokeDaemon` still alive, A writes argv `["python3","/mock/mock_scenarios.py","ok","--steps","8","--step-seconds","1","--linger-seconds","1"]` to `$ws\cmds\smoke_selfsvc_ok.json` and runs `& $w submit --project-file $cfg --family smoke --cpu-only --name smoke_selfsvc_ok --cmd-file "$ws\cmds\smoke_selfsvc_ok.json"` | After widening, submit is accepted. The untouched smoke-only daemon launches exactly `mock_smoke_selfsvc_ok`; container runs about 10 s, stdout/stderr saved to its job folder, container removed only after save, row completed and A gets the normal completion wake (policy determined wake/held as recorded). No second launch or duplicate. |
+```powershell
+& $ssh @sshArgs "docker run -d --name mock_trace_progress --pull=never --cpus 1 --memory 512m --label wakey.owner=michael --label wakey.project=mock --label wakey.job=mock-adopted-trace_progress --workdir /mock --mount type=bind,source=/data/michael/wakeywakey/mock,target=/mock,readonly --entrypoint python3 $image /mock/mock_scenarios.py progress --steps 70 --step-seconds 10 --linger-seconds 10"
+```
 
-At the end, the operator stops `$smokeDaemon` by `--project mock --stop` and
-its exact id, inspects leftovers, and lists them for the user. The manually
-adopted `mock_trace_progress` (exited normally) and any other retained mock
-containers are not removed without explicit approval. DenseAnalysis and its
-pinned `wakey.pyz` are never read or touched by this plan.
+**D2 — R09 failing job, run by A from `$ws` after approval and after R08.**
+`fail_` has progress disabled; it prints one line, sleeps 20 s, then raises on
+stderr and exits 1.
 
-## 6. Evidence to retain after a future run
+```powershell
+& $ssh @sshArgs "docker run -d --name mock_fail_exception --pull=never --cpus 1 --memory 512m --label wakey.owner=michael --label wakey.project=mock --label wakey.job=mock-adopted-fail_exception --workdir /mock --mount type=bind,source=/data/michael/wakeywakey/mock,target=/mock,readonly --entrypoint python3 $image /mock/mock_scenarios.py exception --linger-seconds 20"
+```
 
-For each row save: local time and lab/event time, actor, exact command,
-exit code/stdout/stderr, daemon id/mode/config sha/generation, local vs lab
-config sha256, A's registration id, queue row id/state, Docker inspect
-StartedAt/FinishedAt/OOMKilled/exit code, `wakey jobs`, `wakey health`, the
-event seq/digest/host for every progress/exit/held wake, and the final path
-plus sha256 of logs saved under the mock lab tree. Record operator widening
-and daemon stop/start separately from agent actions. This plan itself is an
-offline artefact and changes no lab state.
+No `wakey submit`-accepted rows are used. R05 is a refusal only. The direct
+`docker run` calls are A's own actions after approval; the user never relays a
+Docker command for this plan. D1 and D2 are adopted as real rows and stay in
+the queue; only D2 is removed by the daemon after its logs are saved. Leave D1
+and rows for later inspection.
+
+## 7. Operator commands — none of these is run by A or B
+
+**This plan needs no `widen`.** `project widen` was not live-tested. Only if
+the user separately decides to widen an operator-reviewed valid launcher file,
+run this in an ordinary PowerShell outside an agent session (clear the
+inherited session id only for the child, then restore it):
+
+```powershell
+$w='D:\WakeyWakey\.venv\Scripts\wakey.exe'; $cfg='D:\workspace\wakey-mock\wakey.project.json'; $ErrorActionPreference='Stop'; $sid=$env:DSH_SESSION_ID; $env:DSH_SESSION_ID=$null; & $w project widen $cfg; $rc=$LASTEXITCODE; if($null -ne $sid){$env:DSH_SESSION_ID=$sid}; $rc
+```
+
+There is no widened candidate and the command above is not part of R01–R12.
+
+**Do not run these now.** Later, to move only the dense daemon to the newly
+uploaded build after reviewing the deployed hash, stop the existing dense
+daemon by its recorded id, wait for read-only status to say `alive=False`, then
+start a new pinned smoke-only daemon with the same project/poll. The old dense
+daemon stays on its old pinned pyz until this deliberate stop/start:
+
+```powershell
+& 'D:\WakeyWakey\.venv\Scripts\wakey.exe' remote daemon lab --project dense --stop d20261229-135307-ca7d
+& 'D:\WakeyWakey\.venv\Scripts\wakey.exe' remote daemon lab --status
+& 'D:\WakeyWakey\.venv\Scripts\wakey.exe' remote daemon lab --project dense --mode smoke-only --poll 60
+```
+
+Do not start a mock daemon here. A's `wakey up` is the only mock start.
+
+## 8. Evidence
+
+For every wake record local received time, event time, host, `to:`, seq,
+project, rule, label and job. Save each `wakey_note` result (with the job name),
+command exit/stdout/stderr, local/lab config sha256, daemon id/mode/generation,
+row id/state, Docker StartedAt/FinishedAt/exit code/OOMKilled, and log paths
+with sha256. Record R11's control notice separately from the three job wakes.
+Never paste credentials. This plan changes nothing by itself.
+
+## 9. Paste-ready prompts
+
+### Prompt A — first fresh session
+
+```text
+You are fresh project agent A for the WakeyWakey self-service live test in project `mock`.
+
+Before anything else, read C:\Users\Minh\.dsh\AGENTS.md and report your own $env:DSH_SESSION_ID from your own shell. Never copy a session id from chat, a file, this WakeyWakey session, A/B history, or DenseAnalysis. Then read D:\WakeyWakey\docs\self-service.md and D:\WakeyWakey\docs\self-service-live-test-plan.md. For this test those two docs win wherever C:\Users\Minh\.dsh\rules\wakey.md or other old text disagrees.
+
+Work only in D:\workspace\wakey-mock. You are A. This is one pre-widen run, R01–R10 only, on CPU mock project `mock`. Do not run `project widen` or `project push`, do not stop/start a daemon, do not touch DenseAnalysis or its pinned pyz. Session B does not exist yet. The WakeyWakey operator prepared the archive; before running, confirm the plan's clean-slate blocker was cleared and no mock daemon/config exists. Until I say `approved`, only read and report your own id; do not publish config, add a family, submit, run Docker, or start anything.
+
+After `approved`, execute R01–R10 sequentially exactly as written. Run `wakey project init` to make the local scaffold, replace it with the exact observe-only JSON, validate it, then run `wakey up --project mock`; record its exact five lines including running/current build. Repeat `up` unchanged. Add family trace_ with the exact progress setting, then prove submit is refused. Run D1 yourself from your shell after approval; record container id and adoption, wait for the real progress_check, note it once with wakey_note. While D1 still runs, add family fail_ (progress off), confirm same daemon/container, run D2 yourself, receive and note the exception wake with its traceback. If any label is wrong or a wake is duplicated/missing, stop and report, never rerun.
+
+When R09 is noted and D1 is still running, print exactly HANDOFF_READY — open session B now, stop all work, and leave D1 alone. Expect one separate [wakey] session_replaced control notice after B registers; record its seq, do not count it as a job wake and do not handle later job wakes (report their seq only). Your job-wake total must be exactly 2: trace_progress progress_check and fail_exception exception. Report times, seq, labels, job names, rows, daemon id, local/lab sha and exit codes. Do not wait in a loop.
+```
+
+### Prompt B — fresh second session
+
+```text
+You are fresh project agent B for the WakeyWakey self-service live test in project `mock`. A is a different fresh session; you are not A.
+
+Before anything else, read C:\Users\Minh\.dsh\AGENTS.md and report your own $env:DSH_SESSION_ID from your own shell. Never copy A's id, an id from chat, a file, this WakeyWakey session, or DenseAnalysis. Then read D:\WakeyWakey\docs\self-service.md and D:\WakeyWakey\docs\self-service-live-test-plan.md. For this test those two docs win wherever C:\Users\Minh\.dsh\rules\wakey.md or other old text disagrees.
+
+Work only in D:\workspace\wakey-mock. You are B, opened only after A printed HANDOFF_READY while its single 700 s mock_trace_progress job was still running. Until I say `approved`, only read and report your own id; do not run up or anything else. After approval, run only `wakey up --project mock`, then wait for the next wake and execute R11–R12 exactly. Do not run Docker, submit, family add, widen, push, or stop/start any daemon, and never rerun A's job.
+
+R11: wakey up must reuse A's existing observer D1 (same id, no restart), print build current and the same config sha/generation, and register your own id as owner. A gets only a separate session_replaced control notice, not a job wake. R12: the next job wake must come to you only, exactly once, as container_exited / completed for job trace_progress, exit 0, with real Docker duration around 700 s and saved logs. Note it once with wakey_note using trace_progress. Your job-wake count must be exactly 1. If you get any earlier job wake, a duplicate, wrong label/job/to, or up starts a second daemon or restarts D1, stop and report the seq and evidence; do not retry. Report times, seq, to, labels, row/id/duration and local/lab sha. This run has no widen and no post-widen phase.
+```

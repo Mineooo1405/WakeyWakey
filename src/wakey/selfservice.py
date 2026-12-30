@@ -28,7 +28,7 @@ import re
 import time
 from typing import Any, Callable
 
-from wakey import checkpoint, configchange, health, pinning, project, state
+from wakey import archives, checkpoint, configchange, health, pinning, project, state
 from wakey import remote as remote_mod
 from wakey.util import read_json
 
@@ -302,6 +302,23 @@ def _wait_daemon(ctx: Context, daemon_id: str, sha: str, *, wait_s: float,
         sleep(max(0.0, min(float(interval), deadline - now)))
 
 
+def _build_report(row: dict[str, Any]) -> list[str]:
+    """Show which pinned archive the reused observer runs vs this laptop build.
+
+    An old observer stays alive: the warning is informational, never a signal
+    or a reason to start a second daemon.
+    """
+    running = str(row.get("build") or "").strip().lower()[:12]
+    current = str(archives.current_build_id() or "").strip().lower()[:12]
+    if running and current:
+        status = "current" if running == current else "outdated"
+    else:
+        status = "unknown"
+    return [f"running build: {running or 'unknown'}",
+            f"current build: {current or 'unknown'}",
+            f"build: {status}"]
+
+
 def _coverage_problem(report: health.HealthReport, ctx: Context) -> str:
     metrics = list(report.metrics)
     problems = list(report.problems)
@@ -416,7 +433,7 @@ def _up_flow(project_name: str, cwd: str | Path | None, root: Path, *,
     except Exception as exc:
         raise SelfServiceError(f"cannot register this session: {_one_line(exc)}") from exc
     _wait_coverage(ctx, wait_s=wait_s, interval=interval, sleep=sleep, clock=clock)
-    return "coverage ready"
+    return "\n".join(["coverage ready", *_build_report(row)])
 
 
 def _family_name(prefix: str) -> str:

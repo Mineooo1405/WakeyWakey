@@ -13,6 +13,19 @@ The short new-project walkthrough is in [README.md](../README.md#start-a-new-pro
 For the project-agent workflow (`wakey up`, `wakey family add`, observe mode and
 hot reload), see [self-service.md](self-service.md).
 
+**Self-service onboarding status (2026-12-30).** Project agents can bootstrap
+an observe-only project and manage allowed families. `wakey up` prints both
+the running daemon build and the current laptop build; `build: outdated` is a
+warning only and never restarts the daemon. `project widen` is operator-only
+and **has not been live-tested**.
+
+**Each `progress_check` is an extra wake and costs tokens.** Longer jobs may
+opt in, but short jobs should disable it. The exact setting is
+`families.<name>.progress_check_at` in `wakey.project.json`; set it to `0.0`
+for off. For `wakey family add`, omit `--progress-at` or pass `0` (new families
+do not inherit the generic 25% value). The normal completion or failure wake
+still arrives when progress checking is off.
+
 Contents
 
 - [a. Install](#a-install)
@@ -702,7 +715,11 @@ its built-in default: a file containing only `max_hold_min` still wakes clean su
 immediately. An explicit `"successes": "hold"` stays hold until changed. `wakey policy PROJECT`
 shows the effective values the plugin uses; `--successes hold` opts into holding, while
 `--successes wake` restores immediate wakes, and `--max-hold-min N` changes only the timeout.
-`wakey up` also prints the effective policy as one line after `coverage ready`.
+`wakey up` also prints `running build`, `current build` and `build: current` /
+`outdated` (a warning, never a restart), followed by the effective policy as
+one line. Each `progress_check` is an extra wake that costs tokens: short jobs
+should set `families.<name>.progress_check_at` to `0.0`, or omit
+`--progress-at` on `wakey family add`. `project widen` has not been live-tested.
 `wakey held PROJECT` lists what is currently held.
 
 `wakey health` is a local, read-only summary of the plugin's saved telemetry. It prints one

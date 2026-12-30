@@ -104,3 +104,39 @@ def test_reexec_gives_up_quietly_without_an_archive(tmp_path):
         env={"WAKEY_SERVER": "1", "WAKEY_DIR": str(tmp_path)},
         argv=[str(tmp_path / "missing.pyz")],
         execv=lambda *a: pytest.fail("must not run")) is None
+
+
+def test_running_build_comes_from_the_archive_in_the_live_argv(tmp_path):
+    archive = _write(tmp_path / "wakey.pyz")
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    directory = tmp_path / "home"
+    directory.mkdir()
+    pinned = archives.ensure_copy(archive, directory)
+    argv = {71: f"python3 {pinned} daemon run --project mock --mode observe",
+            72: f"python3 {archive} daemon run --project mock --mode observe"}
+    # A pinned live process is identifiable without asking that old daemon to
+    # record a new heartbeat field.  An unpinned/source argv is not guessed.
+    assert archives.running_build_id(71, argv.get) == digest[:12]
+    assert archives.running_build_id(72, argv.get) == ""
+    assert archives.running_build_id(73, argv.get) == ""
+
+
+def test_current_build_reads_a_direct_archive_or_the_checkouts_built_pyz(tmp_path):
+    archive = _write(tmp_path / "wakey.pyz")
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()[:12]
+    assert archives.current_build_id(
+        argv=[str(archive), "up"], package_file=tmp_path / "absent.py") == digest
+
+    repo = tmp_path / "repo"
+    package = repo / "src" / "wakey" / "archives.py"
+    package.parent.mkdir(parents=True)
+    package.write_text("# source marker\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text("[project]\nname='wakey'\n", encoding="utf-8")
+    assert archives.current_build_id(argv=[str(repo / ".venv" / "wakey.exe")],
+                                     package_file=package) == ""
+    built = repo / "dist" / "wakey.pyz"
+    built.parent.mkdir(parents=True)
+    _write(built, "built archive")
+    assert archives.current_build_id(argv=[str(repo / ".venv" / "wakey.exe")],
+                                     package_file=package) == hashlib.sha256(
+                                         built.read_bytes()).hexdigest()[:12]

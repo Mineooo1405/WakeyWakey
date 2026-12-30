@@ -17,16 +17,8 @@ wakey family add --project PROJECT --match train_ --steps 1000 --expect-min 180 
 wakey status --project PROJECT
 ```
 
-`wakey up` succeeds only when all of these are true, and prints exactly these two lines (exit 0):
-
-```text
-coverage ready
-policy: successes=wake max_hold_min=30.0
-```
-
-The second line reports the effective local wake policy (built-in defaults are `wake` and 30
-minutes; a project's saved overrides are shown instead). It is informational: `up` does not
-change or publish wake policy.
+`wakey up` succeeds only when all of these are true, and prints exactly
+`coverage ready` (exit 0):
 
 1. The local project file validates, declares `PROJECT`, and its workspace is
    this live session's cwd. `DSH_SESSION_ID` and the plugin's fresh live-session
@@ -111,7 +103,7 @@ The observer still watches real `PROJECT_*` containers that someone else
 started, so it can send real progress and exit wakes. A running smoke-only
 daemon is never replaced by the bootstrap observer.
 
-To let the project launch its own jobs, stop after the `coverage ready` confirmation and tell
+To let the project launch its own jobs, stop after `coverage ready` and tell
 the user what remains operator-only. The user can then widen the config as
 described under Operator notes. Widening retires the old observer; the project
 agent runs `wakey up` again from the same workspace and session. That starts a
@@ -122,9 +114,17 @@ and a pointer to this section. If a live session is missing, its cwd differs
 from the declared workspace, or the snapshot does not name that live session,
 `up` names the blocker before touching the lab.
 
+`wakey up` also prints the running daemon build and the current laptop build
+(first 12 hex characters of the pinned archive sha256). When an alive daemon
+was started from a different build it prints `build: outdated`; this is only a
+warning. `up` reuses the running observer and never restarts it automatically.
+Restarting an old daemon is a separate operator decision.
+
 The offline, not-yet-approved live acceptance sequence for project `mock`
-(operator-only widening, real progress in observe mode, and the smoke-only
-refusal) is in [self-service-live-test-plan.md](self-service-live-test-plan.md).
+(agent-launched containers adopted by an observer, real progress/exit wakes,
+session takeover, and operator-only widening) is in
+[self-service-live-test-plan.md](self-service-live-test-plan.md).
+`project widen` has unit coverage but **has not been live-tested**.
 
 ## Family fields and matching
 
@@ -139,6 +139,13 @@ older rules cannot steal `train_foo` from `--match train_`. Use
 | `--expect-min M` | stores `expect_min` (warning context and default timeout); new-family timeout is `max(60, ceil(2*M))`, `M` must be ≤5040 and positive |
 | `--progress-at F` | fraction `0 < F <= 1`; sends one progress-check wake when the named `step` reaches `ceil(F*total)`. Omit or use `0` to disable; **new families do not inherit the generic 25% setting** |
 | `--progress-regex R` | optional regex with named group `step` (and optional `total`, `loss`, `step_s`, `peak`, `elapsed`); needs active progress. If the log also has standard `WAKEY step=... total=... loss=...` lines, they alone own step, total and loss statistics; the regex only fills measurements they lack, such as `step_s` and `peak`. Without WAKEY lines the regex behaves as before |
+
+**Each `progress_check` is an extra wake and costs tokens.** Use it for long
+jobs, not short ones. The exact per-family setting is
+`families.<name>.progress_check_at` in `wakey.project.json` (set `0.0` to turn
+it off). With `wakey family add`, omit `--progress-at` or pass `0`; a new family
+does not inherit the generic 25% value. A completion or failure wake is still
+sent when progress checking is off.
 
 If `--progress-at F` is positive and `--progress-regex` is omitted, the family
 stores WakeyWakey's standard named regex explicitly. A bare `50%` therefore
@@ -213,6 +220,9 @@ the project agent runs `wakey up` again (same workspace and session) to start
 one fresh observer from the widened file; it must not need any new operator
 action for ordinary family add.
 
+`project widen` was not live-tested. The current acceptance plan stays in the
+observe-only configuration and does not run it.
+
 Events are append-only; attempts are never erased:
 
 | Location | Events |
@@ -272,11 +282,12 @@ the agent may run `wakey up --project <p>` again from the same workspace.
 
 **Before the first launch of a new set of jobs**
 
-- `wakey up` printing `coverage ready` plus its effective-policy line confirms registration and
-  observation; it is not approval for a job. Report to the user: container prefix, job
+- `wakey up` printing `coverage ready`, both build lines and the effective policy confirms
+  registration and observation; it is not approval for a job. Report to the user: container prefix, job
   count, total steps and expected minutes per job. Take minutes from stored
   timings and name the source; if there are none, label an estimate.
 - Launch nothing until the user approves that job and the coverage report.
   An observe-only config cannot submit at all. A changed prefix, step count or
-  job length needs a new report and approval.
+  job length needs a new report and approval. Each `progress_check` costs an
+  extra wake; leave it off for short jobs (`families.<name>.progress_check_at: 0.0`).
 ```
