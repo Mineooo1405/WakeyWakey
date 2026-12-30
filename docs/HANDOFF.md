@@ -1,6 +1,6 @@
 # HANDOFF — v0.4.1 released
 
-Updated 2026-12-30 (Asia/Seoul). **v0.4.1 is released:** `fix/observe-default-rules` was merged into `main`, pushed and tagged `v0.4.1`; the lab archive was replaced after SHA-256 verification. `v0.4.0` was not moved. No live test was rerun. Dense daemon/config were not touched by this release.
+Updated 2026-12-30 (Asia/Seoul). **v0.4.1 is released:** `fix/observe-default-rules` was merged into `main`, pushed and tagged `v0.4.1`; the lab archive was replaced after SHA-256 verification. `v0.4.0` was not moved. No live test was rerun. Dense daemon was not restarted: `da_rrq_lr1e5`, `da_rrq_lr5e6` and `da_rrq_lr2e5` were running at the 16:57 KST preflight, so it remains on the v0.4.0 build.
 
 ## v0.4.1 release changes
 
@@ -20,9 +20,10 @@ Updated 2026-12-30 (Asia/Seoul). **v0.4.1 is released:** `fix/observe-default-ru
   emits one `stall`, a hung CPU container one `log_silent`, an early error one `early_error`, and
   healthy slow GPU and CPU jobs logging every 10 minutes produce no event. It also asserts
   `gpus.allowed=[]` while `stall` still reports the GPU index from inspect.
-- README now says Stalled and Server problem are on by default in new projects, and No jobs left
-  is optional. Its refusal row reads: “Read the reason it prints, and report it. Some steps may
-  already be done; running it again is safe.” Retry is safe because `_sync_config` uploads only
+- README now says Server problem is disk space below 50 GB, and in a new project all events are
+  on except Progress check and No jobs left; `wakey up` prints the rules in use. Its refusal row
+  reads: “Read the reason it prints, and report it. Some steps may already be done; running it
+  again is safe.” Retry is safe because `_sync_config` uploads only
   changed bytes, `_up_flow` reuses an alive observer, registration and audit appends are
   idempotent, and `test_up_retry_after_coverage_refusal_reuses_started_observer` exercises it.
 - `wakey --version`, `pyproject.toml`, `plugin/package.json` and `uv.lock` report 0.4.1 after `uv lock`.
@@ -31,7 +32,7 @@ Updated 2026-12-30 (Asia/Seoul). **v0.4.1 is released:** `fix/observe-default-ru
 CPython 3.12.15 and 3.10.22: full suite **784 passed, 2 skipped each** (786 collected; symlink and POSIX-only child SIGKILL). Node v26.13.1 `node --test plugin/test/*.mjs`: **141 passed**. Affected selfservice/project/wake-E2E modules: 139 passed.
 ## v0.4.1 release artifact
 - `D:\WakeyWakey\dist\wakey.pyz`: 225978 bytes, SHA-256 `66c9dd01926924a6ea2df60d3a6a2fe3fecfffa14a116cc56274e8d298fa5a10`, build `66c9dd019269`; the lab copy matches at `/data/michael/wakeywakey/wakey.pyz`.
-- The v0.4.0 tag stays on `c90d950`. The previous release's live-test evidence remains below; `widen` is still not live-tested.
+- The v0.4.0 tag stays on `c90d950`. Previous live-test evidence remains below; `widen` is still not live-tested. `wakey doctor` warns restart because `package.json` mtime is newer than the last plugin start; runtime JS is unchanged from v0.4.0.
 
 ## Previous release state (v0.4.0, finalized)
 
