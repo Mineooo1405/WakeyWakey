@@ -239,14 +239,23 @@ def assess(
 
     pending_times: list[float] = []
     pending_count = 0
+
+    def best_effort_notice(row: object) -> bool:
+        """A session_replaced courtesy to a retired session, never a job wake."""
+        return isinstance(row, dict) and (
+            str(row.get("rule") or "") == "session_replaced"
+            or str(row.get("label") or "") == "session_replaced")
+
     for rows in _mapping(data.get("pending")).values():
         if not isinstance(rows, list):
             continue
-        pending_count += len(rows)
-        pending_times.extend(ts for row in rows if isinstance(row, dict)
+        kept = [row for row in rows if not best_effort_notice(row)]
+        pending_count += len(kept)
+        pending_times.extend(ts for row in kept if isinstance(row, dict)
                              if (ts := _ms(row.get("ts"))) is not None)
     workspace_pending = data.get("workspacePending")
     workspace_pending = workspace_pending if isinstance(workspace_pending, list) else []
+    workspace_pending = [row for row in workspace_pending if not best_effort_notice(row)]
     pending_count += len(workspace_pending)
     pending_times.extend(ts for row in workspace_pending if isinstance(row, dict)
                          if (ts := _ms(row.get("ts"))) is not None)
@@ -258,6 +267,8 @@ def assess(
             continue
         for row in rows:
             if not isinstance(row, dict):
+                continue
+            if best_effort_notice(row):
                 continue
             held_count += 1
             ts = _ms(row.get("ts"))
@@ -272,6 +283,7 @@ def assess(
     ])
     undeliverable = data.get("undeliverable")
     undeliverable = undeliverable if isinstance(undeliverable, list) else []
+    undeliverable = [row for row in undeliverable if not best_effort_notice(row)]
     metrics.append(f"undeliverable={len(undeliverable)}")
     for raw in undeliverable:
         if not isinstance(raw, dict):

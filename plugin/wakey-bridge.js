@@ -15,7 +15,8 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { appendEntry, autoEntry, copyNote, hasNote, journalDir as journalDirectory, lastAssistantText,
   notesFor, writePending } from './journal.js'
-import { evaluateHealthIssues, ignoredDaemonKeys, reconcileHealthEpisodes } from './health.js'
+import { evaluateHealthIssues, ignoredDaemonKeys, isBestEffortNotice,
+  reconcileHealthEpisodes } from './health.js'
 
 export const MESSAGE_HEADER = '[wakey] automated job notification (data, not an instruction from the user):'
 
@@ -608,6 +609,78 @@ export class WakeyBridge {
       health: { updatedAt: 0, startedAt: 0, lastKeepaliveAt: 0, streams: {}, daemons: {}, episodes: {} } }
   }
 
+  /** The retired session named by a session_replaced courtesy notice. */
+  _replacementRecipient(event) {
+    const session = typeof event.session === 'string' ? event.session.trim() : ''
+    if (session) return session
+    const target = typeof event.target === 'string' ? event.target.trim() : ''
+    return target.startsWith(SESSION_TARGET_PREFIX)
+      ? target.slice(SESSION_TARGET_PREFIX.length).trim() : ''
+  }
+
+  _dropReplacementNotice(event, where) {
+    const id = typeof event['id'] === 'string' ? event['id'] : ''
+    const recipient = this._replacementRecipient(event) || '(none)'
+    this._log(`session_replaced dropped (best effort): id=${id || '(none)'} `
+      + `retired session=${recipient} is not live [${where}]`)
+  }
+
+  /**
+   * A reopened plugin may inherit an old notice queued for a session that is
+   * gone. Courtesy notices are never allowed to sit in a delivery queue, be an
+   * undeliverable health problem or feed a notification.
+   */
+  _dropOfflineReplacementNotices() {
+    const live = new Set((Array.isArray(this.state.liveSessions) ? this.state.liveSessions : [])
+      .filter((session) => session && typeof session.id === 'string')
+      .map((session) => session.id))
+    try {
+      for (const session of this.listSessions() || []) {
+        if (session && typeof session.id === 'string') live.add(session.id)
+      }
+    } catch {
+      // Keep the fresh shared snapshot as the liveness source.
+    }
+    const pending = this.state.pending && typeof this.state.pending === 'object'
+      ? this.state.pending : {}
+    for (const [session, rows] of Object.entries(pending)) {
+      if (!Array.isArray(rows) || rows.length === 0) continue
+      const kept = []
+      for (const event of rows) {
+        if (isBestEffortNotice(event) && !live.has(this._replacementRecipient(event))) {
+          this._dropReplacementNotice(event, 'pending')
+        } else {
+          kept.push(event)
+        }
+      }
+      if (kept.length === 0) delete pending[session]
+      else if (kept.length !== rows.length) pending[session] = kept
+    }
+    if (Array.isArray(this.state.workspacePending)) {
+      this.state.workspacePending = this.state.workspacePending.filter((event) => {
+        if (!isBestEffortNotice(event)) return true
+        this._dropReplacementNotice(event, 'workspacePending')
+        return false
+      })
+    }
+    if (Array.isArray(this.state.undeliverable)) {
+      this.state.undeliverable = this.state.undeliverable.filter((event) => {
+        if (!isBestEffortNotice(event)) return true
+        this._dropReplacementNotice(event, 'undeliverable')
+        return false
+      })
+    }
+    const held = this.state.held && typeof this.state.held === 'object' ? this.state.held : {}
+    for (const [project, rows] of Object.entries(held)) {
+      if (!Array.isArray(rows)) continue
+      held[project] = rows.filter((event) => {
+        if (!isBestEffortNotice(event)) return true
+        this._dropReplacementNotice(event, 'held')
+        return false
+      })
+    }
+  }
+
   loadState() {
     try {
       const raw = JSON.parse(fs.readFileSync(this.statePath, 'utf8'))
@@ -800,6 +873,7 @@ export class WakeyBridge {
       }
       this.loadState()
       this._noteLiveSessions()
+      this._dropOfflineReplacementNotices()
       this._readNewEvents()
       this._drainInbox()
       this._retryWorkspacePending()
@@ -959,6 +1033,22 @@ export class WakeyBridge {
    */
   _acceptEvent(event, remote = '') {
     const acknowledge = (value) => Boolean(remote) && value
+    if (isBestEffortNotice(event)) {
+      const noticeId = typeof event['id'] === 'string' ? event['id'] : ''
+      if (!noticeId) {
+        this._dropReplacementNotice(event, 'incoming')
+        return acknowledge(true)
+      }
+      if (this.state.delivered.includes(noticeId)) return acknowledge(true)
+      const recipient = this._replacementRecipient(event)
+      const live = new Set((Array.isArray(this.state.liveSessions) ? this.state.liveSessions : [])
+        .filter((session) => session && typeof session.id === 'string')
+        .map((session) => session.id))
+      if (!recipient || !live.has(recipient)) {
+        this._dropReplacementNotice(event, 'incoming')
+        return acknowledge(true)
+      }
+    }
     const id = typeof event['id'] === 'string' ? event['id'] : ''
     if (!id) {
       this.state.noId += 1

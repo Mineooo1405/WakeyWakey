@@ -1637,6 +1637,102 @@ test('registration churn sends the retired session only its replacement notice',
   }
 })
 
+test('an offline retired session notice is logged and dropped, while job wakes stay strict', async () => {
+  const home = tmpHome()
+  const workspace = path.join(home, 'mock')
+  fs.mkdirSync(workspace)
+  const current = new FakeAgent()
+  const live = [{ id: 'session-new', cwd: workspace }]
+  const logs = []
+  const notices = []
+  const bridge = makeBridge(home, new Map([['session-new', current]]), {
+    listSessions: () => live,
+    log: (line) => logs.push(line),
+    notify: (note) => notices.push(note),
+  })
+  bridge.start()
+  try {
+    bridge.ingest({
+      id: 'session:35', seq: 35, ts: '2026-12-30T10:43:45+09:00',
+      remote: 'lab', project: 'mock', job: 'session', type: 'monitor',
+      rule: 'session_replaced', label: 'session_replaced',
+      session: 'session-old', target: 'session:session-old',
+      digest: 'session-old was replaced by session-new',
+    })
+    bridge.pump()
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.equal((bridge.state.pending['session-old'] || []).length, 0)
+    assert.equal(bridge.state.workspacePending.length, 0)
+    assert.equal(bridge.state.undeliverable.length, 0)
+    assert.equal(bridge.state.delivered.includes('session:35'), false)
+    assert.equal(current.received.length, 0)
+    assert.deepEqual(notices, [])
+    assert.ok(logs.some((line) => /session_replaced dropped \(best effort\): id=session:35/.test(line)
+      && /retired session=session-old is not live/.test(line)))
+
+    // Only session_replaced is best effort. A real job wake for an offline
+    // session is still kept pending instead of being silently discarded.
+    bridge.ingest({
+      id: 'mock:job:36', seq: 36, ts: new Date().toISOString(), remote: 'lab',
+      project: 'mock', job: 'trace_job', job_name: 'trace_job', type: 'monitor',
+      rule: 'progress_check', label: 'progress_check', session: 'session-old',
+      target: 'session:session-old', digest: '[wakey] progress_check trace_job',
+    })
+    bridge.pump()
+    assert.deepEqual((bridge.state.pending['session-old'] || []).map((event) => event.id),
+      ['mock:job:36'])
+    assert.equal(bridge.state.undeliverable.length, 0)
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('a persisted offline session_replaced notice is cleared on restart without an alert', () => {
+  const home = tmpHome()
+  const workspace = path.join(home, 'mock')
+  fs.mkdirSync(workspace)
+  fs.writeFileSync(path.join(home, 'registrations.json'), JSON.stringify({
+    mock: { session: 'session-new', workspace },
+  }))
+  const notice = {
+    id: 'session:35', seq: 35, ts: '2026-12-30T10:43:45+09:00',
+    project: 'mock', job: 'session', type: 'monitor', rule: 'session_replaced',
+    label: 'session_replaced', session: 'session-old',
+    target: 'session:session-old', digest: 'session-old was replaced by session-new',
+  }
+  fs.writeFileSync(path.join(home, 'wakey-plugin-state.json'), JSON.stringify({
+    pending: { 'session-old': [notice] },
+    undeliverable: [{ ...notice, reason: 'legacy courtesy notice' }],
+    workspacePending: [notice],
+    held: { mock: [notice] },
+    delivered: [],
+  }))
+  const logs = []
+  const notices = []
+  const bridge = makeBridge(home, new Map([['session-new', new FakeAgent()]]), {
+    listSessions: () => [{ id: 'session-new', cwd: workspace }],
+    log: (line) => logs.push(line),
+    notify: (note) => notices.push(note),
+  })
+  bridge.start()
+  try {
+    assert.deepEqual(bridge.state.pending, {})
+    assert.deepEqual(bridge.state.workspacePending, [])
+    assert.deepEqual(bridge.state.undeliverable, [])
+    assert.deepEqual(bridge.state.held, { mock: [] })
+    assert.deepEqual(notices, [])
+    assert.ok(logs.some((line) => /session_replaced dropped \(best effort\): id=session:35/.test(line)
+      && /retired session=session-old is not live \[pending\]/.test(line)))
+    const saved = JSON.parse(fs.readFileSync(path.join(home, 'wakey-plugin-state.json'), 'utf8'))
+    assert.deepEqual(saved.pending, {})
+    assert.deepEqual(saved.undeliverable, [])
+    assert.deepEqual(saved.workspacePending, [])
+    assert.deepEqual(saved.held.mock, [])
+  } finally {
+    bridge.stop()
+  }
+})
+
 test('real CLI register and pin share one route: B gets the next wake and held successes, then pin returns to A', {
   skip: e2eSkip,
 }, async () => {

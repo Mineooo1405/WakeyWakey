@@ -114,6 +114,34 @@ test('an undeliverable wake is an active health problem', () => {
   assert.match(issue.fingerprint, /undeliverable\|job:41\|/)
 })
 
+test('a session_replaced courtesy notice is never a health problem or toast', () => {
+  const notice = {
+    id: 'session:35', seq: 35, project: 'mock', job: 'session',
+    rule: 'session_replaced', label: 'session_replaced',
+    session: 'session-old', target: 'session:session-old',
+  }
+  const pins = { mock: { session: 'session-old' } }
+  const state = {
+    health: {}, liveSessions: [], held: { mock: [notice] },
+    pending: { 'session-old': [notice] },
+    workspacePending: [notice],
+    undeliverable: [{ ...notice, reason: 'must not be reported' }],
+  }
+  assert.deepEqual(evaluateHealthIssues(state, { pins, now: NOW }), {})
+  assert.deepEqual(reconcileHealthEpisodes(state, {}, NOW), [])
+
+  // A real job wake in the same queue keeps the strict pending/undeliverable rules.
+  const job = {
+    id: 'session:36', seq: 36, project: 'mock', job: 'trace_job',
+    rule: 'progress_check', label: 'progress_check',
+  }
+  state.pending['session-old'] = [job]
+  state.undeliverable = [{ ...job, reason: 'no route' }]
+  const issues = evaluateHealthIssues(state, { pins, now: NOW })
+  assert.equal(issues['pending:mock'].count, 1)
+  assert.equal(issues['undeliverable:session:36'].kind, 'undeliverable')
+})
+
 test('a planned stop without a route is ignored; a route or a crash still reports a problem', () => {
   const stale = NOW - HEALTH_STALE_MS - 1
   const state = {

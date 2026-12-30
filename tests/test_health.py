@@ -90,6 +90,28 @@ def test_health_reports_an_undeliverable_wake_as_a_problem():
     ) in line
 
 
+def test_health_ignores_session_replaced_courtesy_notices():
+    data = _healthy()
+    notice = {
+        "id": "session:35", "seq": 35, "ts": NOW - 60_000, "project": "mock",
+        "job": "session", "type": "monitor", "rule": "session_replaced",
+        "label": "session_replaced", "session": "session-old",
+        "target": "session:session-old",
+    }
+    data["pending"] = {"session-old": [notice]}
+    data["workspacePending"] = [notice]
+    data["held"] = {"mock": [notice]}
+    data["undeliverable"] = [{**notice, "reason": "must not be reported"}]
+    report = health.assess(data, _pins(), _remotes(), now_ms=NOW)
+    line = report.line()
+    assert report.ok
+    assert "pending=0" in line
+    assert "held=0" in line
+    assert "oldest_pending_held=none" in line
+    assert "undeliverable=0" in line
+    assert "session_replaced" not in line
+
+
 def test_health_ignores_a_planned_stop_after_its_route_is_removed():
     data = _healthy()
     data["health"]["daemons"]["dense"].update(

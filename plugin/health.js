@@ -8,6 +8,13 @@
 export const HEALTH_STALE_MS = 10 * 60 * 1000
 export const RECONNECT_UNHEALTHY = 2
 
+/** A courtesy notice to a retired session, never a project/job wake. */
+export function isBestEffortNotice(event) {
+  return Boolean(event) && typeof event === 'object'
+    && (String(event.rule || '') === 'session_replaced'
+      || String(event.label || '') === 'session_replaced')
+}
+
 export function formatAge(ms) {
   if (!Number.isFinite(ms)) return 'unknown'
   const total = Math.max(0, Math.ceil(ms / 1000))
@@ -112,6 +119,7 @@ export function evaluateHealthIssues(state, { pins = {}, now = Date.now(), stale
   const undeliverable = Array.isArray(state && state.undeliverable) ? state.undeliverable : []
   for (const [index, raw] of undeliverable.entries()) {
     if (!raw || typeof raw !== 'object') continue
+    if (isBestEffortNotice(raw)) continue
     const id = String(raw.id || raw.key || `index:${index}`)
     const reason = String(raw.reason || 'no route')
     const project = String(raw.project || '')
@@ -127,9 +135,10 @@ export function evaluateHealthIssues(state, { pins = {}, now = Date.now(), stale
     const session = pinSession(value)
     if (!session || live.has(session)) continue
     const direct = state && state.pending && Array.isArray(state.pending[session])
-      ? state.pending[session] : []
+      ? state.pending[session].filter((event) => !isBestEffortNotice(event)) : []
     const workspace = Array.isArray(state && state.workspacePending)
-      ? state.workspacePending.filter((event) => event && event.project === project) : []
+      ? state.workspacePending.filter((event) => event && event.project === project
+        && !isBestEffortNotice(event)) : []
     const queued = direct.length + workspace.length
     if (queued === 0) continue
     const pendingIds = [...direct, ...workspace].map((event) => JSON.stringify(
