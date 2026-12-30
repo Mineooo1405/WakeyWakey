@@ -36,7 +36,8 @@ export const JOURNAL_GRACE_MS = 20_000
 export const JOURNAL_SWEEP_MS = 5_000
 export const JOURNAL_KEEP_MS = 24 * 60 * 60 * 1000
 export const JOURNAL_MAX_PENDING = 50
-export const DEFAULT_MAX_HOLD_MIN = 120
+export const DEFAULT_POLICY_SUCCESSES = 'wake'
+export const DEFAULT_MAX_HOLD_MIN = 30
 /** Every DSH host running the plugin publishes its own live-session snapshot. */
 export const HOSTS_DIRNAME = 'hosts'
 export const HOST_HEARTBEAT_MAX_AGE_MS = 15_000
@@ -107,14 +108,33 @@ function mergeSessionRecords(records) {
 }
 
 /** Per-project config: <home>/projects/<project>.json
- *  {"wake_policy": {"successes": "hold"|"wake", "max_hold_min": 120}} */
+ *  {"wake_policy": {"successes": "hold"|"wake", "max_hold_min": 30}} */
 export function projectConfigPath(home, project) {
   const name = String(project || '_default').replace(/[^A-Za-z0-9._-]/g, '_') || '_default'
   return path.join(home, 'projects', `${name}.json`)
 }
 
 function policyDefaults() {
-  return { successes: 'hold', maxHoldMs: DEFAULT_MAX_HOLD_MIN * 60 * 1000 }
+  return { successes: DEFAULT_POLICY_SUCCESSES,
+    maxHoldMs: DEFAULT_MAX_HOLD_MIN * 60 * 1000 }
+}
+
+/** Apply the built-in fallbacks to one parsed project file. */
+export function effectiveWakePolicy(raw) {
+  const base = policyDefaults()
+  const policy = raw && typeof raw === 'object' ? (raw.wake_policy || raw.wakePolicy) : null
+  if (!policy || typeof policy !== 'object') return base
+  const requested = typeof policy.successes === 'string'
+    ? policy.successes.trim().toLowerCase() : ''
+  const successes = requested === 'hold' || requested === 'wake'
+    ? requested : base.successes
+  const rawMinutes = policy.max_hold_min
+  const minutes = typeof rawMinutes === 'number' || typeof rawMinutes === 'string'
+    ? Number(rawMinutes) : NaN
+  return {
+    successes,
+    maxHoldMs: Number.isFinite(minutes) && minutes > 0 ? minutes * 60 * 1000 : base.maxHoldMs,
+  }
 }
 
 function firstDigestLine(event) {
@@ -1190,22 +1210,14 @@ export class WakeyBridge {
       + `reason=${reason || 'workspace'}`)
   }
 
-  // -- wake policy: hold successes -----------------------------------------
+  // -- wake policy: wake successes by default; hold only when configured ----
 
   _wakePolicy(project) {
-    const base = policyDefaults()
     try {
       const raw = JSON.parse(fs.readFileSync(projectConfigPath(this.home, project), 'utf8'))
-      const policy = raw && typeof raw === 'object' ? (raw.wake_policy || raw.wakePolicy) : null
-      if (!policy || typeof policy !== 'object') return base
-      const successes = String(policy.successes || '').toLowerCase() === 'wake' ? 'wake' : 'hold'
-      const minutes = Number(policy.max_hold_min)
-      return {
-        successes,
-        maxHoldMs: Number.isFinite(minutes) && minutes > 0 ? minutes * 60 * 1000 : base.maxHoldMs,
-      }
+      return effectiveWakePolicy(raw)
     } catch {
-      return base
+      return effectiveWakePolicy(null)
     }
   }
 

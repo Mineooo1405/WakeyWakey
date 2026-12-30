@@ -7,7 +7,14 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { MESSAGE_HEADER, WakeyBridge, acquireLockFile, capKey, releaseLockFile } from '../wakey-bridge.js'
+import {
+  MESSAGE_HEADER,
+  WakeyBridge,
+  acquireLockFile,
+  capKey,
+  effectiveWakePolicy,
+  releaseLockFile,
+} from '../wakey-bridge.js'
 
 function tmpHome() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'wakey-dsh-'))
@@ -123,6 +130,13 @@ function savedHeld(home, project) {
   }
 }
 
+function writePolicy(home, project, policy) {
+  fs.mkdirSync(path.join(home, 'projects'), { recursive: true })
+  fs.writeFileSync(path.join(home, 'projects', `${project}.json`), JSON.stringify({
+    wake_policy: policy,
+  }))
+}
+
 function drainEvent(seq) {
   return {
     id: `drain:${seq}`, seq, ts: new Date().toISOString(), job: 'dense', session: 'session-a',
@@ -133,6 +147,7 @@ function drainEvent(seq) {
 
 test('three held successes survive a plugin restart and release as one wake with three rows', async () => {
   const home = tmpHome()
+  writePolicy(home, 'dense', { successes: 'hold' })
   const agent = new FakeAgent()
   const first = makeBridge(home, new Map([['session-a', agent]]))
   first.start()
@@ -195,6 +210,7 @@ test('held successes release once at startup after max_hold_min passed while the
 
 test('a held success released before a plugin restart is not sent again', async () => {
   const home = tmpHome()
+  writePolicy(home, 'dense', { successes: 'hold' })
   const agent = new FakeAgent()
   const first = makeBridge(home, new Map([['session-a', agent]]))
   first.start()
@@ -1218,8 +1234,64 @@ function successEvent(session, job, extra = {}) {
   }
 }
 
+test('the built-in wake policy defaults to wake in 30 minutes', () => {
+  assert.deepEqual(effectiveWakePolicy(null), { successes: 'wake', maxHoldMs: 30 * 60 * 1000 })
+  assert.deepEqual(effectiveWakePolicy({ wake_policy: {} }),
+    { successes: 'wake', maxHoldMs: 30 * 60 * 1000 })
+})
+
+test('a policy with only max_hold_min keeps the default wake successes', async () => {
+  const home = tmpHome()
+  writePolicy(home, 'dense', { max_hold_min: 45 })
+  assert.deepEqual(effectiveWakePolicy(JSON.parse(
+    fs.readFileSync(path.join(home, 'projects', 'dense.json'), 'utf8'))),
+  { successes: 'wake', maxHoldMs: 45 * 60 * 1000 })
+  const agent = new FakeAgent()
+  const bridge = makeBridge(home, new Map([['session-a', agent]]))
+  bridge.start()
+  try {
+    appendEvent(home, successEvent('session-a', 'max-only-job', { seq: 1 }))
+    await waitFor(() => agent.received.length === 1)
+    assert.match(textOf(agent.received[0].message), /max-only-job/)
+    assert.equal(savedHeld(home, 'dense').length, 0)
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('without a policy file a completed success wakes immediately', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const bridge = makeBridge(home, new Map([['session-a', agent]]))
+  bridge.start()
+  try {
+    appendEvent(home, successEvent('session-a', 'default-wake-job', { seq: 1 }))
+    await waitFor(() => agent.received.length === 1)
+    assert.match(textOf(agent.received[0].message), /default-wake-job/)
+    assert.equal(savedHeld(home, 'dense').length, 0)
+  } finally {
+    bridge.stop()
+  }
+})
+
+test('explicit successes=hold keeps a completed success held', async () => {
+  const home = tmpHome()
+  writePolicy(home, 'dense', { successes: 'hold' })
+  const agent = new FakeAgent()
+  const bridge = makeBridge(home, new Map([['session-a', agent]]))
+  bridge.start()
+  try {
+    appendEvent(home, successEvent('session-a', 'held-job', { seq: 1 }))
+    await waitFor(() => savedHeld(home, 'dense').length === 1)
+    assert.equal(agent.received.length, 0)
+  } finally {
+    bridge.stop()
+  }
+})
+
 test('six held successes release as one wake with six rows when the queue drains', async () => {
   const home = tmpHome()
+  writePolicy(home, 'dense', { successes: 'hold' })
   const agent = new FakeAgent()
   const bridge = makeBridge(home, new Map([['session-a', agent]]))
   const held = () => (bridge.state.held && bridge.state.held.dense) || []
@@ -1251,6 +1323,7 @@ test('six held successes release as one wake with six rows when the queue drains
 
 test('a failure wake carries the held successes of the same project', async () => {
   const home = tmpHome()
+  writePolicy(home, 'dense', { successes: 'hold' })
   const agent = new FakeAgent()
   const bridge = makeBridge(home, new Map([['session-a', agent]]))
   bridge.start()
@@ -1388,6 +1461,7 @@ test('a container wake text carries no _project note job', async () => {
 
 test('redelivery to another session never releases held successes or moves the project route', async () => {
   const home = tmpHome()
+  writePolicy(home, 'dense', { successes: 'hold' })
   const owner = new FakeAgent()
   const other = new FakeAgent()
   const workspace = path.join(home, 'DenseAnalysis')
@@ -1495,6 +1569,7 @@ test('real CLI register and pin share one route: B gets the next wake and held s
   skip: e2eSkip,
 }, async () => {
   const home = tmpHome()
+  writePolicy(home, 'dense', { successes: 'hold' })
   const workspace = path.join(home, 'DenseAnalysis')
   const oldId = 'session-old'
   const newId = 'session-new'

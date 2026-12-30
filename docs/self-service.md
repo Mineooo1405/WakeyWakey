@@ -17,8 +17,16 @@ wakey family add --project PROJECT --match train_ --steps 1000 --expect-min 180 
 wakey status --project PROJECT
 ```
 
-`wakey up` succeeds only when all of these are true, and prints exactly
-`coverage ready` (exit 0):
+`wakey up` succeeds only when all of these are true, and prints exactly these two lines (exit 0):
+
+```text
+coverage ready
+policy: successes=wake max_hold_min=30.0
+```
+
+The second line reports the effective local wake policy (built-in defaults are `wake` and 30
+minutes; a project's saved overrides are shown instead). It is informational: `up` does not
+change or publish wake policy.
 
 1. The local project file validates, declares `PROJECT`, and its workspace is
    this live session's cwd. `DSH_SESSION_ID` and the plugin's fresh live-session
@@ -103,7 +111,7 @@ The observer still watches real `PROJECT_*` containers that someone else
 started, so it can send real progress and exit wakes. A running smoke-only
 daemon is never replaced by the bootstrap observer.
 
-To let the project launch its own jobs, stop after `coverage ready` and tell
+To let the project launch its own jobs, stop after the `coverage ready` confirmation and tell
 the user what remains operator-only. The user can then widen the config as
 described under Operator notes. Widening retires the old observer; the project
 agent runs `wakey up` again from the same workspace and session. That starts a
@@ -264,8 +272,8 @@ the agent may run `wakey up --project <p>` again from the same workspace.
 
 **Before the first launch of a new set of jobs**
 
-- `wakey up` printing `coverage ready` confirms registration and observation;
-  it is not approval for a job. Report to the user: container prefix, job
+- `wakey up` printing `coverage ready` plus its effective-policy line confirms registration and
+  observation; it is not approval for a job. Report to the user: container prefix, job
   count, total steps and expected minutes per job. Take minutes from stored
   timings and name the source; if there are none, label an estimate.
 - Launch nothing until the user approves that job and the coverage report.

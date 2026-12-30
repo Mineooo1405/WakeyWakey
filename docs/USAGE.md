@@ -686,17 +686,23 @@ There is no `docker status`, `docker logs` or `docker stop`. `docker run` is the
 ### Wake policy (plugin side, laptop only)
 
 Failures wake immediately (any failure label, oom, nan, stall, lost, unknown, watcher_dead,
-pace warning, correction events, daemon_dead). A clean success (`completed`, exit 0, no
-warning) does not wake: it is recorded in the journal as `kind=auto-digest` with its digest
-line and held. Held successes are released as one wake containing a table of all of them
-when the project's queue drains (`queue_empty` / watcher drained), when a failure wake for
-the same project goes out (that wake carries the held ones too), or after `max_hold_min`
-since the first held one, whichever comes first.
+pace warning, correction events, daemon_dead). By default, a clean success (`completed`, exit 0,
+no warning) also wakes immediately, once. A project can opt into holding clean successes instead:
+they are recorded in the journal as `kind=auto-digest` with their digest line and held. Held
+successes are released as one wake containing a table of all of them when the project's queue
+drains (`queue_empty` / watcher drained), when a failure wake for the same project goes out (that
+wake carries the held ones too), or after `max_hold_min` since the first held one, whichever comes
+first.
 
-Per-project config: `<WAKEY_HOME>/projects/<project>.json`
-`{"wake_policy": {"successes": "hold"|"wake", "max_hold_min": 120}}` (default `hold`, 120).
-`wakey policy PROJECT --successes hold --max-hold-min 120` writes it; `wakey held PROJECT`
-lists what is currently held.
+Per-project config (optional): `<WAKEY_HOME>/projects/<project>.json`
+`{"wake_policy": {"successes": "hold"|"wake", "max_hold_min": 30}}`. The built-in defaults are
+`successes=wake` and `max_hold_min=30`. A missing file or a missing/invalid field falls back to
+its built-in default: a file containing only `max_hold_min` still wakes clean successes
+immediately. An explicit `"successes": "hold"` stays hold until changed. `wakey policy PROJECT`
+shows the effective values the plugin uses; `--successes hold` opts into holding, while
+`--successes wake` restores immediate wakes, and `--max-hold-min N` changes only the timeout.
+`wakey up` also prints the effective policy as one line after `coverage ready`.
+`wakey held PROJECT` lists what is currently held.
 
 `wakey health` is a local, read-only summary of the plugin's saved telemetry. It prints one
 line starting `OK` (exit 0), `STARTING` (exit 0), or `PROBLEM` with the reasons and

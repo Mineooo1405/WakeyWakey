@@ -25,8 +25,9 @@ MCP server: wait, inspect, note, submit    ─→ jobs     wakey.pyz, labels, au
   workspace `session.json` remain compatibility copies. A new registration retires the old session.
 - **Delivery.** One live owner reads the lab stream; short-lived or secondary hosts stay available
   and take over when the owner disappears. Events are delivered once overall to the session hosted
-  by the live bridge. Clean successes follow `wake_policy` (`hold` by default; failures release
-  held rows); caps are 3/hour per rule+job and 20/hour per session, with 5 s coalescing.
+  by the live bridge. Clean successes follow `wake_policy` (`wake` by default, `max_hold_min` 30;
+  explicit `hold` buffers them until drain, failure or timeout); caps are 3/hour per rule+job and
+  20/hour per session, with 5 s coalescing.
 - **Health.** `wakey health` reports OK or PROBLEM. Repeated reconnects with no stable stream for
   10 minutes produce one PROBLEM toast; a later recovery produces one recovery toast. Only the
   stream owner evaluates and updates health episodes.

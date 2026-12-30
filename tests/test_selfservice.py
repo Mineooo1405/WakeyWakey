@@ -133,6 +133,10 @@ def _good_health():
 def test_up_publishes_config_starts_only_observer_registers_and_confirms(
         wakey_home, tmp_path, monkeypatch, capsys):
     workspace, _ = _workspace(tmp_path, wakey_home, monkeypatch)
+    policy_path = state.home() / "projects" / "p.json"
+    policy_path.parent.mkdir(parents=True, exist_ok=True)
+    policy_path.write_text(json.dumps(
+        {"wake_policy": {"successes": "hold", "max_hold_min": 45}}), encoding="utf-8")
     old_bytes = (workspace / project.FILE_NAME).read_bytes()
     updated, _, _ = selfservice.add_family_config(project.load(workspace / project.FILE_NAME), "train_", steps=10)
     project.save(workspace / project.FILE_NAME, updated)
@@ -144,7 +148,9 @@ def test_up_publishes_config_starts_only_observer_registers_and_confirms(
     monkeypatch.setattr(selfservice.remote_mod, "start_daemon", stub.start_daemon)
     monkeypatch.setattr(selfservice.health, "assess_home", lambda home: _good_health())
     assert cli.main(["up", "--project", "p"]) == 0
-    assert capsys.readouterr().out.strip() == "coverage ready"
+    assert capsys.readouterr().out.strip().splitlines() == [
+        "coverage ready", "policy: successes=hold max_hold_min=45.0",
+    ]
     assert stub.raw == (workspace / project.FILE_NAME).read_bytes()
     assert len(stub.uploads) == 1
     assert stub.started == [{"project": "p", "shadow": False, "mode": "observe"}]
@@ -237,7 +243,9 @@ def test_up_bootstraps_observe_only_config_from_a_folder_with_only_project_file(
     monkeypatch.setattr(selfservice.health, "assess_home", lambda home: _good_health())
 
     assert cli.main(["up", "--project", "p"]) == 0
-    assert capsys.readouterr().out.strip() == "coverage ready"
+    assert capsys.readouterr().out.strip().splitlines() == [
+        "coverage ready", "policy: successes=wake max_hold_min=30.0",
+    ]
     assert len(stub.created) == 1 and not stub.uploads
     created = json.loads(stub.raw.decode("utf-8"))
     assert created["permissions"] == {"submit": False}

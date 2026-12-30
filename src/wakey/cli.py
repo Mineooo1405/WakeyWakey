@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from wakey import (__version__, digest as digest_mod, guard, installer, mcp_server, pinning,
-                   reap, state, stream as stream_mod, supervisor)
+                   reap, state, stream as stream_mod, supervisor, wake_policy)
 from wakey.util import pid_state, read_json, write_json
 
 
@@ -1838,7 +1838,19 @@ def cmd_up(argv: list[str]) -> int:
         print("not ready: " + " ".join(str(err).split()), file=sys.stderr)
         return 1
     print(line)
+    print("policy: " + wake_policy.describe(_effective_wake_policy(args.project)))
     return 0
+
+
+def _effective_wake_policy(project: str) -> dict[str, Any]:
+    """Read the policy exactly as the plugin will apply it at delivery."""
+    name = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in project) or "_default"
+    path = state.home() / "projects" / f"{name}.json"
+    try:
+        data = read_json(path, {}) or {}
+    except (OSError, ValueError):
+        data = {}
+    return wake_policy.effective(data)
 
 
 def cmd_family(argv: list[str]) -> int:
@@ -1961,9 +1973,8 @@ def cmd_policy(argv: list[str]) -> int:
     if changed:
         data["wake_policy"] = policy
         write_json(path, data)
-    successes = policy.get("successes", "hold") if policy.get("successes") in ("hold", "wake") else "hold"
-    minutes = policy.get("max_hold_min", 120)
-    print(f"{args.project}: successes={successes} max_hold_min={minutes}")
+    effective = wake_policy.effective({"wake_policy": policy})
+    print(f"{args.project}: {wake_policy.describe(effective)}")
     print(f"project config: {path}")
     return 0
 

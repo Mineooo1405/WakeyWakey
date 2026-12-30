@@ -56,6 +56,10 @@ during an episode does not repeat it. Dry-run never sends a toast and never adva
 | `dryRun` | `false` | log the exact message and target session, call no followup/steer |
 | `logFile` | `<home>/wakey-plugin.log` | durable plugin log; `""` disables |
 
+With `wakeOnSuccess: true`, clean successes follow the per-project `wake_policy` in
+`<home>/projects/<project>.json`: built-in defaults are `successes: "wake"` and
+`max_hold_min: 30`; an explicit `"hold"` buffers successes for drain, failure or timeout.
+
 ## Install row (not installed yet)
 
 ```yaml

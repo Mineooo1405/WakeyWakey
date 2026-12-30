@@ -32,6 +32,14 @@ function writePlaybook(home, project, config) {
   fs.writeFileSync(path.join(dir, `${project}.json`), JSON.stringify(config, null, 2))
 }
 
+function writeWakePolicy(home, project, policy) {
+  const dir = path.join(home, 'projects')
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, `${project}.json`), JSON.stringify({
+    wake_policy: policy,
+  }))
+}
+
 function appendEvent(home, event) {
   fs.appendFileSync(path.join(home, 'events.jsonl'), JSON.stringify(event) + '\n')
 }
@@ -222,6 +230,7 @@ test('a failure label outside the allow-list reports even when the rule matches'
 
 test('a success event resets the attempt counter for that job', async () => {
   const home = tmpHome()
+  writeWakePolicy(home, 'dense', { successes: 'hold' })
   const agent = new FakeAgent()
   writePlaybook(home, 'dense', BOOK)
   const bridge = makeBridge(home, new Map([['session-a', agent]]))
@@ -366,6 +375,7 @@ test('a failing smoke run is report-only and never gets a playbook', async () =>
 
 test('the per-job cap escalates across labels, and a success resets it', async () => {
   const home = tmpHome()
+  writeWakePolicy(home, 'dense', { successes: 'hold' })
   const agent = new FakeAgent()
   const book = {
     version: 1,

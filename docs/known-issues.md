@@ -30,10 +30,10 @@ As of v0.3.0, 2026-12-29. Fixed items are recorded in `CHANGELOG.md`, the releva
    `migration.watchers[i]…`, and bare `cron_contains`. Keep accepting the old keys, but report the
    canonical names consistently.
 3. **`wakey policy P` does not distinguish a default from a saved override.** With no
-   `projects/<name>.json`, it prints the effective fallback (`successes=hold max_hold_min=120`) and
-   a file path as if that value were saved. After setting `--successes wake`, it still shows the
-   irrelevant hold timeout. Mark defaults versus saved fields, or show only applicable fields,
-   without changing defaults or wake-once semantics.
+   `projects/<name>.json`, it prints the effective fallback (`successes=wake max_hold_min=30.0`)
+   and a file path as if that value were saved. After setting `--successes wake`, it still shows
+   the irrelevant hold timeout. Mark defaults versus saved fields, or show only applicable fields,
+   without changing wake-once semantics.
 
 ## Operational notes and agent-side pitfalls
 

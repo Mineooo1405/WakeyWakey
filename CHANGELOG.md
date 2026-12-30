@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Default clean-success policy is wake, with a 30-minute hold timeout.** The plugin and
+  `wakey policy` now apply the same built-in defaults (`successes=wake`, `max_hold_min=30`).
+  A config with only `max_hold_min` keeps waking; an explicit `"successes": "hold"` keeps buffering.
+  `wakey up` prints the effective policy on one line after `coverage ready`.
+
 ## v0.3.0 — 2026-12-29
 
 The first release with the CPU-only project wake path exercised end to end on the lab. All live
