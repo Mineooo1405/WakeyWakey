@@ -1,14 +1,16 @@
 # Known issues — open items only
 
-As of v0.3.0, 2026-12-29. Fixed items are recorded in `CHANGELOG.md`, the relevant
+As of v0.4.0, 2026-12-30. Fixed items are recorded in `CHANGELOG.md`, the relevant
 `docs/decisions/YYYY-MM-DD.md`, and git history.
 
 ## Current limits
 
-- **GPU jobs through `wakey submit` are not available.** Config validation, plan approval and
-  `--gpus` parsing exist, but the daemon supports only `--shadow` and `--mode smoke-only`.
-  Smoke-only launches only CPU rows named `smoke_*` in family `smoke`; there is no live/owner GPU
-  launch path, stop path or live GPU job wake. Do not present GPU submission as working.
+- **Operator widening was not live-tested, and GPU jobs through `wakey submit` are not
+  available.** Observe-only self-service passed the 2026-12-30 live run. `project widen` has
+  unit tests but was not exercised live. Config validation, plan approval and `--gpus` parsing
+  exist, but the daemon supports only `observe`, `shadow` and `--mode smoke-only`. Smoke-only
+  launches only CPU rows named `smoke_*` in family `smoke`; there is no live/owner GPU launch
+  path, stop path or live GPU job wake. Do not present GPU submission as working.
 - **No alert arrives while the DSH app is closed or the PC is asleep.** On the lab an event stays
   in the stream until a bridge resumes; held local rows stay on disk. Delivery can therefore be
   late. WakeyWakey cannot wake an agent or show a toast when neither the app bridge nor the

@@ -1,21 +1,71 @@
 # Changelog
 
-## Unreleased
+## v0.4.0 — 2026-12-30
+
+The v0.3.0 tag covered the CPU-only lab wake surface. This release adds the observe-only
+self-service onboarding path and closes two delivery/identity gaps found by real runs. It is
+still CPU-only: operator `project widen` is implemented and unit-tested but **was not
+live-tested**, and GPU jobs through `wakey submit` remain unavailable.
+
+The live `mock` acceptance run passed R01–R12 on build `3ba99c8497bc`: A received seq 685
+(`progress_check`, `trace_progress`) and seq 686 (`exception`, `fail_exception_s2`); B received
+seq 687 (`completed`, `trace_progress`) after takeover, with no duplicates. The evidence and
+terminal state are in `docs/self-service-live-test-plan.md`; current operating state is in
+`docs/HANDOFF.md`.
+
+### Added
+
+- **Observe-only project self-service.** `wakey project init --observe` writes a valid local
+  first config with `permissions.submit=false`, `gpus.allowed=[]`, `gpus.max_concurrent=0`, no
+  mounts/images/plans, the default family and poll 10, without probing SSH. `wakey up --project P`
+  validates the calling live session and workspace, atomically publishes only the allowed first
+  baseline or new family rules, starts one `observe` daemon when none is alive (never launches or
+  removes containers), registers that session and waits for `coverage ready`. Repeating `up`
+  reuses the observer; a fresh session's `up` takes over its route. `wakey family add` hot-reloads
+  classification/progress settings without restarting the observer or losing running jobs.
+  Audit records cover `up`, `family-add`, registration and daemon config reload/refusal.
+- **Operator widening boundary.** Only a human outside an agent session may run
+  `wakey project widen`: the CLI refuses while `DSH_SESSION_ID` is set. It accepts only a
+  reviewed local file, refuses to signal a live non-observer daemon, stops only exact
+  observe/shadow observers through job-scoped STOP flags, waits for exit, then uploads and
+  verifies the bytes. This path has unit coverage only and is **not live-tested**.
+- **Build visibility and safe retired state.** Heartbeats/build lines let `wakey up` report
+  `build: outdated` without restarting anything. Resume/archive handling preserves terminal
+  audit records across daemon restarts.
+
+### Changed
+
+- **Default clean-success policy is wake, with a 30-minute hold timeout.** The plugin and
+  `wakey policy` applies the same built-in defaults (`successes=wake`, `max_hold_min=30`).
+  A config with only `max_hold_min` keeps waking; an explicit `"successes": "hold"` keeps buffering.
+  `wakey up` prints the effective policy on one line after `coverage ready`.
+- **Progress evidence prefers the explicit WAKEY loss field** when a mixed progress line also
+  contains an older loss representation. Short explicitly configured positive expectations are
+  honored; omit `--progress-at` (or set `progress_check_at: 0.0`) for short jobs that want none.
 
 ### Fixed
 
 - **Progress checks no longer require a 30-minute expected runtime.** An explicitly configured
   `progress_check_at > 0` with a positive `expect_min` now fires for a short planned job too
   (for example the live `trace` family with `expect_min=12`). `smoke_*` names and jobs with no
-  positive expectation remain exempt. Observe and smoke-only monitoring use the same checker;
-  only launching jobs is restricted to smoke-only.
-
-### Changed
-
-- **Default clean-success policy is wake, with a 30-minute hold timeout.** The plugin and
-  `wakey policy` now apply the same built-in defaults (`successes=wake`, `max_hold_min=30`).
-  A config with only `max_hold_min` keeps waking; an explicit `"successes": "hold"` keeps buffering.
-  `wakey up` prints the effective policy on one line after `coverage ready`.
+  positive expectation remain exempt. Old checkpoint state does not suppress a new check; observe
+  and smoke-only monitoring use the same checker, while only launching jobs is restricted.
+- **Adopted run identity is the immutable Docker container ID.** A new container reusing an old
+  name gets a new id-qualified row and never reopens the archived terminal row. Monitor/daemon
+  exit claims and delivered markers are keyed by the full ID, survive restarts and second runs,
+  and keep failed daemon launch cleanup scoped to containers the daemon itself launched. Tests
+  cover name reuse after failure, restart during a second run, stale checkpoint state, and never
+  removing a foreign container even when its name matches an old daemon-launched smoke row.
+- **Event delivery no longer silently drops an event with an empty target.** Every emitted
+  daemon/monitor event carries `project` and `target`; when an event has no target the plugin
+  resolves the project's current registration. An event that still cannot be delivered is kept
+  and logged with its reason, and `wakey health` reports it as a problem (`undeliverable=N`).
+  Offline `session_replaced` courtesy notices are best effort and do not become permanent
+  problems. Real-daemon-and-monitor end-to-end tests cover every wake rule and replay lab events
+  683/684 (the regression where seq 683 never reached the registered session).
+- Route-by-registration fixes also cover event id collisions and pending redelivery; the plugin
+  never invents an event id. See `plugin/test/bridge.test.mjs`, `tests/test_wake_rules_e2e.py`,
+  `tests/test_daemon.py` and `tests/test_health.py`.
 
 ## v0.3.0 — 2026-12-29
 
@@ -89,8 +139,14 @@ rule surface is covered by unit/integration tests. This release does **not** add
 ### Compatibility and upgrade notes
 
 - Runtime requirement remains Python ≥3.10 with no third-party runtime dependencies.
-- Restart the DSH app after installing this release's plugin. The plugin and Python package both
-  report `0.3.0`; existing configs keep reading legacy `migration.*` and `checkpoint_at`.
+- The v0.4.0 tag is on the final docs commit after code commits `482eef4` and `4bf780d`. The last
+  release step was explicitly docs-only, so `pyproject.toml`, `src/wakey/__init__.py`,
+  `uv.lock` and `plugin/package.json` intentionally still report `0.3.0`; do not infer the
+  release from `wakey --version`. The deployed/lab archive built from this code is
+  `dist/wakey.pyz`, size 225521 bytes, SHA-256
+  `3ba99c8497bc5ce02ddff1eb3b41549488fa0b3832707f941548e35be5758afe`.
+- Restart the DSH app after installing this release's plugin. Existing configs keep reading legacy
+  `migration.*` and `checkpoint_at`.
 - The public tags before this release were v0.1.0 (Python package) and v0.2.0 (lab phase). This
   changelog spans everything after the v0.2.0 tag through v0.3.0.
 - **Not in v0.3.0:** `wakey submit` jobs on GPUs in live/owner mode; alerts while the DSH app is

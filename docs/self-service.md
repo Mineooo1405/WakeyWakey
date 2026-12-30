@@ -52,8 +52,9 @@ installs the new pyz and restarts that old daemon once.
 ### First config: observe-only bootstrap
 
 The first lab file for a project can be created by the project agent, with no
-operator command. Generate it in the project workspace; do not hand-write it or
-start from launcher-shaped `project init` output:
+operator command. The user chooses the project's container prefix. Generate
+the config in the project workspace with `project init --observe`; do not
+hand-write it or start from launcher-shaped `project init` output:
 
 ```powershell
 wakey project init --observe --project myproj --container-prefix myproj_ --remote lab --repo .
@@ -114,18 +115,21 @@ was started from a different build it prints `build: outdated`; this is only a
 warning. `up` reuses the running observer and never restarts it automatically.
 Restarting an old daemon is a separate operator decision.
 
-The offline, not-yet-approved live acceptance sequence for project `mock`
-(agent-launched containers adopted by an observer, real progress/exit wakes,
-session takeover, and operator-only widening) is in
+The live acceptance sequence for project `mock` (agent-launched containers
+adopted by an observer, real progress/exit wakes, and session takeover) **passed
+on 2026-12-30**: A received seq 685/686, B received seq 687 after takeover, and
+there were no duplicates. The plan and its recorded result are in
 [self-service-live-test-plan.md](self-service-live-test-plan.md).
-`project widen` has unit coverage but **has not been live-tested**.
+`project widen` was not exercised; it has unit coverage but **has not been
+live-tested**.
 
 ## Family fields and matching
 
-`--match` is a **literal prefix of the job name after `da_`**. It is escaped
-and anchored as a regex, then inserted at the front of `family_match`; broad
-older rules cannot steal `train_foo` from `--match train_`. Use
-`--match train_` for containers `da_train_*`.
+`--match` is a **literal prefix of the job name after the project's container
+prefix**. It is escaped and anchored as a regex, then inserted at the front of
+`family_match`; broad older rules cannot steal `train_foo` from
+`--match train_`. For example, with the chosen prefix `demo_cpu_`, use
+`--match train_` for containers `demo_cpu_train_*`.
 
 | Option | Effect |
 |---|---|
@@ -248,11 +252,13 @@ session id from chat, a handoff or another shell. If `up` refuses, report its
 exact reason and do not bypass it by editing pin files, calling operator
 commands or starting a daemon yourself.
 
-If the project file is missing, `up` prints the path to create. A fresh agent
-may create the observe-only first config from the template in
-`D:\WakeyWakey\docs\self-service.md`, choosing a prefix of at least 3
-characters ending in `_`. Validate it with `wakey project validate`, then run
-`up`. The first config is allowed only when every one of these is true:
+If the project file is missing, `up` prints the path to create. The user chooses
+the project's container prefix: at least 3 characters ending in `_`. A fresh
+agent creates the observe-only first config with
+`D:\WakeyWakey\.venv\Scripts\wakey.exe project init --observe --project <p> --container-prefix <chosen-prefix> --remote lab --repo <workspace>`.
+Do not hand-write it or start from a template. Validate it with
+`wakey project validate`, then run `up`. The first config is allowed only when
+every one of these is true:
 `permissions.submit=false`; no mounts; no image allow-list; no GPU
 allow-list/plans; the prefix overlaps no other project's prefix in either
 direction; and no lab container already starts with it. `up` checks these and

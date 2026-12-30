@@ -1,60 +1,125 @@
-# HANDOFF — v0.3.0 current state
+# HANDOFF — v0.4.0 current state
 
-Updated 2026-12-29 (Asia/Seoul). v0.3.0 finalization is complete; the live evidence and cleanup
-record are in D-20261229-07.
+Updated 2026-12-30 (Asia/Seoul). v0.4.0 finalization is complete: the self-service live mock
+run passed, the mock observer was stopped, dense was moved to the new build, and the release was
+committed, pushed and tagged. This is the state after that finalization; do not rerun the live
+test or the dense move by default.
 
 ## Release state
 
-- **Local release:** version `0.3.0` in `pyproject.toml`, `src/wakey/__init__.py`, `uv.lock` and
-  `plugin/package.json`. `README.md`, `CHANGELOG.md`, `docs/USAGE.md`,
-  `docs/known-issues.md` and D-20261229-06 describe the tested scope.
-- **Suite:** CPython 3.12.15 `686 passed, 2 skipped`; CPython 3.10.22 `686 passed, 2 skipped`;
-  Node `130 pass, 0 fail, 0 skipped`.
-- **Not in v0.3.0:** GPU jobs through `wakey submit` in live/owner mode; any alert while the DSH
-  app is closed or the PC sleeps. Events wait and arrive late after reopen/resume. Adopted
-  containers are not removed by WakeyWakey.
-- **Live evidence before release finalization:** all mock rows passed — M00–M07 and M10–M15;
-  M08/M09 were dropped. See USAGE §j and today's decisions D-01…D-05.
-- **Final release check:** `smoke_final_030` (`mock-20261229-0401-2ee6`) exited 1 in 1.462 s;
-  exactly one `container_exited` / `exception` event (seq 660) reached live session B at
-  `2026-12-29T04:02:05.100Z`, with both streams saved before the daemon removed its container.
-  Local and lab pyz match: size 199546, SHA-256
-  `d2aedf6505a195667eae489a6be1b6c21641c4c09ace88b5bb52fd235fa1d929`.
+- **Tag:** `v0.4.0` is on the final docs-only commit on `main`. The last code commit is
+  `4bf780d` (`Drop offline session_replaced notices as best effort`), after `482eef4`
+  (`Route wakes by project registration and surface undeliverable events`). `v0.3.0..v0.4.0`
+  contains the self-service onboarding, container-id identity, routing and policy changes.
+- **Version metadata deliberately still says `0.3.0`.** The last release instruction was
+  “No code change”, so `pyproject.toml`, `src/wakey/__init__.py`, `uv.lock` and
+  `plugin/package.json` were not edited. Determine the release from the tag/commit, not from
+  `wakey --version`.
+- **Validated artifact:** `D:\WakeyWakey\dist\wakey.pyz`, size 225521 bytes, SHA-256
+  `3ba99c8497bc5ce02ddff1eb3b41549488fa0b3832707f941548e35be5758afe`. The local and lab copies
+  (`/data/michael/wakeywakey/wakey.pyz`) matched; its short build id is `3ba99c8497bc`.
+- **Suites on the final code:** CPython 3.12.15 `781 passed, 2 skipped`; CPython 3.10.22
+  `781 passed, 2 skipped`; Node `tests 141`, `pass 141`, `fail 0`. The two Python skips are the
+  Windows symlink guard and the POSIX-only SIGKILL child test. The final commit itself changes
+  docs only.
+- **Live evidence (2026-12-30):** observe-only self-service R01–R12 passed on `mock`; see
+  `docs/self-service-live-test-plan.md` §5. A received seq 685 (`progress_check` for
+  `trace_progress`) and seq 686 (`exception` for `fail_exception_s2`); B received seq 687
+  (`completed` for `trace_progress`) after takeover. No duplicates. The observer was
+  `d20261230-152827-0341`, build `3ba99c8497bc`, mode `observe`, poll 10 s; terminal config
+  generation was **2** (`trace_` was kept when `fail_` was added, so generation stayed 2).
+- **Not live-tested: `widen`.** `wakey project widen` is implemented and unit-tested, but the
+  live plan never ran it and stayed observe-only. Do not describe widening or GPU launch as
+  live-tested. GPU jobs through `wakey submit` remain unavailable. Adopted containers are not
+  removed by WakeyWakey.
 
-## Lab and routing
+## Lab and routing after finalization
 
-- **Mock daemon:** `d20261229-124108-f079` was stopped, then the approved final smoke daemon
-  `d20261229-130124-b5eb` ran and was also stopped by id. No mock daemon is running; do not start
-  one by default.
-- **DenseAnalysis:** retired 2026-12-28. Old heartbeat `d20261216-130126-70b8`, pid 12082 is
-  stale; its route was removed and it remains on its pinned old pyz. Do not start or touch it.
-- **Canonical routes:** none. The temporary `mock` route was removed after its final wake; Dense
-  has no live route. `wakey pin --list` shows only its header.
-- **Lab leftovers:** no `mock_*` container remains. The lab keeps `mock/mock_scenarios.py`,
-  `state/projects/mock.json`, 22 mock queue rows with their log, 13 mock job log folders, and
-  event seq 660. The final health snapshot after cleanup was:
-  `OK plugin_age=0.8s daemon=dense:retired daemon=mock:retired stream=lab:stable,data_age=13.6s pin=none pending=0 held=0 oldest_pending_held=none last_delivery=2026-12-29T04:02:05.099Z,age=2m23s`.
+- **Mock is retired, with evidence kept.** Stopped only daemon `d20261230-152827-0341` through
+  its job-scoped STOP flag and confirmed `alive=False`; removed its route with
+  `wakey pin --remove mock` (the workspace copy became `{}`), so health reports
+  `mock:retired`, not a problem. No mock container, queue row or log was removed:
+  `mock_trace_progress` (exited 0), `mock_fail_exception_s2` (exited 1),
+  `archived_mock_trace_progress_20261230` (exited 0) and
+  `archived_mock_trace_progress_20261230b` (exited 0) remain. The mock queue keeps 26 terminal
+  rows (1 cancelled, 1 launch_failed, 13 done, 11 failed); all logs and config remain. Do not
+  start mock again without a new explicit request.
+- **Dense moved to the validated build in observe mode.** Old daemon
+  `d20261229-135307-ca7d` (pid 2825728) was stopped by its recorded id; status was allowed to
+  reach `alive=False` before restart with the same config and poll 60. The first restart was
+  smoke-only (`d20261230-154814-f78b`); on the user's correction it was stopped and the same
+  config restarted with `--mode observe --poll 60`. Final daemon is
+  `d20261230-155449-42ed`, pid 3319353, **mode `observe`**, build `3ba99c8497bc`, config sha256
+  `7fb9ed5a31f1a574c682dc25e668580cb134e7d128144d74ae56c917fc279f6a`, project `dense`.
+- **Why observe is compatible with `wakey up`:** `daemon.py` tick runs the same monitor
+  rules/exit path and `_checkpoint` before any mode branch; `_dispatch` (the only launch path)
+  runs only when `mode == "smoke-only"`, and the progress suppression is only for legacy
+  `mode == "shadow"` or a shadow row. Thus observe sends the same monitoring wakes for adopted
+  running jobs, starts nothing and removes nothing (dense has 0 active launched rows).
+  `selfservice.py` `_non_observer` flags only alive modes outside `observe`/`shadow`, and
+  accepts observe after the status check. Dense's local and lab config raw SHA-256 are both
+  `7fb9…f6a`, so `_sync_config` sees identical bytes and uploads nothing; the final observe
+  heartbeat advertises that same sha. `wakey health` reports `pin=dense:live`, `dense:alive` and
+  `stream=lab:stable`, so a live DenseAnalysis session registered for dense would pass
+  `_resolve`/`_check_live`/`_wait_daemon`/`_wait_coverage` and `wakey up --project dense` would
+  be accepted. **The operator did not run `up` or register for dense.**
+- **Why dense could not re-wake old work:** before starting it, the read-only preflight counted
+  **0** possible wakes. No `da_*` container was running (both foreign running containers were
+  untouched); dense had 543 terminal rows (464 done, 59 failed, 20 cancelled), 0 active, 0 with
+  `container_id`; no dense pending/held wake; `dense.episodes.json` had 11 done exit claims,
+  no pending payload/correction, 526 name-keyed delivered markers and 0 id-keyed markers; the old
+  monitor had no running ids and there were no `die` events for `da_*` since its last tick.
+  Container-id tracking therefore had no old ID it could announce. Foreign/old containers are
+  never removed. (After the first new-build start the generic cross-project event-log seed added
+  the three mock container IDs to dense's delivered set; none is a `da_*` ID and this does not
+  change the replay count.)
+- **Post-restart watch:** during the five minutes after the final observe start, no wake was sent:
+  local stream `offset` stayed 53452, delivered entries stayed 200, pending and held stayed 0,
+  and `lastDeliveryAt` stayed 1798612863215 (`2026-12-30T06:41:03.215Z`, mock seq 687).
+  `wakey health` exited 0 and reported dense alive, mock retired, lab stream stable, pin
+  `dense:live`, pending 0, held 0, undeliverable 0. Only dense keeps a route
+  (`session-2f0fcde4-0b3f-4cbe-88b5-b9b8f6fc85b6`).
+- **Profile rule text is still the old one.** `docs/self-service.md` has the final paste-ready
+  block under the exact heading `` ## Paste-ready global rule text for `~/.dsh/rules/wakey.md` ``
+  (it starts `**Session registration and project onboarding**`, uses `wakey up --project`, says
+  the user chooses the container prefix, and says the first config comes from
+  `wakey project init --observe`, not a template).
+  The read-only `C:\Users\Minh\.dsh\rules\wakey.md` inspected during finalization was still the
+  old v0.3.0 text with `wakey register`. Repo work must not edit the profile; the operator must
+  paste the block when they choose to update the global rule.
 
 ## Source map
 
-- `src/wakey/`: 28 modules (CLI, project schema/validation, queue, daemon, monitor, digest,
-  events, pinning/registration, installer/remote).
-- `plugin/`: DSH bridge and routing/health; `tests/` Python and `plugin/test/` Node.
-- `scripts/build_pyz.py`, `scripts/mock_scenarios.py`, `scripts/m15_fake_stream_toast.mjs`.
-- `docs/USAGE.md` command/schema reference and completed mock acceptance record; `CHANGELOG.md`
-  changes since v0.2.0; `docs/known-issues.md` open limitations only.
-- `dist/wakey.pyz`: rebuilt artifact; `wakey install --remote lab --upload-only` verifies and
-  updates `/data/michael/wakeywakey/wakey.pyz`. Server processes pin their own hash-named copies.
-- Lab mock files stay under `/data/michael/wakeywakey/mock/`; host `/tmp` is never a write target.
+- `src/wakey/` has 36 Python modules: CLI, project schema/validation, self-service/up/family
+  hot reload, queue/daemon/monitor/checkpoint, events/archives/state, pinning/registration,
+  health/installer/remote/transport and MCP/journal.
+- `plugin/wakey-bridge.js` owns stream, routing, delivery, held/pending handling and health;
+  `plugin/health.js` evaluates health issues. `docs/self-service.md` is the operator/user
+  contract and final rule-text block; `docs/self-service-live-test-plan.md` is the completed
+  plan/result (its prompts are archived, not runnable instructions).
+- Reliability regressions: `tests/test_wake_rules_e2e.py` drives real daemon and monitor code
+  with fake Docker through the real plugin to fake sessions, and replays
+  `tests/fixtures/lab-events-683-684.jsonl`; `tests/test_daemon.py` covers container identity,
+  name reuse, restarts and foreign-container removal refusal; `tests/test_health.py`,
+  `tests/test_project.py`, `plugin/test/bridge.test.mjs` and `plugin/test/health.test.mjs`
+  cover routing/undeliverable/health. `tests/test_selfservice.py` covers `init --observe`,
+  `up`, family hot reload, build display and the operator-widen guard.
+- `docs/USAGE.md` is the full command/schema reference; `CHANGELOG.md` has the v0.4.0 release
+  notes; `docs/known-issues.md` lists open limitations. `scripts/build_pyz.py` and
+  `scripts/mock_scenarios.py` build the archive and deterministic CPU fixtures.
 
 ## Safety and operation
 
-- Binding rules remain `AGENTS.md` (session pins, project registration, file safety, lab rules).
-  All writes/scripts/temp files under `D:\`; no permanent deletes; lab writes only in the wakey dir;
-  Docker/process actions require the recorded project, prefix, owner/job labels and approval.
-- Never pin this WakeyWakey session for another project. A misrouted wake: report only its seq.
-- Planned daemon stops do not wake. One daemon per project. No polling/sleep for jobs.
-- Python 3.10 test environment for this release is `D:\WakeyWakey\.tmp\venv310-release`
-  (CPython 3.10.22, pytest 9.2.0) because the older `.venv310` now points at 3.12.
-- `.tmp/` and `wakey_report/` are untracked; do not commit them. Release commit/tag details and
-  final lab inventory are in D-20261229-07.
+- Binding rules remain `AGENTS.md` plus the global rules: never write/delete on `C:\`, never
+  permanently delete, lab writes only inside `/data/michael/wakeywakey/**`, and stop/remove only
+  containers the daemon launched after checking prefix/owner/job labels. Never pin this
+  WakeyWakey session for another project; a misrouted wake is report-only.
+- Planned daemon stops do not wake. Only one daemon per project. No polling/sleep waiting for
+  jobs outside an explicit bounded watch requested by the user.
+- Test commands from repo root with `TEMP`/`TMP` under `D:\WakeyWakey\.tmp`:
+  `.\.venv\Scripts\python.exe -m pytest -o addopts="" -q -ra`;
+  `$env:PYTHONPATH='D:\WakeyWakey\src'; & 'D:\WakeyWakey-dev\.venv310\Scripts\python.exe' -m pytest -o addopts="" -q -ra`;
+  `node --test plugin/test/*.mjs`. Never pass `--basetemp`.
+- `.tmp/` and `wakey_report/` are untracked and were not committed. The live test and dense
+  restart evidence is this handoff plus the plan, git tag and lab state; do not rerun either
+  operation merely to regenerate it.
