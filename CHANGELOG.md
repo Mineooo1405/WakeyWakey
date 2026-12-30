@@ -3,8 +3,8 @@
 ## v0.4.1 — released 2026-12-30
 
 Merged into `main`, pushed and tagged `v0.4.1`. The lab archive was rebuilt, uploaded and verified
-as SHA-256 `97e8924ca96a9b3c3b2e9ba866438a6280a0394300bbfbeb0ad297cc121bcc4f`
-(226196 bytes, build `97e8924ca96a`). The `v0.4.0` tag was not moved.
+as SHA-256 `7e0ca0e2fd4709ad4e2a25086b1b00b1e05daba0fde1a14b927cf2060b46d038`
+(225978 bytes, build `7e0ca0e2fd47`). The `v0.4.0` tag was not moved.
 
 ### Fixed
 

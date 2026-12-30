@@ -30,7 +30,7 @@ Updated 2026-12-30 (Asia/Seoul). **v0.4.1 is released:** `fix/observe-default-ru
 ## v0.4.1 release tests (2026-12-30)
 CPython 3.12.15 and 3.10.22: full suite **784 passed, 2 skipped each** (786 collected; symlink and POSIX-only child SIGKILL). Node v26.13.1 `node --test plugin/test/*.mjs`: **141 passed**. Affected selfservice/project/wake-E2E modules: 139 passed.
 ## v0.4.1 release artifact
-- `D:\WakeyWakey\dist\wakey.pyz`: 226196 bytes, SHA-256 `97e8924ca96a9b3c3b2e9ba866438a6280a0394300bbfbeb0ad297cc121bcc4f`, build `97e8924ca96a`; the lab copy is `/data/michael/wakeywakey/wakey.pyz`.
+- `D:\WakeyWakey\dist\wakey.pyz`: 225978 bytes, SHA-256 `7e0ca0e2fd4709ad4e2a25086b1b00b1e05daba0fde1a14b927cf2060b46d038`, build `7e0ca0e2fd47`; the lab copy is `/data/michael/wakeywakey/wakey.pyz`.
 - The v0.4.0 tag stays on `c90d950`. The previous release's live-test evidence remains below; `widen` is still not live-tested.
 
 ## Previous release state (v0.4.0, finalized)
