@@ -190,7 +190,10 @@ session or `wakey up` needed, the one operator command is:
 & 'D:\WakeyWakey\.venv\Scripts\wakey.exe' project widen 'D:\workspace\PROJECT\wakey.project.json'
 ```
 
-`project widen` is for the human operator only. It first checks that any live
+`project widen` is for the human operator only. The CLI refuses when
+`DSH_SESSION_ID` is set, so an agent session cannot widen its own project;
+run the command from an ordinary PowerShell with that variable unset. It first
+checks that any live
 daemon for the project is an `observe`/`shadow` observer, asks only those exact
 ids to stop through their job-scoped STOP files, waits up to 30 seconds for
 them to exit, and only then uploads the reviewed local bytes atomically with a

@@ -114,7 +114,8 @@ themselves are read-only during S3.
    and the normal smoke-only mock rules. Validate locally and print the diff;
    the only privilege change is the operator-owned permissions/resources.
 2. From an ordinary PowerShell, **not** through this WakeyWakey or fresh
-   agent session, the operator runs the one widening command:
+   agent session, with `DSH_SESSION_ID` unset, the operator runs the one
+   widening command. The CLI refuses when `DSH_SESSION_ID` is set:
 
    ```powershell
    & 'D:\WakeyWakey\.venv\Scripts\wakey.exe' project widen 'D:\workspace\wakey-mock\wakey.project.json'

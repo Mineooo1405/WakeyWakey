@@ -1014,6 +1014,14 @@ def cmd_project(argv: list[str]) -> int:
         parser.add_argument("--wait-s", type=float, default=30.0,
                             help="seconds to wait for the old observer to exit (default 30)")
         args = parser.parse_args(rest)
+        if "DSH_SESSION_ID" in os.environ:
+            print(
+                "project widen: refused: DSH_SESSION_ID is set, so this is an agent session; "
+                "run `wakey project widen` from an ordinary PowerShell with DSH_SESSION_ID "
+                "unset; nothing changed",
+                file=sys.stderr,
+            )
+            return 2
         path = Path(args.file) if args.file else project.find()
         if path is None or not Path(path).is_file():
             print("project: no wakey.project.json found (pass a path)", file=sys.stderr)

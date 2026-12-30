@@ -864,6 +864,7 @@ def test_self_service_docs_observe_template_is_valid_and_has_operator_command():
 
 def test_project_widen_cli_is_operator_command_and_requires_submit_in_local_file(
         tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("DSH_SESSION_ID", raising=False)  # an ordinary operator shell
     workspace = tmp_path / "project"
     workspace.mkdir()
     path = workspace / project.FILE_NAME
@@ -892,3 +893,25 @@ def test_project_widen_cli_is_operator_command_and_requires_submit_in_local_file
     assert cli.cmd_project(["widen", str(path)]) == 2
     assert "widen needs permissions.submit=true" in capsys.readouterr().err
     assert calls == []
+
+
+def test_project_widen_cli_refuses_inside_agent_session_before_any_remote_access(
+        tmp_path, monkeypatch, capsys):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    path = workspace / project.FILE_NAME
+    project.save(path, project.normalize(_raw(workspace)))
+    monkeypatch.setenv("DSH_SESSION_ID", "session-56742df2-6a00-4c67-bb84-722ee852af95")
+
+    def must_not_connect(*args, **kwargs):
+        raise AssertionError("agent-session widen reached the remote layer")
+
+    monkeypatch.setattr(remote, "get", must_not_connect)
+    monkeypatch.setattr(remote, "widen_project_config", must_not_connect)
+    code = cli.cmd_project(["widen", str(path)])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert captured.out == ""
+    assert "DSH_SESSION_ID is set" in captured.err
+    assert "ordinary PowerShell" in captured.err
+    assert "nothing changed" in captured.err
