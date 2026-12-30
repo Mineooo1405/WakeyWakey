@@ -789,7 +789,12 @@ class Daemon:
                 expect_min = float(row.get("expect_min") or entry.get("expect_min") or 0.0)
             except (TypeError, ValueError):
                 continue
-            if expect_min <= checkpoint.MIN_EXPECT_MIN:
+            # Any family with a positive declared expectation may ask for a
+            # progress check.  The old fixed 30-minute floor silently dropped
+            # short planned runs (for example trace: expect_min=12) even when
+            # their configured progress point was reached.  A missing/zero
+            # expectation still leaves no clock basis for a progress wake.
+            if expect_min <= 0.0:
                 continue
             percent = 100.0 * checkpoint_at
             try:

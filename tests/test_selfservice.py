@@ -11,8 +11,8 @@ from subprocess import CompletedProcess
 
 import pytest
 
-from wakey import (checkpoint, cli, configchange, daemon, health, pinning, project, selfservice,
-                   remote, state, util)
+from wakey import (checkpoint, cli, configchange, daemon, health, pinning, project, queue,
+                   selfservice, remote, state, util)
 
 from test_pin import _seed_plugin
 from test_daemon import FakeDocker, free_cards, inspect_line
@@ -550,12 +550,13 @@ def test_cli_family_add_invalid_fraction_has_no_side_effect(monkeypatch, capsys)
     assert "--progress-at" in capsys.readouterr().err
 
 
-def _hot_daemon(path, cfg, docker, emitted, *, now=1_800_000_000.0, poll=None):
+def _hot_daemon(path, cfg, docker, emitted, *, now=1_800_000_000.0, poll=None,
+                mode="observe"):
     rules = daemon.rules_for(cfg)
     if poll is not None:
         rules["poll"] = float(poll)
     return daemon.Daemon(
-        "p", cfg, rules, job_id="d-hot", mode="observe",
+        "p", cfg, rules, job_id="d-hot", mode=mode,
         runner=docker, shell=free_cards(), read_text=lambda path: None,
         log_tail=lambda name: "", emit=emitted.append, clock=lambda: now,
         sleep=lambda seconds: None, config_path=path)
@@ -607,6 +608,84 @@ def test_observe_daemon_hot_reloads_family_at_tick_without_recreating_monitor_or
     inst.tick()
     exits = [e for e in emitted if e["rule"] == "container_exited"]
     assert len(exits) == 1 and exits[0]["evidence"]["container"] == "da_a"
+
+
+@pytest.mark.parametrize("mode", ["observe", "smoke-only"])
+def test_hot_reloaded_family_wakes_an_adopted_trace_job_once_then_completes(
+        wakey_home, tmp_path, mode):
+    """The live trace family has expect_min=12, below the old 30-minute cutoff.
+
+    A family added while a monitoring daemon is running must reach the checker
+    for a container it adopts in BOTH observe and smoke-only modes: only
+    launching requires the extra smoke-only rights. Seven steps of a 70-step
+    run is 10%, so the standard WAKEY line fires exactly one progress_check;
+    the exit fires one completed wake. Before the fix the expectation cutoff
+    silently dropped the progress wake (and marked nothing).
+    """
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    path = workspace / project.FILE_NAME
+    project.save(path, project.normalize(_raw(workspace)))
+    now = 1_798_595_300.0
+    docker = FakeDocker()
+    emitted: list[dict] = []
+    inst = _hot_daemon(path, project.load(path), docker, emitted, now=now, mode=mode)
+    inst._start_meta()
+    inst.tick()  # the original config has no trace family and no container
+
+    updated, family, _ = selfservice.add_family_config(
+        inst.config, "trace_", steps=70, expect_min=12, progress_at=0.1)
+    assert family == "trace"
+    project.save(path, updated)
+    docker.names = ["da_trace_progress"]
+    docker.inspect = {
+        "da_trace_progress": inspect_line(
+            running=True, started="2026-12-30T01:45:55.924822Z"),
+    }
+    docker.logs = {
+        "da_trace_progress":
+            "WAKEY step=7 total=70 loss=1.00 step_s=10.0000 elapsed=60.01\n",
+    }
+    inst.tick()  # reload, inspect/adopt, then checkpoint -- all in this tick
+    assert inst.config_generation == 2
+    assert inst.mode == mode and inst.shadow is (mode == "observe")
+
+    rows = queue.all_rows("p")
+    assert len(rows) == 1
+    adopted = rows[0]
+    assert adopted["adopted"] is True and adopted["shadow"] is False
+    assert adopted["name"] == "trace_progress"
+    assert adopted["family"] == "trace" and adopted["expect_min"] == 12.0
+    checks = [e for e in emitted if e.get("rule") == "progress_check"]
+    assert len(checks) == 1
+    check = checks[0]
+    assert check["label"] == "progress_check"
+    assert check["job"] == "trace_progress" and check["job_name"] == "trace_progress"
+    assert check["evidence"]["step"] == 7.0
+    assert check["evidence"]["total_steps"] == 70.0
+    assert check["evidence"]["percent"] == pytest.approx(10.0)
+    assert inst.state.checkpointed == {"p-adopted-trace_progress": "pace"}
+
+    inst.tick()  # still running: the durable checkpoint marker suppresses a repeat
+    assert [e for e in emitted if e.get("rule") == "progress_check"] == checks
+    assert inst.state.checkpointed == {"p-adopted-trace_progress": "pace"}
+
+    docker.names = []
+    docker.inspect["da_trace_progress"] = inspect_line(
+        running=False, status="exited", exit_code=0,
+        started="2026-12-30T01:45:55.924822Z",
+        finished="2026-12-30T01:57:35.924822Z")
+    inst.tick()
+    inst.tick()
+    exit_after_check = [e for e in emitted
+                        if e.get("rule") in ("progress_check", "container_exited")]
+    assert [e["rule"] for e in exit_after_check] == [
+        "progress_check", "container_exited"]
+    completed = exit_after_check[1]
+    assert completed["label"] == "completed" and completed["job"] == "trace_progress"
+    rows = queue.all_rows("p")
+    assert len(rows) == 1 and rows[0]["status"] == "done"
+    assert rows[0]["exit_code"] == 0 and rows[0]["adopted"] is True
 
 
 def test_hot_reload_refuses_protected_or_bad_config_and_recovers_with_last_good(

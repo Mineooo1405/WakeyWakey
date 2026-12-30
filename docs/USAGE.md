@@ -155,7 +155,7 @@ Top level (all validated by `wakey project validate`, defaults in brackets):
 | `mounts` | `{ro: [], rw: [], rw_by_family: {family: []}}`, each entry `{host, target, mode}` |
 | `resources` | `{cpus, memory, shm}` — `cpus` like `6` or `3.5`, `memory`/`shm` like `48g` or `512m`; `shm` may not exceed `memory`; leave empty when not measured |
 | `gpus` | `{allowed: [0,1,2,3], min_free_mib: 23000, free_polls: 2, max_concurrent: 4}`; `allowed: []` means no GPU at all (validate prints `gpus: none`, max concurrency 1) |
-| `families` | `{name: {timeout_min, output_gb, max_concurrent, progress_check_at, expect_min, image, progress_regex, total_steps}}` (`checkpoint_at` is still read as the old name). A daemon checkpoint requires `expect_min > 30` |
+| `families` | `{name: {timeout_min, output_gb, max_concurrent, progress_check_at, expect_min, image, progress_regex, total_steps}}` (`checkpoint_at` is still read as the old name). A daemon progress check requires `expect_min > 0`; there is no fixed 30-minute floor |
 | `default_family` | family for a job whose name matches no `family_match` entry |
 | `family_match` | `[{pattern, family}]`, first match wins |
 | `images` | `{allow: ["sha256:…"], pull: "never"}` — IDs only, never tags; `never` is the only pull mode |
@@ -463,9 +463,10 @@ argparse error.
   adopted when its queue row/name matches (`Daemon._adopt`, `daemon.py:1285`). Its terminal
   state is reconciled and its row stays in the queue; a daemon-launched `smoke_*` container
   follows the normal launched-job removal path.
-- `Daemon._checkpoint` (`daemon.py:604-698`) can send a real `progress_check` for an adopted
+- `Daemon._checkpoint` (`daemon.py:749-854`) can send a real `progress_check` for an adopted
   CPU row during a daemon tick. It skips every job name beginning `smoke_`; it also needs
-  `progress_check_at > 0` and `expect_min > 30` (`checkpoint.py:24`). It reads the configured
+  `progress_check_at > 0` and a positive declared `expect_min` (there is no fixed 30-minute
+  floor). It reads the configured
   `progress_regex` and standard `WAKEY step=N total=T loss=X` lines from the external log
   glob or `docker logs --timestamps`. When both formats describe a step, WAKEY alone supplies
   step, total and every loss statistic; the project's regex only fills auxiliary measurements

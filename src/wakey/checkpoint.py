@@ -25,7 +25,6 @@ TAIL_BYTES = 262_144
 MAX_POINTS = 4000
 TREND_POINTS = 10
 FIRST_WAKE_PERCENT = 25.0
-MIN_EXPECT_MIN = 30.0
 PROGRESS_GROUPS = ("step", "loss", "step_s", "peak", "elapsed", "total")
 # These three can describe the same report in two formats with different
 # meanings (for example the trainer's 10-step mean loss and the exact WAKEY

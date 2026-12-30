@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Progress checks no longer require a 30-minute expected runtime.** An explicitly configured
+  `progress_check_at > 0` with a positive `expect_min` now fires for a short planned job too
+  (for example the live `trace` family with `expect_min=12`). `smoke_*` names and jobs with no
+  positive expectation remain exempt. Observe and smoke-only monitoring use the same checker;
+  only launching jobs is restricted to smoke-only.
+
 ### Changed
 
 - **Default clean-success policy is wake, with a 30-minute hold timeout.** The plugin and

@@ -1220,14 +1220,17 @@ def test_checkpoint_wakes_at_once_when_the_loss_is_nan(tmp_path):
     assert head == "[wakey] nan_loss e_both_s0 at step 5.0: loss is nan"
 
 
-def test_checkpoint_skips_smoke_jobs_and_short_expectations(tmp_path):
+def test_checkpoint_skips_smoke_jobs_and_positive_short_expectations_are_not_dropped(tmp_path):
     cfg = checkpoint_config(tmp_path)
     running_row("smoke_x", expect_min=300.0)
     running_row("e_both_s1", expect_min=30.0)
+    running_row("e_both_s2", expect_min=0.0)
     for name in ("smoke_x", "e_both_s1"):
         (tmp_path / f"{name}.log").write_text(step_line(1400) + "\n", encoding="utf-8")
     make_checkpoint(cfg, tmp_path).tick()
-    assert [line for line in log_rows() if line["action"] == "would_progress_check"] == []
+    logged = [line for line in log_rows() if line["action"] == "would_progress_check"]
+    assert [(line["job"], line["reason"]) for line in logged] == [
+        ("dense-e_both_s1", "pace")]
 
 
 def test_checkpoint_falls_back_to_the_clock_without_a_progress_regex(tmp_path):
