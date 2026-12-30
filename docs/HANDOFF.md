@@ -23,9 +23,8 @@ Updated 2026-12-30 (Asia/Seoul). **v0.4.1 is released:** `fix/observe-default-ru
 - README now says Server problem is disk space below 50 GB, and in a new project all events are
   on except Progress check and No jobs left; `wakey up` prints the rules in use. Its refusal row
   reads: “Read the reason it prints, and report it. Some steps may already be done; running it
-  again is safe.” Retry is safe because `_sync_config` uploads only
-  changed bytes, `_up_flow` reuses an alive observer, registration and audit appends are
-  idempotent, and `test_up_retry_after_coverage_refusal_reuses_started_observer` exercises it.
+  again is safe.” Retry is safe: `_sync_config` uploads only changed bytes, `_up_flow` reuses
+  an alive observer, and `test_up_retry_after_coverage_refusal_reuses_started_observer` covers it.
 - `wakey --version`, `pyproject.toml`, `plugin/package.json` and `uv.lock` report 0.4.1 after `uv lock`.
 
 ## v0.4.1 release tests (2026-12-30)
