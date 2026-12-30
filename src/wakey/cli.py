@@ -717,6 +717,9 @@ def cmd_project(argv: list[str]) -> int:
         parser.add_argument("--data-root", default="")
         parser.add_argument("--workdir", default="")
         parser.add_argument("--target", default="")
+        parser.add_argument("--observe", action="store_true",
+                            help="write a fixed observe-only config: no mounts, images, "
+                                 "GPU allocation or submit permission; no remote probe")
         parser.add_argument("--gpus", default="all",
                             help="all or comma-separated indices, e.g. 2,3 (use --cpu-only for no GPU)")
         parser.add_argument("--cpu-only", action="store_true",
@@ -758,6 +761,67 @@ def cmd_project(argv: list[str]) -> int:
         if Path(target).exists() and not args.force:
             print(f"project: {target} already exists; pass --force to overwrite", file=sys.stderr)
             return 3
+
+        if args.observe:
+            launch_settings = (
+                args.cpu_only, args.images, args.inputs, args.outputs, args.caches,
+                args.mount_ro, args.mount_rw, args.mount_rw_family, args.family, args.env,
+                args.env_whitelist, args.legacy_pattern, args.max_concurrent is not None,
+                args.min_free_gb is not None, args.cpus, args.memory, args.shm,
+                args.gpus != "all", args.min_free_mib != 23000, args.disk_headroom != 1.5,
+                args.default_family != "default",
+            )
+            if any(launch_settings):
+                print("project: --observe writes a fixed observe-only config; "
+                      "remove launch settings (--gpus/--cpu-only/--images/--mount-*/"
+                      "--family/--env/limits)", file=sys.stderr)
+                return 2
+            from wakey import remote as remote_mod
+
+            remotes = remote_mod.load_remotes()
+            remote_name = args.remote or (next(iter(remotes)) if len(remotes) == 1 else "")
+            if not remote_name:
+                print("project: pass --remote (configured: %s)"
+                      % (", ".join(sorted(remotes)) or "none"), file=sys.stderr)
+                return 2
+            try:
+                remote_mod.get(remote_name)
+            except remote_mod.RemoteError as err:
+                print(f"project: {err}", file=sys.stderr)
+                return 1
+            data_root = args.data_root or "/data/michael"
+            config: dict[str, Any] = {
+                "version": project.VERSION,
+                "project": project_name,
+                "owner": "michael",
+                "repo": repo,
+                "remote": remote_name,
+                "target": args.target or f"workspace:{repo}",
+                "data_root": data_root,
+                "workdir": args.workdir or f"/data/{project_name}",
+                "container": {"prefix": args.container_prefix},
+                "mounts": {"ro": [], "rw": [], "rw_by_family": {}},
+                "gpus": {"allowed": [], "max_concurrent": 0},
+                "images": {"allow": [], "pull": "never"},
+                "permissions": {"submit": False},
+                "families": {"default": {
+                    "timeout_min": 10, "output_gb": 0.01, "max_concurrent": 1,
+                }},
+                "default_family": "default",
+                "plans": {},
+                "rules": {},
+                "monitor": {"poll": 10},
+            }
+            try:
+                saved = project.save(target, config)
+                loaded = project.load(saved)
+            except project.ProjectError as err:
+                print(f"project: {err}", file=sys.stderr)
+                return 2
+            print(f"project file: {saved}")
+            for line in project.summary(loaded):
+                print(f"  {line}")
+            return 0
 
         from wakey import project_probe, remote as remote_mod
 

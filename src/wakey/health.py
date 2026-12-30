@@ -270,6 +270,20 @@ def assess(
         f"held={held_count}",
         f"oldest_pending_held={format_age(oldest) if oldest is not None else 'none'}",
     ])
+    undeliverable = data.get("undeliverable")
+    undeliverable = undeliverable if isinstance(undeliverable, list) else []
+    metrics.append(f"undeliverable={len(undeliverable)}")
+    for raw in undeliverable:
+        if not isinstance(raw, dict):
+            continue
+        ident = str(raw.get("id") or raw.get("key") or "(no id)")
+        project = str(raw.get("project") or "(none)")
+        target = str(raw.get("target") or "(none)")
+        rule = str(raw.get("rule") or raw.get("label") or "(none)")
+        reason = str(raw.get("reason") or "no reason recorded")
+        problems.append(
+            f"undeliverable wake {ident}: project={project} target={target} "
+            f"rule={rule} reason={reason}")
 
     delivered = _ms(data.get("lastDeliveryAt"))
     if delivered is None:

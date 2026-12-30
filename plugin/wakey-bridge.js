@@ -36,6 +36,7 @@ export const JOURNAL_GRACE_MS = 20_000
 export const JOURNAL_SWEEP_MS = 5_000
 export const JOURNAL_KEEP_MS = 24 * 60 * 60 * 1000
 export const JOURNAL_MAX_PENDING = 50
+export const UNDELIVERABLE_KEEP = 100
 export const DEFAULT_POLICY_SUCCESSES = 'wake'
 export const DEFAULT_MAX_HOLD_MIN = 30
 /** Every DSH host running the plugin publishes its own live-session snapshot. */
@@ -600,6 +601,7 @@ export class WakeyBridge {
   _fresh() {
     return { offset: 0, pending: {}, wakes: {}, capped: {}, sessionWakes: {}, sessionCapped: {},
       delivered: [], orphans: 0, noId: 0, workspacePending: [], attempts: {}, attemptTotals: {},
+      undeliverable: [],
       daemonAlerts: {}, journalPending: [], routes: {}, held: {}, liveSessions: [],
       liveSessionsAt: 0, pluginPid: 0, knownSessions: {}, workspaces: {},
       lastDeliveryAt: 0,
@@ -620,6 +622,7 @@ export class WakeyBridge {
         delivered: Array.isArray(raw.delivered) ? raw.delivered : [],
         noId: Number(raw.noId) || 0,
         workspacePending: Array.isArray(raw.workspacePending) ? raw.workspacePending : [],
+        undeliverable: Array.isArray(raw.undeliverable) ? raw.undeliverable : [],
         attempts: raw.attempts && typeof raw.attempts === 'object' && !Array.isArray(raw.attempts)
           ? raw.attempts : {},
         attemptTotals: raw.attemptTotals && typeof raw.attemptTotals === 'object'
@@ -897,30 +900,9 @@ export class WakeyBridge {
         continue
       }
       if (!event || typeof event !== 'object') continue
-      const session = typeof event.session === 'string' ? event.session : ''
-      if (!session) {
-        this.state.orphans += 1
-        continue
-      }
-      // One id builder lives on the server (events.py:event_id, job + stream
-      // seq). The plugin never invents ids: a timestamp-only fallback here is
-      // what dropped the second event of a single tick twice.
-      if (!event.id) {
-        this.state.noId += 1
-        continue
-      }
-      if (this.state.delivered.includes(event.id)) continue
-      const project = typeof event.project === 'string' ? event.project : ''
-      if (project && this._isSuccessEvent(event) && this._wakePolicy(project).successes === 'hold') {
-        this._holdSuccess(event, session)
-        continue
-      }
-      const queue = this.state.pending[session] || []
-      if (queue.some((item) => item.id === event.id)) continue
-      queue.push(event)
-      this.state.pending[session] = queue
-      this.lastEventAt = this.lastEventAt || new Map()
-      this.lastEventAt.set(session, this.now())
+      // Local events use the same envelope checks as remote ones: an empty
+      // target can still be routed through the project's registration.
+      this._acceptEvent(event, '')
     }
   }
 
@@ -937,6 +919,110 @@ export class WakeyBridge {
     return true
   }
 
+  /** Record one wake that had no route. It stays visible until delivered/cleared. */
+  _recordUndeliverable(event, reason) {
+    if (!Array.isArray(this.state.undeliverable)) this.state.undeliverable = []
+    const id = typeof event['id'] === 'string' ? event['id'] : ''
+    const key = id || ['no-id', event.project || '', event.job || '', event.seq ?? '',
+      event.rule || '', event.ts || '', reason].join('|')
+    if (this.state.undeliverable.some((row) => row && row.key === key)) return
+    const row = {
+      key,
+      id,
+      seq: Number(event.seq) || 0,
+      at: this.now(),
+      project: typeof event.project === 'string' ? event.project : '',
+      target: typeof event.target === 'string' ? event.target : '',
+      job: eventJob(event),
+      rule: String(event.rule || event.label || event.type || ''),
+      label: String(event.label || event.type || ''),
+      ts: typeof event.ts === 'string' ? event.ts : '',
+      reason: String(reason || 'no route'),
+    }
+    this.state.undeliverable.push(row)
+    this.state.undeliverable = this.state.undeliverable.slice(-UNDELIVERABLE_KEEP)
+    this._log(`undeliverable: id=${row.id || '(none)'} seq=${row.seq} `
+      + `project=${row.project || '(none)'} target=${row.target || '(none)'} `
+      + `rule=${row.rule || '(none)'} job=${row.job || '(none)'} reason=${row.reason}`)
+  }
+
+  _clearUndeliverable(ids) {
+    if (!Array.isArray(this.state.undeliverable) || this.state.undeliverable.length === 0) return
+    const delivered = new Set(ids)
+    this.state.undeliverable = this.state.undeliverable
+      .filter((row) => !row || !row.id || !delivered.has(row.id))
+  }
+
+  /**
+   * Route and queue one raw event, from either the local stream or a remote
+   * inbox. Return true when a remote consumer may acknowledge/advance past it.
+   */
+  _acceptEvent(event, remote = '') {
+    const acknowledge = (value) => Boolean(remote) && value
+    const id = typeof event['id'] === 'string' ? event['id'] : ''
+    if (!id) {
+      this.state.noId += 1
+      this._recordUndeliverable(event, 'event has no id')
+      return acknowledge(true)
+    }
+    if (this.state.delivered.includes(id)) return acknowledge(true)
+    let session = typeof event.session === 'string' ? event.session : ''
+    const target = typeof event.target === 'string' ? event.target.trim() : ''
+    const project = typeof event.project === 'string' ? event.project : ''
+    let routeTarget = target
+    if (!session && !routeTarget && project) {
+      const registration = this._registration(project)
+      if (!registration) {
+        this.state.orphans += 1
+        this._recordUndeliverable(event,
+          `event has no session or target and project '${project}' has no registration`)
+        return acknowledge(true)
+      }
+      if (!registration.workspace) {
+        this.state.orphans += 1
+        this._recordUndeliverable(event,
+          `project '${project}' registration has no workspace`)
+        return acknowledge(true)
+      }
+      routeTarget = `${WORKSPACE_TARGET_PREFIX}${registration.workspace}`
+      event.target = routeTarget
+    }
+    if (!session && routeTarget) {
+      const resolved = this._resolveTarget(routeTarget, event)
+      if (resolved) {
+        session = resolved
+        event.session = resolved
+      } else if (routeTarget.startsWith(WORKSPACE_TARGET_PREFIX)) {
+        if (!this.state.workspacePending.some((item) => item.id === id)) {
+          this.state.workspacePending.push(event)
+        }
+        return acknowledge(true)
+      } else {
+        // A bare target is an MCP consumer (e.g. reading the lab stream): never
+        // a wake for us, never an orphan.
+        return acknowledge(true)
+      }
+    }
+    if (!session) {
+      this.state.orphans += 1
+      this._recordUndeliverable(event, project
+        ? `event has no session or target and project '${project}' has no registration`
+        : 'event has no session, target, or project')
+      return acknowledge(true)
+    }
+    if (project && this._isSuccessEvent(event) && this._wakePolicy(project).successes === 'hold') {
+      this._holdSuccess(event, session)
+      return acknowledge(true)
+    }
+    const queue = this.state.pending[session] || []
+    if (queue.some((item) => item.id === id)) return acknowledge(false)
+    queue.push(event)
+    this.state.pending[session] = queue
+    this.lastEventAt = this.lastEventAt || new Map()
+    this.lastEventAt.set(session, this.now())
+    return acknowledge(false)
+  }
+
   _drainInbox() {
     if (this.remoteInbox.length === 0) return
     const inbox = this.remoteInbox
@@ -945,59 +1031,7 @@ export class WakeyBridge {
     for (const raw of inbox) {
       const event = { ...raw }
       const remote = typeof event.remote === 'string' ? event.remote : ''
-      let session = typeof event.session === 'string' ? event.session : ''
-      const target = typeof event.target === 'string' ? event.target : ''
-      // The id is the server's (one builder, with the stream seq).
-      if (!event.id) {
-        // The server stamps every event id with its seq (events.py:event_id);
-        // nothing here rebuilds one. Count it and let the cursor move on.
-        this.state.noId += 1
-        if (remote) consumed.push(event)
-        continue
-      }
-      if (!session && target) {
-        const resolved = this._resolveTarget(target, event)
-        if (resolved) {
-          session = resolved
-          event.session = resolved
-        } else if (target.trim().startsWith(WORKSPACE_TARGET_PREFIX)) {
-          // No live dsh session at that cwd yet: hold the event until one opens
-          // there (mirrors the unknown-session behaviour for jobs).
-          if (!this.state.workspacePending.some((item) => item.id === event.id)) {
-            this.state.workspacePending.push(event)
-          }
-          if (remote) consumed.push(event) // the event is held here, cursor may move
-          continue
-        } else {
-          // A bare target is an MCP consumer (e.g. reading the lab stream): never
-          // a wake for us, never an orphan.
-          if (remote) consumed.push(event)
-          continue
-        }
-      }
-      if (!session) {
-        this.state.orphans += 1
-        if (remote) consumed.push(event) // nothing to route to: let the cursor move
-        continue
-      }
-      if (this.state.delivered.includes(event.id)) {
-        if (remote) consumed.push(event)
-        continue
-      }
-      const project = typeof event.project === 'string' ? event.project : ''
-      if (project && this._isSuccessEvent(event) && this._wakePolicy(project).successes === 'hold') {
-        this._holdSuccess(event, session)
-        if (remote) consumed.push(event)
-        continue
-      }
-      const queue = this.state.pending[session] || []
-      if (queue.some((item) => item.id === event.id)) {
-        continue // same event is already pending; it will be acked once, don't double-count
-      }
-      queue.push(event)
-      this.state.pending[session] = queue
-      this.lastEventAt = this.lastEventAt || new Map()
-      this.lastEventAt.set(session, this.now())
+      if (this._acceptEvent(event, remote)) consumed.push(event)
     }
     if (this.onDelivered && consumed.length) this.onDelivered(consumed)
   }
@@ -1270,6 +1304,7 @@ export class WakeyBridge {
     const list = Array.isArray(this.state.held[project]) ? this.state.held[project] : []
     if (!list.some((item) => item.id === row.id)) list.push(row)
     this.state.held[project] = list
+    this._clearUndeliverable([row.id])
     if (row.id && !this.state.delivered.includes(row.id)) {
       this.state.delivered.push(row.id)
       this.state.delivered = this.state.delivered.slice(-DELIVERED_KEEP)
@@ -1844,6 +1879,7 @@ export class WakeyBridge {
 
   _ack(session, batch, composed) {
     const ids = new Set(batch.map((event) => event.id))
+    this._clearUndeliverable(ids)
     this.state.pending[session] = (this.state.pending[session] || [])
       .filter((event) => !ids.has(event.id))
     this.state.delivered.push(...ids)

@@ -52,32 +52,26 @@ installs the new pyz and restarts that old daemon once.
 ### First config: observe-only bootstrap
 
 The first lab file for a project can be created by the project agent, with no
-operator command. Put this template in the project workspace as
-`wakey.project.json`, replacing only the project name, workspace and prefix:
+operator command. Generate it in the project workspace; do not hand-write it or
+start from launcher-shaped `project init` output:
 
-```json
-{
-  "version": 2,
-  "project": "myproj",
-  "owner": "michael",
-  "repo": "D:\\workspace\\myproj",
-  "remote": "lab",
-  "target": "workspace:D:\\workspace\\myproj",
-  "data_root": "/data/michael",
-  "workdir": "/data/myproj",
-  "container": {"prefix": "myproj_"},
-  "mounts": {"ro": [], "rw": [], "rw_by_family": {}},
-  "gpus": {"allowed": [], "max_concurrent": 0},
-  "images": {"allow": [], "pull": "never"},
-  "families": {"default": {"timeout_min": 10, "output_gb": 0.01, "max_concurrent": 1}},
-  "permissions": {"submit": false},
-  "monitor": {"poll": 10}
-}
+```powershell
+wakey project init --observe --project myproj --container-prefix myproj_ --remote lab --repo .
+wakey project validate .\wakey.project.json
 ```
 
-Run `wakey project validate .\wakey.project.json`, then
-`wakey up --project myproj` **from that workspace**. The config intentionally
-has no data mounts, no images and no GPU allocation, and its
+`--observe` writes only locally and does not probe the lab. It uses the
+explicit project name and prefix, defaults `owner` to `michael`,
+`data_root` to `/data/michael`, `workdir` to `/data/<project>` and `target` to
+`workspace:<absolute repo>`, and accepts `--workdir`, `--data-root` and
+`--target` overrides. The generated file has `permissions.submit: false`,
+`gpus.allowed: []`, `gpus.max_concurrent: 0`, no mounts, no images, no plans,
+the `default` family at 10 minutes / 0.01 GB (concurrency 1), and monitor poll
+10. Launcher options such as `--images`, `--gpus`, `--cpu-only`, mounts or
+families are refused with `--observe`.
+
+Then run `wakey up --project myproj` **from that workspace**. The config
+intentionally has no data mounts, no images and no GPU allocation, and its
 `permissions.submit: false` is required. `images.allow` may be empty only for
 this observe-only config; old files without `permissions` keep submit allowed.
 

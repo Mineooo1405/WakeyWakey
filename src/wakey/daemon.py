@@ -219,11 +219,16 @@ class Daemon:
         self.state = DaemonState()
         self._load()
         rules_cfg = dict(rules_config or {})
-        rules_cfg.setdefault("project", project_name)
+        # The top-level project target is the source of truth.  Older callers
+        # passed a rules config whose target was empty (or only set
+        # monitor.target); keep one canonical value for the daemon and every
+        # event it or its monitor publishes.
+        self.target = str(config.get("target") or rules_cfg.get("target") or "")
+        rules_cfg["project"] = project_name
+        rules_cfg["target"] = self.target
         rules_cfg.setdefault("name_regex", project.container_regex(config))
         rules_cfg.setdefault("exclude", [])
         rules_cfg.setdefault("poll", 60)
-        rules_cfg.setdefault("target", str(config.get("target") or ""))
         self.rules_config = rules_cfg
         self.poll = float(rules_cfg.get("poll") or 60)
         self.monitor = monitor.Monitor(rules_cfg, self.job_id, runner=self.runner,
@@ -452,10 +457,18 @@ class Daemon:
             idle_since=self.state.idle_since)
 
     def _default_emit(self, event: dict[str, Any]) -> None:
+        event["project"] = self.project
+        event["target"] = self.target
         event.setdefault("wake_cap_per_hour", self.rules_config.get("wake_cap_per_hour"))
         stored = events.append_stream(self.job_id, "monitor", **event)
         event.setdefault("seq", stored.get("seq"))
         event.setdefault("id", stored.get("id"))
+
+    def _emit(self, event: dict[str, Any]) -> None:
+        """Stamp the routing envelope even for callers with a custom sink."""
+        event["project"] = self.project
+        event["target"] = self.target
+        self.emit(event)
 
     # -- one tick ----------------------------------------------------------
 
@@ -775,7 +788,7 @@ class Daemon:
         glob = str(migration.get("job_log_glob") or "")
         # No watcher log is fine: ``_progress_text`` falls back to container stdout
         # (a job started outside the watcher, es750c 2026-12-14).
-        target = str((self.config.get("monitor") or {}).get("target") or "")
+        target = self.target
         fired: list[dict[str, Any]] = []
         for row in queue.all_rows(self.project):
             job = str(row.get("job_id") or "")
@@ -868,7 +881,7 @@ class Daemon:
                 self._log_skip(job, f"shadow: would_progress_check reason={kind}")
                 continue
             event["digest"] = digest.render_monitor_event(event)
-            self.emit(event)
+            self._emit(event)
             guard.audit("progress_check", f"job={job} reason={kind}")
             queue.append_log(self.project, "progress_check", job=job, reason=kind,
                              percent=summary.get("percent"), daemon=self.job_id)
@@ -1581,7 +1594,7 @@ class Daemon:
                  "source": "docker run", "evidence": evidence,
                  "log_tail": detail.splitlines()[-20:], "log_scan": []}
         event["digest"] = digest.render_monitor_event(event)
-        self.emit(event)
+        self._emit(event)
         return event
 
     # -- pending unknown: a correction a few ticks later --------------------

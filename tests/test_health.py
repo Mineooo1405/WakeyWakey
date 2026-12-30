@@ -72,6 +72,24 @@ def test_health_names_each_problem_and_still_reports_the_metrics():
     assert "stream=lab:disconnected,data_age=13m20s" in line
 
 
+def test_health_reports_an_undeliverable_wake_as_a_problem():
+    data = _healthy()
+    reason = "event has no session or target and project 'ghost' has no registration"
+    data["undeliverable"] = [{
+        "key": "job:41", "id": "job:41", "seq": 41, "project": "ghost",
+        "target": "", "rule": "progress_check", "reason": reason,
+    }]
+    report = health.assess(data, _pins(), _remotes(), now_ms=NOW)
+    line = report.line()
+    assert not report.ok
+    assert line.startswith("PROBLEM ")
+    assert "undeliverable=1" in line
+    assert (
+        "undeliverable wake job:41: project=ghost target=(none) "
+        f"rule=progress_check reason={reason}"
+    ) in line
+
+
 def test_health_ignores_a_planned_stop_after_its_route_is_removed():
     data = _healthy()
     data["health"]["daemons"]["dense"].update(

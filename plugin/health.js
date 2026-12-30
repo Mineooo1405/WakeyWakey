@@ -109,6 +109,20 @@ export function evaluateHealthIssues(state, { pins = {}, now = Date.now(), stale
   const live = new Set((Array.isArray(state && state.liveSessions) ? state.liveSessions : [])
     .filter((session) => session && typeof session.id === 'string')
     .map((session) => session.id))
+  const undeliverable = Array.isArray(state && state.undeliverable) ? state.undeliverable : []
+  for (const [index, raw] of undeliverable.entries()) {
+    if (!raw || typeof raw !== 'object') continue
+    const id = String(raw.id || raw.key || `index:${index}`)
+    const reason = String(raw.reason || 'no route')
+    const project = String(raw.project || '')
+    issues[`undeliverable:${id}`] = {
+      kind: 'undeliverable', project,
+      fingerprint: `undeliverable|${id}|${reason}`,
+      title: 'WakeyWakey health',
+      body: `wake ${id} for ${project || 'unknown project'} cannot be delivered: ${reason}`,
+      recovery: `undeliverable wake ${id} recovered: event delivered or cleared`,
+    }
+  }
   for (const [project, value] of Object.entries(pins || {})) {
     const session = pinSession(value)
     if (!session || live.has(session)) continue

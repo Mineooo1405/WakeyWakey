@@ -1174,11 +1174,11 @@ def checkpoint_config(tmp_path, *, total=1500, regex=STEP_RE):
     return config(families=families, migration=migration)
 
 
-def make_checkpoint(cfg, tmp_path, *, shadow=True, emitted=None, mode=None):
+def make_checkpoint(cfg, tmp_path, *, shadow=True, emitted=None, mode=None, docker=None):
     """The daemon reads its job log through the injected tail, not the real path."""
     return daemon.Daemon("dense", cfg, {"rules": {}, "poll": 60}, job_id="d-test",
                          mode=mode or ("shadow" if shadow else "smoke-only"),
-                         runner=FakeDocker(), shell=free_cards(),
+                         runner=docker or FakeDocker(), shell=free_cards(),
                          read_text=lambda path: None,
                          emit=(emitted.append if emitted is not None else (lambda event: None)),
                          clock=daemon._wall_clock, sleep=lambda seconds: None,
@@ -1554,6 +1554,56 @@ def test_missing_image_writes_launch_failed_without_trying_to_remove_anything():
     assert "pull access denied" in events[0]["digest"]
 
 
+def test_a_name_reused_after_launch_failure_gets_a_new_row_and_is_not_removed():
+    """A failed attempt is history; Docker's next container under the name is new."""
+    item = queue_row("smoke_reuse", submitted_at="2026-12-28T08:00:00Z")
+    shell = LaunchFailureShell("missing_command")
+    first, first_events = smoke_daemon_with_events(shell)
+    assert first._launch(item, 1_790_000_000.0) is None
+    failed = queue.read_row("dense", item["job_id"])
+    name = "da_smoke_reuse"
+    assert failed["status"] == "launch_failed"
+    assert failed["launched"] is False and failed["launch_cleanup"] == "removed"
+    assert failed["container_id"] == "cid-" + name
+    assert shell.removed == [name] and name not in shell.containers
+    assert [event["rule"] for event in first_events] == ["launch_failed"]
+
+    # A later run uses the now-free name.  It has its own immutable id, even
+    # though it is the same user job name that just failed to launch.
+    replacement_id = "f" * 64
+    docker = FakeDocker()
+    docker.names = [name]
+    docker.inspect[name] = (
+        inspect_line(running=True, started="2026-12-28T08:05:00Z")[:-len("cid-1")]
+        + replacement_id)
+    second = gap_daemon(docker, [], {STATUS: ""}, lambda: 1_790_000_300.0, "d-reuse-second")
+    second._start_meta()
+    second.tick()
+    rows = queue.all_rows("dense")
+    old = next(entry for entry in rows if entry["job_id"] == failed["job_id"])
+    new = next(entry for entry in rows if entry["job_id"] != failed["job_id"])
+    assert old["status"] == "launch_failed"
+    assert old["container_id"] == failed["container_id"]
+    assert new["status"] == "running" and new.get("adopted") is True
+    assert new["container_id"] == replacement_id and new["container"] == name
+    assert new["job_id"] != old["job_id"]
+
+    # Its exit closes only the new row.  The adopted run is never removed and
+    # the failed attempt cannot come back or take the new container with it.
+    docker.names = []
+    docker.inspect[name] = (
+        inspect_line(running=False, status="exited", exit_code=0,
+                     started="2026-12-28T08:05:00Z", finished="2026-12-28T08:06:00Z")
+        [:-len("cid-1")] + replacement_id)
+    second.tick()
+    after = queue.read_row("dense", new["job_id"])
+    assert after["status"] in daemon.TERMINAL and after["exit_code"] == 0
+    assert queue.read_row("dense", failed["job_id"])["status"] == "launch_failed"
+    assert shell.removed == [name]
+    # The single remove is the failed attempt's own cleanup, before reuse.
+    assert log_actions().count("remove") == 1 and "remove-refused" not in log_actions()
+
+
 def test_a_preexisting_name_conflict_is_not_removed():
     item = queue_row("smoke_taken", submitted_at="2026-12-28T08:00:00Z")
     shell = LaunchFailureShell("name_conflict")
@@ -1696,6 +1746,41 @@ def test_a_finished_smoke_container_is_closed_and_removed():
     rm_index = next(index for index, call in enumerate(shell.calls)
                     if call.startswith("docker rm"))
     assert any("wakey.owner" in call for call in shell.calls[:rm_index])
+
+
+def test_a_container_the_daemon_did_not_launch_is_never_removed_even_if_its_name_matches_an_old_smoke_row():
+    """A live terminal row's name is not permission to remove its successor."""
+    queue_row("smoke_c", submitted_at="2026-12-14T03:00:00Z")
+    shell = SmokeShell()
+    inst = make(config(), cards=shell, mode="smoke-only")
+    inst.tick()
+    old = queue.all_rows("dense")[0]
+    name = "da_smoke_c"
+    old_id = shell.ids[name]
+    assert old["launched"] is True and old["container_id"] == old_id
+    assert old["status"] == "running" and name in shell.containers
+
+    # The daemon-launched container vanished outside the daemon.  A person then
+    # started a fresh container under the same reusable name.  It even carries
+    # the same labels; only the daemon's immutable recorded id proves ownership.
+    shell.containers.pop(name)
+    shell.ids.pop(name)
+    shell._docker(
+        f"docker run --name {name} --label wakey.owner=michael "
+        "--label wakey.project=dense --label wakey.job=smoke_c busybox")
+    replacement = shell.containers[name]
+    replacement_id = shell.ids[name]
+    assert replacement_id != old_id
+
+    inst._close_launched(1_790_000_060.0)
+
+    rows = {item["job_id"]: item for item in queue.all_rows("dense")}
+    assert rows[old["job_id"]]["status"] not in daemon.ACTIVE
+    assert rows[old["job_id"]]["container_id"] == old_id
+    assert shell.containers[name] is replacement and shell.ids[name] == replacement_id
+    assert shell.removed == []
+    assert not [call for call in shell.calls if call.startswith("docker rm")]
+    assert "remove" not in log_actions()
 
 
 def test_a_container_with_a_foreign_owner_label_is_not_removed():
@@ -2280,6 +2365,73 @@ def test_a_restart_does_not_repeat_a_checkpoint(tmp_path):
     assert len(second) == 1, "a restarted daemon repeated the same checkpoint"
 
 
+def test_old_checkpoint_state_does_not_block_a_new_runs_progress_check(tmp_path):
+    """Checkpoint memory belongs to a run id; a reused display name is a new run."""
+    cfg = checkpoint_config(tmp_path)
+    cfg["families"]["default"]["expect_min"] = 300.0
+    docker = FakeDocker()
+    name = "e_both_s0"
+    container = "da_" + name
+    first_id, second_id = "a" * 64, "b" * 64
+
+    def observed(cid, *, running, started):
+        return _one_line_with_id(
+            inspect_line(running=running, started=started,
+                         status="running" if running else "exited", exit_code=0),
+            cid)
+
+    log = tmp_path / f"{name}.log"
+    log.write_text("\n".join(step_line(step) for step in (10, 200, 400)) + "\n",
+                   encoding="utf-8")
+    docker.names = [container]
+    docker.inspect[container] = observed(
+        first_id, running=True, started="2026-12-11T00:00:00Z")
+    emitted: list[dict] = []
+    inst = make_checkpoint(cfg, tmp_path, emitted=emitted, mode="observe", docker=docker)
+    inst.tick()
+    first = queue.all_rows("dense")
+    assert len(first) == 1
+    first_row = first[0]
+    assert first_row["status"] == "running" and first_row["container_id"] == first_id
+    checks = [event for event in emitted if event.get("rule") == "progress_check"]
+    assert len(checks) == 1 and checks[0]["job"] == name
+    logged = [line for line in log_rows() if line["action"] == "progress_check"]
+    assert len(logged) == 1 and logged[0]["job"] == first_row["job_id"]
+    assert first_row["job_id"] in inst._checkpointed()
+
+    # The first run ends; its checkpoint record remains in project memory.
+    docker.names = []
+    docker.inspect[container] = observed(
+        first_id, running=False, started="2026-12-11T00:00:00Z")
+    inst.tick()
+    assert queue.read_row("dense", first_row["job_id"])["status"] == "done"
+    assert first_row["job_id"] in inst._checkpointed()
+
+    # A new container with the same job/display name starts a new run.  Its
+    # new immutable id yields a new row id, which has no checkpoint mark yet.
+    log.write_text("\n".join(step_line(step) for step in (10, 200, 400)) + "\n",
+                   encoding="utf-8")
+    docker.names = [container]
+    docker.inspect[container] = observed(
+        second_id, running=True, started="2026-12-11T00:10:00Z")
+    inst.tick()
+    rows = {item["container_id"]: item for item in queue.all_rows("dense")}
+    assert set(rows) == {first_id, second_id}
+    second_row = rows[second_id]
+    assert second_row["job_id"] != first_row["job_id"]
+    assert second_row["status"] == "running" and second_row["adopted"] is True
+
+    checks = [event for event in emitted if event.get("rule") == "progress_check"]
+    assert len(checks) == 2 and checks[1]["job"] == name
+    assert checks[1]["evidence"]["job"] == name
+    logged = [line for line in log_rows() if line["action"] == "progress_check"]
+    assert [line["job"] for line in logged] == [
+        first_row["job_id"], second_row["job_id"]]
+    assert second_row["job_id"] in inst._checkpointed()
+    assert set(inst._checkpointed()) == {
+        first_row["job_id"], second_row["job_id"]}
+
+
 def test_an_adopted_row_records_the_card_and_the_container_start():
     """The es750c report needs the card each container holds, not an empty list."""
     cfg = es750c_config()
@@ -2730,3 +2882,91 @@ def test_gap_two_restarts_in_a_row_emit_once_by_container_id(tmp_path):
     assert second.monitor.episodes.data["container_exits"][cid]["emitted_at"] == pytest.approx(
         finished + 10.0)
     assert queue.read_row("dense", item["job_id"])["status"] == "failed"
+
+
+def test_a_daemon_restart_during_a_second_run_keeps_only_the_new_run_active():
+    """Run one ends, run two reuses the name, and the daemon restarts mid-run."""
+    docker = FakeDocker()
+    clock = [1_797_050_000.0]
+    name = "rerun"
+    container = "da_" + name
+    first_id, second_id = "1" * 64, "2" * 64
+
+    def inspected(cid, *, running, started, finished="0001-01-01T00:00:00Z"):
+        return _one_line_with_id(inspect_line(
+            running=running, status="running" if running else "exited",
+            exit_code=0, started=started, finished=finished), cid)
+
+    first_start = "2026-12-11T00:00:00.000000000Z"
+    second_start = "2026-12-11T00:10:00.000000000Z"
+    docker.names = [container]
+    docker.inspect[container] = inspected(first_id, running=True, started=first_start)
+    before: list[dict] = []
+    one = gap_daemon(docker, before, {STATUS: ""}, lambda: clock[0], "d-rerun-one")
+    one._start_meta()
+    one.tick()
+    rows = queue.all_rows("dense")
+    assert len(rows) == 1 and rows[0]["container_id"] == first_id
+    first_row_id = rows[0]["job_id"]
+    assert rows[0]["status"] == "running" and rows[0]["adopted"] is True
+
+    # The first run ends and its row closes.
+    clock[0] += 70.0
+    docker.names = []
+    docker.inspect[container] = inspected(
+        first_id, running=False, started=first_start,
+        finished="2026-12-11T00:01:00.000000000Z")
+    one.tick()
+    exits = [event for event in before if event.get("rule") == "container_exited"]
+    assert len(exits) == 1 and exits[0]["evidence"]["container_id"] == first_id
+    assert queue.read_row("dense", first_row_id)["status"] == "done"
+
+    # A second, different container now uses the same name while the same
+    # daemon is still observing.  It gets a new row identified by the new id.
+    clock[0] += 60.0
+    docker.names = [container]
+    docker.inspect[container] = inspected(second_id, running=True, started=second_start)
+    one.tick()
+    rows = {item["container_id"]: item for item in queue.all_rows("dense")}
+    assert set(rows) == {first_id, second_id}
+    second_row_id = rows[second_id]["job_id"]
+    assert second_row_id != first_row_id
+    assert rows[second_id]["status"] == "running" and rows[second_id]["adopted"] is True
+    assert rows[first_id]["status"] == "done"
+
+    # A new daemon process starts while the second run is still active.  It
+    # must continue that run's row, never reopen the first run or remove it.
+    clock[0] += 20.0
+    after: list[dict] = []
+    two = gap_daemon(docker, after, {STATUS: ""}, lambda: clock[0], "d-rerun-two")
+    two._start_meta()
+    two.tick()
+    rows = {item["container_id"]: item for item in queue.all_rows("dense")}
+    assert set(rows) == {first_id, second_id}
+    assert rows[first_id]["status"] == "done"
+    assert rows[second_id]["job_id"] == second_row_id
+    assert rows[second_id]["status"] == "running"
+    assert [event for event in after if event.get("rule") == "container_exited"] == []
+    assert log_actions().count("remove") == 0
+
+    # Only the second run's exit is reported, exactly once.
+    clock[0] += 130.0
+    docker.names = []
+    docker.inspect[container] = inspected(
+        second_id, running=False, started=second_start,
+        finished="2026-12-11T00:12:00.000000000Z")
+    two.tick()
+    exits = [event for event in after if event.get("rule") == "container_exited"]
+    assert len(exits) == 1 and exits[0]["evidence"]["container_id"] == second_id
+    assert queue.read_row("dense", second_row_id)["status"] == "done"
+    assert queue.read_row("dense", first_row_id)["status"] == "done"
+    assert log_actions().count("remove") == 0
+
+    # Restarting once more after the second run ended repeats nothing.
+    clock[0] += 30.0
+    again: list[dict] = []
+    three = gap_daemon(docker, again, {STATUS: ""}, lambda: clock[0], "d-rerun-three")
+    three._start_meta()
+    three.tick()
+    assert [event for event in again if event.get("rule") == "container_exited"] == []
+    assert len(queue.all_rows("dense")) == 2

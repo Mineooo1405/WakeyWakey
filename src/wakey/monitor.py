@@ -928,8 +928,11 @@ class Monitor:
                     f"rule={event.get('rule')} target={event.get('target')}")
 
     def _emit(self, event: dict[str, Any]) -> None:
-        event.setdefault("target", self.config.get("target", ""))
-        event.setdefault("project", self.config.get("project", ""))
+        # Routing fields belong to the emitting engine, not to individual rule
+        # builders.  Overwrite empty values (the old setdefault silently kept
+        # ``target=""`` from a caller that had not filled it).
+        event["target"] = str(self.config.get("target") or "")
+        event["project"] = str(self.config.get("project") or "")
         event.setdefault("wake_cap_per_hour", self.config.get("wake_cap_per_hour"))
         event.setdefault("monitor_id", self.job_id)
         event.setdefault("name_regex", self.config.get("name_regex", ""))

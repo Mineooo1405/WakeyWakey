@@ -118,7 +118,7 @@ their shell. Never use this WakeyWakey session's id or a copied id.
 
 | Row | Actor and exact action | Expected wake / label | Expected duration | Pass condition |
 |---|---|---|---|---|
-| R01 | A generates the local scaffold with `wakey project init …` (§6 command I1), replaces it with the observe-only JSON there, and runs `& $w project validate $cfg` | none, local only | immediate | Init exits 0; final validate exits 0 and `project: OK`; `permissions.submit=false`, no mounts/images/GPU/plans, family `default:10:0.01`, poll 10. Do **not** up the launcher-shaped init output. |
+| R01 | A generates the final local observe-only config with `& $w project init --observe …` (§6 command I1), then runs `& $w project validate $cfg` | none, local only | immediate | Init exits 0; validate exits 0 and `project: OK`; `permissions.submit=false`, no mounts/images/GPU/plans, gpus.max_concurrent=0, family `default:10:0.01`, poll 10. Use the generated config directly; do not replace or hand-edit it. |
 | R02 | A, in the empty root, runs `& $w up --project mock` | none (management, starts coverage) | bootstrap/readiness wait, not a job | Exit 0; prints `coverage ready`, then `running build: <same 12-hex>`, `current build: <same 12-hex>`, `build: current`, and `policy: successes=wake max_hold_min=30.0`. One new lab config matches local bytes; one observer D1 from this build, mode observe, poll10, generation1; A registered; stream confirmed. No `mock_` job container exists yet. |
 | R03 | A repeats `& $w up --project mock` with no change | none | immediate reuse | Same five-line shape with the same build hash; same D1/config sha/generation and A registration; no upload, no second daemon, no restart. |
 | R04 | A runs `& $w family add --project mock --match trace_ --steps 70 --expect-min 12 --progress-at 0.1` | none now; enables the one R07 wake | hot reload by next 10 s tick | Exit 0; adds only `trace_` classification and progress metadata (`progress_check_at=0.1`, total 70, expect 12). Same D1; generation becomes 2. |
@@ -146,36 +146,24 @@ if A gets any job wake after R11. Leave containers/rows as evidence.
 
 ## 6. Exact inputs and direct Docker commands
 
-**I1 — R01 init scaffold.** Run by A only after approval (it performs a remote
-read-only probe and writes locally). `project init` requires image IDs and
-emits launcher-shaped defaults; it is only a scaffold. Immediately replace its
-output with the observe-only JSON below; do not publish the raw init file.
+**I1 — R01 observe-only init.** Run by A only after approval. `--observe` writes
+the final config locally without a remote probe or SSH call. It requires no
+image ID and does not emit launcher defaults; use its output directly and do
+not replace or hand-edit it.
 
 ```powershell
-& $w project init --project mock --container-prefix mock_ --repo $ws --file $cfg --remote lab --data-root /data/michael --workdir /mock --target "workspace:$ws" --cpu-only --images $image --family default:10:0.01 --default-family default
+& $w project init --observe --project mock --container-prefix mock_ --repo $ws --file $cfg --remote lab --data-root /data/michael --workdir /mock --target "workspace:$ws"
+& $w project validate $cfg
 ```
 
-**Final local `$cfg` after R01 — exact observe-only template:**
-
-```json
-{
-  "version": 2,
-  "project": "mock",
-  "owner": "michael",
-  "repo": "D:\\workspace\\wakey-mock",
-  "remote": "lab",
-  "target": "workspace:D:\\workspace\\wakey-mock",
-  "data_root": "/data/michael",
-  "workdir": "/mock",
-  "container": {"prefix": "mock_"},
-  "mounts": {"ro": [], "rw": [], "rw_by_family": {}},
-  "gpus": {"allowed": [], "max_concurrent": 0},
-  "images": {"allow": [], "pull": "never"},
-  "families": {"default": {"timeout_min": 10, "output_gb": 0.01, "max_concurrent": 1}},
-  "permissions": {"submit": false},
-  "monitor": {"poll": 10}
-}
-```
+The generated `$cfg` must load with `owner: michael`, `remote: lab`,
+`target: workspace:$ws`, `data_root: /data/michael`, `workdir: /mock`,
+`container.prefix: mock_`, `permissions.submit: false`, no mounts
+(`ro`, `rw`, `rw_by_family` all empty), `images.allow: []`,
+`gpus.allowed: []`, `gpus.max_concurrent: 0`, `plans: {}`, default family
+`10` min / `0.01` GB with concurrency `1`, and monitor poll `10`. The normalized
+file also carries the usual optional defaults (disk, wake cap, external watcher
+disabled). No hand-written JSON block is needed.
 
 **R05 command file `$ws\cmds\trace_refused.json`:**
 
@@ -265,7 +253,7 @@ Before anything else, read C:\Users\Minh\.dsh\AGENTS.md and report your own $env
 
 Work only in D:\workspace\wakey-mock. You are A. This is one pre-widen run, R01–R10 only, on CPU mock project `mock`. Do not run `project widen` or `project push`, do not stop/start a daemon, do not touch DenseAnalysis or its pinned pyz. Session B does not exist yet. The WakeyWakey operator completed and recorded the clean-slate archive in §2; before running, confirm no mock daemon/config is active and no container name still begins `mock_`. Until I say `approved`, only read and report your own id; do not publish config, add a family, submit, run Docker, or start anything.
 
-After `approved`, execute R01–R10 sequentially exactly as written. Run `wakey project init` to make the local scaffold, replace it with the exact observe-only JSON, validate it, then run `wakey up --project mock`; record its exact five lines including running/current build. Repeat `up` unchanged. Add family trace_ with the exact progress setting, then prove submit is refused. Run D1 yourself from your shell after approval; record container id and adoption, wait for the real progress_check, note it once with wakey_note. While D1 still runs, add family fail_ (progress off), confirm same daemon/container, run D2 yourself, receive and note the exception wake with its traceback. If any label is wrong or a wake is duplicated/missing, stop and report, never rerun.
+After `approved`, execute R01–R10 sequentially exactly as written. Run I1's `wakey project init --observe` command to generate the final local observe-only config directly, validate it (do not replace or hand-edit it), then run `wakey up --project mock`; record its exact five lines including running/current build. Repeat `up` unchanged. Add family trace_ with the exact progress setting, then prove submit is refused. Run D1 yourself from your shell after approval; record container id and adoption, wait for the real progress_check, note it once with wakey_note. While D1 still runs, add family fail_ (progress off), confirm same daemon/container, run D2 yourself, receive and note the exception wake with its traceback. If any label is wrong or a wake is duplicated/missing, stop and report, never rerun.
 
 When R09 is noted and D1 is still running, print exactly HANDOFF_READY — open session B now, stop all work, and leave D1 alone. Expect one separate [wakey] session_replaced control notice after B registers; record its seq, do not count it as a job wake and do not handle later job wakes (report their seq only). Your job-wake total must be exactly 2: trace_progress progress_check and fail_exception_s2 exception. Report times, seq, labels, job names, rows, daemon id, local/lab sha and exit codes. Do not wait in a loop.
 ```

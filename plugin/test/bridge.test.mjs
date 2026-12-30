@@ -404,6 +404,78 @@ test('ignores events without a session and counts them', async () => {
   }
 })
 
+test('empty target routes local events through the project registration', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const workspace = tempWorkspace(home)
+  fs.mkdirSync(workspace, { recursive: true })
+  fs.writeFileSync(path.join(home, 'registrations.json'), JSON.stringify({
+    mock: { workspace, session: 'session-a' },
+  }))
+  appendEvent(home, makeEvent('', 'j-routed', { seq: 683, project: 'mock',
+    target: '', rule: 'progress_check', label: 'progress_check', type: 'monitor',
+    digest: '[wakey] progress_check j-routed: 10%' }))
+  const sessions = [{ id: 'session-a', cwd: workspace }]
+  const bridge = makeBridge(home, new Map([['session-a', agent]]), {
+    listSessions: () => sessions,
+  })
+  const logs = []
+  bridge.log = (message) => logs.push(message)
+  bridge.start()
+  try {
+    await waitFor(() => agent.received.length === 1)
+  } finally {
+    bridge.stop()
+  }
+  assert.equal(agent.received.length, 1)
+  assert.match(textOf(agent.received[0].message), /progress_check j-routed: 10%/)
+  assert.deepEqual(bridge.state.delivered, ['j-routed:683'])
+  assert.equal(bridge.state.orphans, 0)
+  assert.equal(bridge.state.undeliverable.length, 0)
+  assert.ok(logs.some((line) => line.includes(
+    'route: project=mock (none) -> session-a reason=registration')))
+})
+
+test('an undeliverable wake is logged with its reason and cleared only by delivery', async () => {
+  const home = tmpHome()
+  const agent = new FakeAgent()
+  const event = makeEvent('', 'j-orphan', { seq: 41, project: 'ghost', target: '',
+    rule: 'progress_check', label: 'progress_check', type: 'monitor',
+    digest: '[wakey] progress_check j-orphan: 4%' })
+  appendEvent(home, event)
+  const bridge = makeBridge(home, new Map([['session-a', agent]]), {
+    listSessions: () => [{ id: 'session-a', cwd: tempWorkspace(home) }],
+  })
+  const logs = []
+  bridge.log = (message) => logs.push(message)
+  bridge.start()
+  try {
+    await waitFor(() => bridge.state.undeliverable.length === 1)
+    assert.equal(agent.received.length, 0)
+    assert.equal(bridge.state.orphans, 1)
+    const issue = bridge.state.undeliverable[0]
+    assert.equal(issue.id, 'j-orphan:41')
+    assert.equal(issue.project, 'ghost')
+    assert.equal(issue.rule, 'progress_check')
+    assert.match(issue.reason, /project 'ghost' has no registration/)
+    assert.ok(logs.some((line) => line.includes('undeliverable: id=j-orphan:41')
+      && line.includes('project=ghost') && line.includes('rule=progress_check')
+      && line.includes("project 'ghost' has no registration")))
+
+    // Redelivery of the same id after the project gets a registration reaches
+    // the session and clears the problem; it is not a duplicate wake.
+    fs.writeFileSync(path.join(home, 'registrations.json'), JSON.stringify({
+      ghost: { workspace: tempWorkspace(home), session: 'session-a' },
+    }))
+    appendEvent(home, event)
+    await waitFor(() => agent.received.length === 1)
+    assert.equal(bridge.state.undeliverable.length, 0)
+    assert.deepEqual(bridge.state.delivered, ['j-orphan:41'])
+  } finally {
+    bridge.stop()
+  }
+})
+
 test('does not advance past a partial trailing line', async () => {
   const home = tmpHome()
   const agent = new FakeAgent()

@@ -974,17 +974,15 @@ def test_remote_agent_audit_sanitizes_fields_and_requires_success(monkeypatch):
         remote.audit_agent_call("lab", "up", "p", "s")
 
 
-def test_self_service_docs_observe_template_is_valid_and_has_operator_command():
+def test_self_service_docs_use_observe_init_and_have_operator_command():
     docs = (Path(__file__).resolve().parents[1] / "docs" / "self-service.md").read_text(
         encoding="utf-8")
-    match = re.search(r"```json\n(.*?)\n```", docs, re.S)
-    assert match is not None
-    raw = json.loads(match.group(1))
-    cfg = project.normalize(raw)
-    assert cfg["permissions"]["submit"] is False
-    assert selfservice.bootstrap_refusal(cfg) == ""
-    assert cfg["mounts"] == {"ro": [], "rw": [], "rw_by_family": {}}
-    assert cfg["gpus"]["allowed"] == [] and cfg["images"]["allow"] == []
+    # The generated config is exercised through the real CLI in
+    # tests/test_project.py.  The docs must point self-service at that command
+    # instead of keeping a hand-written launcher-shaped JSON template.
+    assert "wakey project init --observe --project myproj --container-prefix myproj_" in docs
+    assert "wakey project validate .\\wakey.project.json" in docs
+    assert "do not hand-write it" in docs
     assert "**Only the operator widens rights.**" in docs
     assert "wakey.exe' project widen 'D:\\workspace\\PROJECT\\wakey.project.json'" in docs
     assert "Paste-ready global rule text for `~/.dsh/rules/wakey.md`" in docs

@@ -700,6 +700,47 @@ def test_cpu_only_init_generates_no_watcher_and_accepts_no_gpus(tmp_path, monkey
     assert "gpus: none" in out
 
 
+def test_observe_init_writes_observe_only_config_without_remote_probe(
+        tmp_path, monkeypatch, capsys):
+    from wakey import cli, remote
+
+    monkeypatch.setattr(remote, "load_remotes", lambda: {"lab": {"ssh": "lab"}})
+    monkeypatch.setattr(remote, "get", lambda name: {"ssh": "lab"})
+
+    def must_not_probe(*args, **kwargs):
+        raise AssertionError("project init --observe must not probe the lab")
+
+    monkeypatch.setattr(cli, "_project_shell", must_not_probe)
+    monkeypatch.setattr("wakey.project_probe.probe", must_not_probe)
+    path = tmp_path / "wakey.project.json"
+    repo = str(tmp_path / "new-project")
+    code = cli.main(["project", "init", "--observe", "--project", "newproj",
+                     "--container-prefix", "newproj_", "--repo", repo, "--file", str(path),
+                     "--workdir", "/mock"])
+    assert code == 0
+    cfg = project.load(path)
+    assert cfg["project"] == "newproj"
+    assert cfg["remote"] == "lab"
+    assert cfg["target"] == f"workspace:{repo}"
+    assert cfg["workdir"] == "/mock"
+    assert cfg["permissions"] == {"submit": False}
+    assert cfg["mounts"] == {"ro": [], "rw": [], "rw_by_family": {}}
+    assert cfg["gpus"]["allowed"] == [] and cfg["gpus"]["max_concurrent"] == 0
+    assert cfg["images"] == {"allow": [], "pull": "never"}
+    assert cfg["plans"] == {}
+    assert cfg["families"]["default"]["timeout_min"] == 10
+    assert cfg["families"]["default"]["output_gb"] == 0.01
+    assert cfg["families"]["default"]["max_concurrent"] == 1
+    assert cfg["monitor"]["poll"] == 10
+    assert "permissions: submit disabled" in capsys.readouterr().out
+
+    code = cli.main(["project", "init", "--observe", "--project", "newproj",
+                     "--container-prefix", "newproj_", "--repo", repo, "--file",
+                     str(path), "--force", "--images", "9fc6ed1139f3"])
+    assert code == 2
+    assert project.load(path)["images"]["allow"] == []
+
+
 def test_progress_check_at_is_canonical_and_checkpoint_at_is_still_read(tmp_path):
     old = project.normalize({**DENSE, "families": {
         "qf": {"timeout_min": 120, "output_gb": 10, "checkpoint_at": 0.10}}})

@@ -96,6 +96,24 @@ test('workspace-pending wakes count when the pinned session is offline', () => {
   assert.equal(issues['pending:dense'].count, 1)
 })
 
+test('an undeliverable wake is an active health problem', () => {
+  const state = {
+    health: {}, liveSessions: [], pending: {}, workspacePending: [],
+    undeliverable: [{
+      id: 'job:41', project: 'ghost', target: '', rule: 'progress_check',
+      reason: "event has no session or target and project 'ghost' has no registration",
+    }],
+  }
+  const issues = evaluateHealthIssues(state, { pins: {}, now: NOW })
+  const issue = issues['undeliverable:job:41']
+  assert.ok(issue)
+  assert.equal(issue.kind, 'undeliverable')
+  assert.equal(issue.project, 'ghost')
+  assert.match(issue.body, /wake job:41 for ghost cannot be delivered/)
+  assert.match(issue.body, /project 'ghost' has no registration/)
+  assert.match(issue.fingerprint, /undeliverable\|job:41\|/)
+})
+
 test('a planned stop without a route is ignored; a route or a crash still reports a problem', () => {
   const stale = NOW - HEALTH_STALE_MS - 1
   const state = {
