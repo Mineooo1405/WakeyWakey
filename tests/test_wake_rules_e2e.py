@@ -14,7 +14,7 @@ import subprocess
 from collections import Counter
 from pathlib import Path
 
-from wakey import daemon, monitor
+from wakey import cli, daemon, monitor, project, remote
 
 import test_daemon as td
 import test_monitor as tm
@@ -35,6 +35,8 @@ def _fresh_home(tmp_path: Path, monkeypatch, name: str) -> Path:
 
 def _lines(home: Path) -> list[str]:
     path = home / "events.jsonl"
+    if not path.exists():
+        return []
     return [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
@@ -316,6 +318,137 @@ def test_every_daemon_and_monitor_wake_rule_reaches_real_plugin_exactly_once(
     for label in ("queue_empty", "progress_check", "launch_failed",
                   "completed", "oom_killed", "restarting", "watcher_dead"):
         assert label in text
+
+
+def test_real_observe_init_rules_wake_hung_containers_and_early_error_once_only(
+        tmp_path, monkeypatch) -> None:
+    """The init-generated config, real Monitor, and real plugin cover both kinds of hang."""
+    workspace = tmp_path / "observe-project"
+    workspace.mkdir()
+    monkeypatch.setattr(remote, "load_remotes", lambda: {"lab": {"ssh": "lab"}})
+    monkeypatch.setattr(remote, "get", lambda name: {"ssh": "lab"})
+    assert cli.main([
+        "project", "init", "--observe", "--project", "observe_e2e",
+        "--repo", str(workspace), "--container-prefix", "obs_e2e_",
+        "--workdir", "/mock",
+    ]) == 0
+    config = project.load(workspace / project.FILE_NAME)
+    effective = project.monitor_rules(config)
+    assert config["gpus"]["allowed"] == []
+    assert [name for name, rule in effective["rules"].items() if rule["enabled"]] == [
+        "stall", "log_silent", "early_error", "disk_low", "container_exited"]
+    assert effective["rules"]["stall"]["stall_min"] == 30.0
+    assert effective["rules"]["log_silent"]["silent_min"] == 40.0
+    assert effective["rules"]["early_error"]["patterns"] == [
+        "Traceback", "loss.*nan", "CUDA out of memory", "Killed"]
+    assert effective["rules"]["disk_low"]["path"] == "/data/michael"
+    assert effective["rules"]["disk_low"]["min_free_gb"] == 50.0
+    assert effective["rules"]["queue_empty"]["enabled"] is False
+    assert effective["rules"]["eta_exceeded"]["enabled"] is False
+
+    all_lines: list[str] = []
+    expected: list[dict] = []
+    disk_above_floor = (
+        "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+        "/dev/sda1 1000000000 100000000 900000000 10% /data/michael\n")
+
+    def run(name: str, drive) -> list[dict]:
+        home = _fresh_home(tmp_path, monkeypatch, f"observe-{name}")
+        docker = tm.FakeDocker()
+        docker.df = disk_above_floor
+        clock = tm.Clock()
+        clock.now = tm.BASE
+        mon = monitor.Monitor(
+            effective, f"e2e-observe-{name}", runner=monitor.Runner(docker),
+            clock=clock.call, sleep=lambda _seconds: None,
+        )
+        drive(docker, clock, mon)
+        lines = _lines(home)
+        all_lines.extend(lines)
+        rows = [json.loads(line) for line in lines]
+        assert all(row["project"] == "observe_e2e"
+                   and row["target"] == f"workspace:{workspace}" for row in rows)
+        expected.extend(rows)
+        return rows
+
+    def drive_gpu_hang(docker, clock, mon) -> None:
+        docker.names = ["obs_e2e_gpu_hang"]
+        docker.inspect["obs_e2e_gpu_hang"] = tm.inspect_line(
+            requests=[{"DeviceIDs": ["2"]}], started=tm.started_at(tm.BASE),
+            cid="cid-observe-gpu-hang")
+        docker.logs = lambda name, argv: tm.line_at(tm.BASE, "step 1")
+        for now in (tm.BASE, tm.BASE + 29 * 60.0, tm.BASE + 31 * 60.0,
+                    tm.BASE + 50 * 60.0):
+            clock.now = now
+            mon.tick()
+
+    gpu_events = run("gpu-hang", drive_gpu_hang)
+    assert [row["rule"] for row in gpu_events] == ["stall"]
+    assert gpu_events[0]["gpus"] == {"obs_e2e_gpu_hang": [2]}
+    assert gpu_events[0]["evidence"]["gpus"] == [2]
+
+    def drive_cpu_hang(docker, clock, mon) -> None:
+        docker.names = ["obs_e2e_cpu_hang"]
+        docker.inspect["obs_e2e_cpu_hang"] = tm.inspect_line(
+            requests=[], env=[], started=tm.started_at(tm.BASE),
+            cid="cid-observe-cpu-hang")
+        docker.logs = lambda name, argv: tm.line_at(tm.BASE, "step 1")
+        for now in (tm.BASE, tm.BASE + 39 * 60.0, tm.BASE + 41 * 60.0,
+                    tm.BASE + 60 * 60.0):
+            clock.now = now
+            mon.tick()
+
+    cpu_events = run("cpu-hang", drive_cpu_hang)
+    assert [row["rule"] for row in cpu_events] == ["log_silent"]
+    assert cpu_events[0]["evidence"]["container"] == "obs_e2e_cpu_hang"
+
+    def drive_early_error(docker, clock, mon) -> None:
+        docker.names = ["obs_e2e_early_error"]
+        docker.inspect["obs_e2e_early_error"] = tm.inspect_line(
+            requests=[{"DeviceIDs": ["3"]}], started=tm.started_at(tm.BASE),
+            cid="cid-observe-early-error")
+
+        def logs(name, argv):
+            if clock.now == tm.BASE:
+                return tm.line_at(tm.BASE, "step ok")
+            return tm.line_at(tm.BASE + 60.0, "Traceback (most recent call last):")
+
+        docker.logs = logs
+        for now in (tm.BASE, tm.BASE + 60.0, tm.BASE + 120.0):
+            clock.now = now
+            mon.tick()
+
+    error_events = run("early-error", drive_early_error)
+    assert [row["rule"] for row in error_events] == ["early_error"]
+    assert error_events[0]["evidence"]["container"] == "obs_e2e_early_error"
+
+    def drive_healthy_slow(docker, clock, mon) -> None:
+        docker.names = ["obs_e2e_healthy_gpu", "obs_e2e_healthy_cpu"]
+        docker.inspect["obs_e2e_healthy_gpu"] = tm.inspect_line(
+            requests=[{"DeviceIDs": ["1"]}], started=tm.started_at(tm.BASE),
+            cid="cid-observe-healthy-gpu")
+        docker.inspect["obs_e2e_healthy_cpu"] = tm.inspect_line(
+            requests=[], env=[], started=tm.started_at(tm.BASE),
+            cid="cid-observe-healthy-cpu")
+        docker.logs = lambda name, argv: tm.line_at(clock.now, f"{name}: step ok")
+        for minute in range(0, 81, 10):
+            clock.now = tm.BASE + minute * 60.0
+            mon.tick()
+
+    assert run("healthy-slow", drive_healthy_slow) == []
+    assert Counter(row["rule"] for row in expected) == Counter({
+        "stall": 1, "log_silent": 1, "early_error": 1})
+
+    home = tmp_path / "observe-plugin-home"
+    home.mkdir()
+    (home / "events.jsonl").write_text("\n".join(all_lines) + "\n", encoding="utf-8")
+    monkeypatch.setenv("WAKEY_HOME", str(home))
+    result = _run_bridge(home, workspace)
+    _assert_exact_delivery(result, expected, SESSION)
+    assert all("undeliverable:" not in line for line in result["logs"])
+    text = "\n".join(message["text"] for message in result["messages"])
+    assert "stall" in text and "log_silent" in text and "early_error" in text
+    assert "obs_e2e_gpu_hang" in text and "obs_e2e_cpu_hang" in text
 
 
 def test_real_lab_events_683_and_684_replay_through_real_plugin(tmp_path, monkeypatch) -> None:

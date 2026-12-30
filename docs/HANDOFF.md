@@ -1,24 +1,48 @@
-# HANDOFF — v0.4.0 current state
+# HANDOFF — v0.4.1 released
 
-Updated 2026-12-30 (Asia/Seoul). v0.4.0 finalization is complete: the self-service live mock
-run passed, the mock observer was stopped, dense was moved to the new build, and the release was
-committed, pushed and tagged. This is the state after that finalization; do not rerun the live
-test or the dense move by default.
+Updated 2026-12-30 (Asia/Seoul). **v0.4.1 is released:** `fix/observe-default-rules` was merged into `main`, pushed and tagged `v0.4.1`; the lab archive was replaced after SHA-256 verification. `v0.4.0` was not moved. No live test was rerun. Dense daemon/config were not touched by this release.
 
-## Release state
+## v0.4.1 release changes
+
+- `wakey project init --observe` now writes monitor rules. Enabled: `stall` 30 min, `log_silent`
+  40 min, `early_error` with `DEFAULT_PATTERNS`, `disk_low` on the data root (default
+  `/data/michael`) at 50 GB, and the default-enabled `container_exited`. Disabled: `queue_empty`
+  and `eta_exceeded`; `watcher_dead`, `oom_killed`, `restarting` and `results_ready` remain off.
+- A container's GPU assignment comes from Docker inspect (`HostConfig.DeviceRequests` or
+  `Config.Env`), not from `gpus.allowed`; `stall` therefore covers GPU containers in an observe
+  config with `gpus.allowed=[]`. CPU containers and containers with unknown GPU assignment are
+  covered by `log_silent`; GPU containers are skipped by `log_silent` to avoid a second wake.
+- `wakey up` prints one `rules: ...` line (the enabled rules in `rules.RULE_ORDER`) and appends
+  `warning: neither stall nor log_silent is enabled; a hung container will not wake anyone` when
+  both are off. The checks read the same project-derived monitor config as the daemon.
+- `tests/test_wake_rules_e2e.py` drives a config written by the real `init --observe` through
+  the real `Monitor.tick` (fake Docker) and real plugin (fake DSH session): a hung GPU container
+  emits one `stall`, a hung CPU container one `log_silent`, an early error one `early_error`, and
+  healthy slow GPU and CPU jobs logging every 10 minutes produce no event. It also asserts
+  `gpus.allowed=[]` while `stall` still reports the GPU index from inspect.
+- README now says Stalled and Server problem are on by default in new projects, and No jobs left
+  is optional. Its refusal row reads: “Read the reason it prints, and report it. Some steps may
+  already be done; running it again is safe.” Retry is safe because `_sync_config` uploads only
+  changed bytes, `_up_flow` reuses an alive observer, registration and audit appends are
+  idempotent, and `test_up_retry_after_coverage_refusal_reuses_started_observer` exercises it.
+- `wakey --version`, `pyproject.toml`, `plugin/package.json` and `uv.lock` report 0.4.1 after `uv lock`.
+
+## v0.4.1 release tests (2026-12-30)
+CPython 3.12.4 and 3.10.22: full suite **784 passed, 2 skipped each** (786 collected; symlink and POSIX-only child SIGKILL). Node v26.13.1 `node --test plugin/test/`: **140 passed**. Affected selfservice/project/wake-E2E modules: 139 passed.
+## v0.4.1 release artifact
+- `D:\WakeyWakey\dist\wakey.pyz`: 226196 bytes, SHA-256 `97e8924ca96a9b3c3b2e9ba866438a6280a0394300bbfbeb0ad297cc121bcc4f`, build `97e8924ca96a`; the lab copy is `/data/michael/wakeywakey/wakey.pyz`.
+- The v0.4.0 tag stays on `c90d950`. The previous release's live-test evidence remains below; `widen` is still not live-tested.
+
+## Previous release state (v0.4.0, finalized)
 
 - **Tag:** `v0.4.0` is on the final docs-only commit on `main`. The last code commit is
   `4bf780d` (`Drop offline session_replaced notices as best effort`), after `482eef4`
   (`Route wakes by project registration and surface undeliverable events`). `v0.3.0..v0.4.0`
   contains the self-service onboarding, container-id identity, routing and policy changes.
-- **Version metadata deliberately still says `0.3.0`.** The last release instruction was
-  “No code change”, so `pyproject.toml`, `src/wakey/__init__.py`, `uv.lock` and
-  `plugin/package.json` were not edited. Determine the release from the tag/commit, not from
-  `wakey --version`.
-- **Validated artifact:** `D:\WakeyWakey\dist\wakey.pyz`, size 225521 bytes, SHA-256
-  `3ba99c8497bc5ce02ddff1eb3b41549488fa0b3832707f941548e35be5758afe`. The local and lab copies
-  (`/data/michael/wakeywakey/wakey.pyz`) matched; its short build id is `3ba99c8497bc`.
-- **Suites on the final code:** CPython 3.12.15 `781 passed, 2 skipped`; CPython 3.10.22
+- **At the v0.4.0 tag metadata still said `0.3.0`.** The v0.4.1 release now reports `0.4.1`.
+- **Validated artifact at the v0.4.0 tag (historical):** size 225521 bytes, SHA-256
+  `3ba99c8497bc5ce02ddff1eb3b41549488fa0b3832707f941548e35be5758afe`, build `3ba99c8497bc`.
+- **Suites on v0.4.0 code:** CPython 3.12.15 `781 passed, 2 skipped`; CPython 3.10.22
   `781 passed, 2 skipped`; Node `tests 141`, `pass 141`, `fail 0`. The two Python skips are the
   Windows symlink guard and the POSIX-only SIGKILL child test. The final commit itself changes
   docs only.
@@ -104,8 +128,8 @@ test or the dense move by default.
   `tests/test_project.py`, `plugin/test/bridge.test.mjs` and `plugin/test/health.test.mjs`
   cover routing/undeliverable/health. `tests/test_selfservice.py` covers `init --observe`,
   `up`, family hot reload, build display and the operator-widen guard.
-- `docs/USAGE.md` is the full command/schema reference; `CHANGELOG.md` has the v0.4.0 release
-  notes; `docs/known-issues.md` lists open limitations. `scripts/build_pyz.py` and
+- `docs/USAGE.md` is the full command/schema reference; `CHANGELOG.md` has the v0.4.0 and
+  v0.4.1 release notes; `docs/known-issues.md` lists open limitations. `scripts/build_pyz.py` and
   `scripts/mock_scenarios.py` build the archive and deterministic CPU fixtures.
 
 ## Safety and operation

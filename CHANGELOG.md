@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.4.1 — released 2026-12-30
+
+Merged into `main`, pushed and tagged `v0.4.1`. The lab archive was rebuilt, uploaded and verified
+as SHA-256 `97e8924ca96a9b3c3b2e9ba866438a6280a0394300bbfbeb0ad297cc121bcc4f`
+(226196 bytes, build `97e8924ca96a`). The `v0.4.0` tag was not moved.
+
+### Fixed
+
+- **New observe-only projects now wake on hangs and early errors.** `wakey project init --observe`
+  writes `stall` (30 min), `log_silent` (40 min), `early_error` and `disk_low` (the data root,
+  50 GB) enabled, with `queue_empty` and `eta_exceeded` off. GPU containers are still identified
+  from Docker inspect when `gpus.allowed=[]`; CPU and unknown-GPU containers use `log_silent`, so
+  every adopted container is covered. `wakey up` prints the enabled rules and warns when neither
+  `stall` nor `log_silent` is on.
+- **Version metadata now reports 0.4.1.** `pyproject.toml`, `src/wakey/__init__.py`,
+  `plugin/package.json` and `uv.lock` were updated together. The lab build was replaced by
+  v0.4.1; the v0.4.0 tag remains unchanged.
+- README, the self-service contract and HANDOFF now describe the rule defaults. The README refusal
+  row records that a refused `wakey up` can be retried safely.
+
 ## v0.4.0 — 2026-12-30
 
 The v0.3.0 tag covered the CPU-only lab wake surface. This release adds the observe-only

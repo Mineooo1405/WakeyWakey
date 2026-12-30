@@ -809,7 +809,19 @@ def cmd_project(argv: list[str]) -> int:
                 }},
                 "default_family": "default",
                 "plans": {},
-                "rules": {},
+                # Observer-only first projects adopt agent-launched containers
+                # without being able to launch any.  Keep the rules that can
+                # catch a hung container (stall 30 min, CPU/unknown log_silent
+                # 40 min) plus early_error and disk_low, with dense's limits.
+                # queue_empty and eta_exceeded only add token-costing wakes.
+                "rules": {
+                    "queue_empty": {"enabled": False},
+                    "stall": {"enabled": True, "stall_min": 30.0},
+                    "log_silent": {"enabled": True, "silent_min": 40.0},
+                    "early_error": {"enabled": True},
+                    "disk_low": {"enabled": True, "path": data_root, "min_free_gb": 50.0},
+                    "eta_exceeded": {"enabled": False},
+                },
                 "monitor": {"poll": 10},
             }
             try:

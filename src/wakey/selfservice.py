@@ -319,6 +319,20 @@ def _build_report(row: dict[str, Any]) -> list[str]:
             f"build: {status}"]
 
 
+def _rules_report(config: dict[str, Any]) -> list[str]:
+    """One line for the rules that will run, and a warning for a coverage gap."""
+    from wakey import rules as rules_mod
+
+    normalized = project.monitor_rules(config)
+    summary = rules_mod.rules_summary(normalized)
+    lines = [f"rules: {summary or 'none'}"]
+    if (rules_mod.enabled_rule(normalized, "stall") is None
+            and rules_mod.enabled_rule(normalized, "log_silent") is None):
+        lines.append("warning: neither stall nor log_silent is enabled; "
+                     "a hung container will not wake anyone")
+    return lines
+
+
 def _coverage_problem(report: health.HealthReport, ctx: Context) -> str:
     metrics = list(report.metrics)
     problems = list(report.problems)
@@ -433,7 +447,7 @@ def _up_flow(project_name: str, cwd: str | Path | None, root: Path, *,
     except Exception as exc:
         raise SelfServiceError(f"cannot register this session: {_one_line(exc)}") from exc
     _wait_coverage(ctx, wait_s=wait_s, interval=interval, sleep=sleep, clock=clock)
-    return "\n".join(["coverage ready", *_build_report(row)])
+    return "\n".join(["coverage ready", *_build_report(row), *_rules_report(ctx.config)])
 
 
 def _family_name(prefix: str) -> str:

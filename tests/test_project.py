@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from wakey import project
+from wakey import project, rules
 
 
 DENSE = {
@@ -732,6 +732,22 @@ def test_observe_init_writes_observe_only_config_without_remote_probe(
     assert cfg["families"]["default"]["output_gb"] == 0.01
     assert cfg["families"]["default"]["max_concurrent"] == 1
     assert cfg["monitor"]["poll"] == 10
+    assert cfg["rules"]["queue_empty"] == {"enabled": False}
+    assert cfg["rules"]["stall"] == {"enabled": True, "stall_min": 30.0}
+    assert cfg["rules"]["log_silent"] == {"enabled": True, "silent_min": 40.0}
+    assert cfg["rules"]["early_error"] == {"enabled": True}
+    assert cfg["rules"]["disk_low"] == {
+        "enabled": True, "path": "/data/michael", "min_free_gb": 50.0}
+    assert cfg["rules"]["eta_exceeded"] == {"enabled": False}
+    effective = project.monitor_rules(cfg)
+    assert effective["rules"]["stall"]["enabled"] is True
+    assert effective["rules"]["log_silent"]["enabled"] is True
+    assert effective["rules"]["early_error"]["enabled"] is True
+    assert effective["rules"]["early_error"]["patterns"] == rules.DEFAULT_PATTERNS
+    assert effective["rules"]["disk_low"]["enabled"] is True
+    assert effective["rules"]["queue_empty"]["enabled"] is False
+    assert effective["rules"]["eta_exceeded"]["enabled"] is False
+    assert effective["rules"]["watcher_dead"]["enabled"] is False
     assert "permissions: submit disabled" in capsys.readouterr().out
 
     code = cli.main(["project", "init", "--observe", "--project", "newproj",

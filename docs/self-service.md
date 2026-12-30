@@ -17,8 +17,9 @@ wakey family add --project PROJECT --match train_ --steps 1000 --expect-min 180 
 wakey status --project PROJECT
 ```
 
-`wakey up` succeeds only when all of these are true, and prints exactly
-`coverage ready` (exit 0):
+`wakey up` succeeds only when all of these are true. It prints `coverage ready`
+(exit 0), both build lines, one line listing the enabled rules, the effective
+policy, and a warning when neither `stall` nor `log_silent` is enabled:
 
 1. The local project file validates, declares `PROJECT`, and its workspace is
    this live session's cwd. `DSH_SESSION_ID` and the plugin's fresh live-session
@@ -53,8 +54,8 @@ installs the new pyz and restarts that old daemon once.
 
 The first lab file for a project can be created by the project agent, with no
 operator command. The user chooses the project's container prefix. Generate
-the config in the project workspace with `project init --observe`; do not
-hand-write it or start from launcher-shaped `project init` output:
+the config in the project workspace with `project init --observe`; do not hand-write it
+or start from launcher-shaped `project init` output:
 
 ```powershell
 wakey project init --observe --project myproj --container-prefix myproj_ --remote lab --repo .
@@ -68,8 +69,17 @@ explicit project name and prefix, defaults `owner` to `michael`,
 `--target` overrides. The generated file has `permissions.submit: false`,
 `gpus.allowed: []`, `gpus.max_concurrent: 0`, no mounts, no images, no plans,
 the `default` family at 10 minutes / 0.01 GB (concurrency 1), and monitor poll
-10. Launcher options such as `--images`, `--gpus`, `--cpu-only`, mounts or
-families are refused with `--observe`.
+10. It also writes the monitor rules: `stall` (30 min), `log_silent` (40 min),
+`early_error` and `disk_low` (the data root, 50 GB) are enabled;
+`queue_empty` and `eta_exceeded` are disabled. `container_exited` remains on by
+default and `watcher_dead` stays off. Launcher options such as `--images`,
+`--gpus`, `--cpu-only`, mounts or families are refused with `--observe`.
+
+`stall` reads a container's GPU assignment from Docker inspect, not from
+`gpus.allowed`, so it still covers an agent-launched GPU container when that
+list is empty. `log_silent` covers CPU containers and any container whose GPU
+assignment cannot be determined. Every adopted container is therefore covered
+by one of those two wake rules.
 
 Then run `wakey up --project myproj` **from that workspace**. The config
 intentionally has no data mounts, no images and no GPU allocation, and its
@@ -113,7 +123,9 @@ from the declared workspace, or the snapshot does not name that live session,
 (first 12 hex characters of the pinned archive sha256). When an alive daemon
 was started from a different build it prints `build: outdated`; this is only a
 warning. `up` reuses the running observer and never restarts it automatically.
-Restarting an old daemon is a separate operator decision.
+Restarting an old daemon is a separate operator decision. The `rules:` line
+lists every enabled monitor rule; a warning follows it if neither `stall` nor
+`log_silent` is enabled.
 
 The live acceptance sequence for project `mock` (agent-launched containers
 adopted by an observer, real progress/exit wakes, and session takeover) **passed
@@ -282,10 +294,11 @@ the agent may run `wakey up --project <p>` again from the same workspace.
 
 **Before the first launch of a new set of jobs**
 
-- `wakey up` printing `coverage ready`, both build lines and the effective policy confirms
-  registration and observation; it is not approval for a job. Report to the user: container prefix, job
-  count, total steps and expected minutes per job. Take minutes from stored
-  timings and name the source; if there are none, label an estimate.
+- `wakey up` printing `coverage ready`, both build lines, the `rules:` line and the effective policy
+  confirms registration and observation; it is not approval for a job. Report any warning that
+  neither `stall` nor `log_silent` is enabled. Report to the user: container prefix, job count,
+  total steps and expected minutes per job. Take minutes from stored timings and name the source;
+  if there are none, label an estimate.
 - Launch nothing until the user approves that job and the coverage report.
   An observe-only config cannot submit at all. A changed prefix, step count or
   job length needs a new report and approval. Each `progress_check` costs an

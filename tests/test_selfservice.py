@@ -42,6 +42,14 @@ def _observe_raw(workspace: Path, prefix: str = "fresh_") -> dict:
     raw["gpus"] = {"allowed": []}
     raw["images"] = {"allow": []}
     raw["permissions"] = {"submit": False}
+    raw["rules"] = {
+        "queue_empty": {"enabled": False},
+        "stall": {"enabled": True, "stall_min": 30.0},
+        "log_silent": {"enabled": True, "silent_min": 40.0},
+        "early_error": {"enabled": True},
+        "disk_low": {"enabled": True, "path": "/data/michael", "min_free_gb": 50.0},
+        "eta_exceeded": {"enabled": False},
+    }
     return raw
 
 
@@ -132,6 +140,23 @@ def _good_health():
          "plugin age=0s"))
 
 
+def test_rules_report_lists_enabled_rules_and_warns_without_hang_coverage(tmp_path):
+    cfg = project.normalize(_raw(tmp_path))
+    warning = ("warning: neither stall nor log_silent is enabled; "
+               "a hung container will not wake anyone")
+    assert selfservice._rules_report(cfg) == ["rules: container_exited", warning]
+
+    for rule in ("stall", "log_silent"):
+        enabled = copy.deepcopy(cfg)
+        enabled["rules"] = {rule: {"enabled": True}}
+        assert selfservice._rules_report(enabled) == [
+            f"rules: {rule}, container_exited"]
+
+    observe = project.normalize(_observe_raw(tmp_path))
+    assert selfservice._rules_report(observe) == [
+        "rules: stall, log_silent, early_error, disk_low, container_exited"]
+
+
 def test_up_publishes_config_starts_only_observer_registers_and_confirms(
         wakey_home, tmp_path, monkeypatch, capsys):
     workspace, _ = _workspace(tmp_path, wakey_home, monkeypatch)
@@ -154,6 +179,9 @@ def test_up_publishes_config_starts_only_observer_registers_and_confirms(
     assert capsys.readouterr().out.strip().splitlines() == [
         "coverage ready", "running build: 111111111111",
         "current build: 111111111111", "build: current",
+        "rules: container_exited",
+        "warning: neither stall nor log_silent is enabled; "
+        "a hung container will not wake anyone",
         "policy: successes=hold max_hold_min=45.0",
     ]
     assert stub.raw == (workspace / project.FILE_NAME).read_bytes()
@@ -252,6 +280,7 @@ def test_up_bootstraps_observe_only_config_from_a_folder_with_only_project_file(
     assert capsys.readouterr().out.strip().splitlines() == [
         "coverage ready", "running build: 111111111111",
         "current build: 111111111111", "build: current",
+        "rules: stall, log_silent, early_error, disk_low, container_exited",
         "policy: successes=wake max_hold_min=30.0",
     ]
     assert len(stub.created) == 1 and not stub.uploads
@@ -286,6 +315,9 @@ def test_up_reuses_outdated_observer_warns_but_never_restarts_it(
         "running build: 111111111111",
         "current build: 222222222222",
         "build: outdated",
+        "rules: container_exited",
+        "warning: neither stall nor log_silent is enabled; "
+        "a hung container will not wake anyone",
         "policy: successes=wake max_hold_min=30.0",
     ]
     # The old observer is reused as-is: no stop, no second start, no new
@@ -445,6 +477,32 @@ def test_up_reports_missing_stream_metric_and_does_not_say_ready(
     with pytest.raises(selfservice.SelfServiceError, match="stream"):
         selfservice.up("p", wait_s=0.01, interval=0.01)
     assert len(stub.started) == 1
+
+
+def test_up_retry_after_coverage_refusal_reuses_started_observer(
+        wakey_home, tmp_path, monkeypatch):
+    workspace, _ = _workspace(tmp_path, wakey_home, monkeypatch)
+    stub = RemoteStub((workspace / project.FILE_NAME).read_bytes())
+    monkeypatch.setattr(selfservice.remote_mod, "fetch_project_config", stub.fetch_project_config)
+    monkeypatch.setattr(selfservice.remote_mod, "upload_project_config", stub.upload_project_config)
+    monkeypatch.setattr(selfservice.remote_mod, "audit_agent_call", stub.audit_agent_call)
+    monkeypatch.setattr(selfservice.remote_mod, "daemon_status_rows", stub.daemon_status_rows)
+    monkeypatch.setattr(selfservice.remote_mod, "start_daemon", stub.start_daemon)
+    partial = health.HealthReport(False, ("stream lab: disconnected",),
+                                  ("pin=p:live", "daemon=p:alive,pid=1"))
+    monkeypatch.setattr(selfservice.health, "assess_home", lambda home: partial)
+    with pytest.raises(selfservice.SelfServiceError, match="stream"):
+        selfservice.up("p", wait_s=0.01, interval=0.01)
+    assert len(stub.started) == 1 and len(stub.uploads) == 0
+
+    # The observer and registration from the refused call are reused; the
+    # config bytes still match, so a retry does not upload or start anything.
+    monkeypatch.setattr(selfservice.health, "assess_home", lambda home: _good_health())
+    monkeypatch.setattr(archives, "current_build_id", lambda: stub.build)
+    assert selfservice.up("p").splitlines()[0] == "coverage ready"
+    assert len(stub.started) == 1 and len(stub.uploads) == 0
+    assert stub.daemon_id == "d-new"
+    assert [audit[0] for audit in stub.audits].count("up") == 2
 
 
 def test_coverage_problem_ignores_unrelated_project_but_requires_owner_and_remote_stream():
